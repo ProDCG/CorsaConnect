@@ -2,12 +2,54 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import threading
+import time
 import urllib.request
 from typing import Any
 
 logger = logging.getLogger("ridge.discord")
+
+WEBHOOK_DEDUP_WINDOW_SEC = 15.0
+_webhook_dedup_lock = threading.Lock()
+_recent_webhooks: dict[str, float] = {}
+
+
+def clear_webhook_dedup_cache() -> None:
+    """Clear the recent webhook deduplication cache (primarily for tests)."""
+    with _webhook_dedup_lock:
+        _recent_webhooks.clear()
+
+
+def _is_duplicate_webhook(
+    webhook_url: str, title: str, description: str, fields: list[dict[str, Any]] | None
+) -> bool:
+    """Return True if an identical webhook payload was sent within WEBHOOK_DEDUP_WINDOW_SEC."""
+    raw = json.dumps(
+        {
+            "url": webhook_url,
+            "title": title,
+            "description": description,
+            "fields": fields or [],
+        },
+        sort_keys=True,
+        default=str,
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+
+    with _webhook_dedup_lock:
+        expired = [k for k, ts in _recent_webhooks.items() if now - ts >= WEBHOOK_DEDUP_WINDOW_SEC]
+        for k in expired:
+            del _recent_webhooks[k]
+
+        if digest in _recent_webhooks:
+            return True
+
+        _recent_webhooks[digest] = now
+        return False
 
 
 def send_discord_webhook(
@@ -15,6 +57,10 @@ def send_discord_webhook(
 ) -> None:
     """Send a rich embed message to a Discord webhook."""
     if not webhook_url:
+        return
+
+    if _is_duplicate_webhook(webhook_url, title, description, fields):
+        logger.debug("Skipping duplicate Discord webhook embed within %ss window: %s", WEBHOOK_DEDUP_WINDOW_SEC, title)
         return
 
     payload = {

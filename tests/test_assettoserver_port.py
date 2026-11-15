@@ -395,5 +395,262 @@ class TestLoggingAndProvisioning(unittest.TestCase):
             self.assertEqual(status["exe_path"], str(exe_path))
 
 
+class TestDiscordDeduplication(unittest.TestCase):
+    @staticmethod
+    def _ensure_framework_modules() -> dict[str, object]:
+        """Provide lightweight stdlib fallbacks when pydantic/fastapi aren't installed."""
+        import types
+
+        stubs: dict[str, object] = {}
+        try:
+            import pydantic  # noqa: F401
+        except ImportError:
+            pydantic_mod = types.ModuleType("pydantic")
+
+            class _FieldSpec:
+                def __init__(self, default_factory: object = None, default: object = None) -> None:
+                    self.default_factory = default_factory
+                    self.default = default
+
+            def _field(default: object = None, default_factory: object = None, **_kwargs: object) -> _FieldSpec:
+                return _FieldSpec(default_factory=default_factory, default=default)
+
+            class _BaseModel:
+                def __init__(self, **kwargs: object) -> None:
+                    seen: set[str] = set()
+                    for cls in type(self).__mro__:
+                        if cls is _BaseModel or cls is object:
+                            continue
+                        for name in getattr(cls, "__annotations__", {}):
+                            seen.add(name)
+                        for name, val in cls.__dict__.items():
+                            if name.startswith("_") or callable(val):
+                                continue
+                            seen.add(name)
+                    for name in seen:
+                        if name in kwargs:
+                            setattr(self, name, kwargs[name])
+                            continue
+                        default = getattr(type(self), name, None)
+                        if isinstance(default, _FieldSpec):
+                            val = default.default_factory() if default.default_factory else default.default
+                        elif isinstance(default, (list, dict, set)):
+                            val = default.copy()
+                        else:
+                            val = default
+                        setattr(self, name, val)
+
+                def model_dump(self) -> dict[str, object]:
+                    return dict(self.__dict__)
+
+            pydantic_mod.BaseModel = _BaseModel  # type: ignore[attr-defined]
+            pydantic_mod.Field = _field  # type: ignore[attr-defined]
+            stubs["pydantic"] = pydantic_mod
+
+        try:
+            import fastapi  # noqa: F401
+        except ImportError:
+            fastapi_mod = types.ModuleType("fastapi")
+
+            class _BackgroundTasks:
+                def __init__(self) -> None:
+                    self.tasks: list[tuple[object, tuple[object, ...], dict[str, object]]] = []
+
+                def add_task(self, func: object, *args: object, **kwargs: object) -> None:
+                    self.tasks.append((func, args, kwargs))
+
+                def run_all(self) -> None:
+                    for func, args, kwargs in self.tasks:
+                        func(*args, **kwargs)  # type: ignore[operator]
+                    self.tasks.clear()
+
+            class _APIRouter:
+                def __init__(self, *_args: object, **_kwargs: object) -> None:
+                    self.routes: dict[str, object] = {}
+
+                def post(self, path: str, *_args: object, **_kwargs: object) -> object:
+                    def decorator(fn: object) -> object:
+                        self.routes[path] = fn
+                        return fn
+
+                    return decorator
+
+                def get(self, path: str, *_args: object, **_kwargs: object) -> object:
+                    def decorator(fn: object) -> object:
+                        self.routes[path] = fn
+                        return fn
+
+                    return decorator
+
+            fastapi_mod.APIRouter = _APIRouter  # type: ignore[attr-defined]
+            fastapi_mod.BackgroundTasks = _BackgroundTasks  # type: ignore[attr-defined]
+            stubs["fastapi"] = fastapi_mod
+
+        return stubs
+
+    def test_finish_race_session_idempotent_across_group_rigs(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = self._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.orchestrator.state import AppState
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                rig_ids = ["SR1", "SR2", "SR3", "SR4", "SR6"]
+                sid = state.start_race_session(
+                    track="monza",
+                    group_name="Veterans Day",
+                    group_id="grp-vet",
+                    rig_ids=rig_ids,
+                )
+
+                # Simulate 5 separate KILL_RACE calls (one per rig)
+                first = state.finish_race_session(rig_ids=[rig_ids[0]])
+                self.assertEqual(first, [sid])
+                for rid in rig_ids[1:]:
+                    self.assertEqual(state.finish_race_session(rig_ids=[rid]), [])
+
+                # Sibling rigs must have their current_session_id cleared
+                for rid in rig_ids:
+                    r = state.get_rig(rid)
+                    self.assertIsNotNone(r)
+                    assert r is not None
+                    self.assertIsNone(r.get("current_session_id"))
+
+                # Idempotency helpers return True only once per session
+                self.assertTrue(state.mark_session_podium_notified(sid))
+                self.assertFalse(state.mark_session_podium_notified(sid))
+                self.assertTrue(state.mark_session_finalized(sid))
+                self.assertFalse(state.mark_session_finalized(sid))
+
+    def test_claim_lap_completion_atomic_and_commands_dedup(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = self._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+
+            from apps.orchestrator.routers.commands import create_router
+            from apps.orchestrator.services.discord import (
+                clear_webhook_dedup_cache,
+                notify_session_podium,
+                send_discord_webhook,
+            )
+            from apps.orchestrator.state import AppState
+            from shared.models import Command, LeaderboardEntry
+
+            clear_webhook_dedup_cache()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                s = state.settings
+                s.discord_webhook_url = "https://discord.com/api/webhooks/test/dedup"
+                s.discord_notify_podiums = True
+                s.discord_debug_webhook_url = "https://discord.com/api/webhooks/debug/dedup"
+                s.discord_debug_race_start = True
+                s.discord_debug_race_stop = True
+                state.settings = s
+
+                group = state.create_group("Veterans Day", mode="multiplayer")
+                for rid in ("SR1", "SR2", "SR6"):
+                    state.upsert_rig(rid, {"ip": "web-kiosk", "status": "idle"})
+                    state.add_rig_to_group(group.id, rid)
+
+                # Claim lap progression atomically
+                state.update_rig_field("SR6", "status", "racing")
+                state.update_rig_field("SR6", "race_armed", True)
+                self.assertEqual(state.claim_lap_completion("SR6", 1), (True, 0))
+                self.assertEqual(state.claim_lap_completion("SR6", 1), (False, 1))
+
+                cmd_router = create_router(state)
+                routes = getattr(cmd_router, "routes", None)
+                if not isinstance(routes, dict):
+                    routes = {getattr(r, "path", ""): getattr(r, "endpoint", None) for r in cmd_router.routes}
+                send_group_cmd = routes["/command/group/{group_id}"]
+                send_single_cmd = routes["/command"]
+
+                dispatched_webhooks: list[str] = []
+
+                def fake_urlopen(req: object, timeout: float = 5.0) -> MagicMock:
+                    import json as _json
+                    payload = _json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+                    dispatched_webhooks.append(payload["embeds"][0]["title"])
+                    resp = MagicMock()
+                    resp.status = 204
+                    resp.__enter__.return_value = resp
+                    return resp
+
+                def _drain_bg(bg: object) -> None:
+                    if hasattr(bg, "run_all"):
+                        bg.run_all()  # type: ignore[attr-defined]
+                    else:
+                        for task in getattr(bg, "tasks", []):
+                            task.func(*task.args, **task.kwargs)
+
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    # Double-click LAUNCH_RACE on group -> only 1 race_start embed
+                    bg1 = BackgroundTasks()
+                    bg2 = BackgroundTasks()
+                    asyncio.run(send_group_cmd(group.id, Command(rig_id="GROUP", action="LAUNCH_RACE", track="monza"), bg1))
+                    asyncio.run(send_group_cmd(group.id, Command(rig_id="GROUP", action="LAUNCH_RACE", track="monza"), bg2))
+                    _drain_bg(bg1)
+                    _drain_bg(bg2)
+
+                    sid = state.get_latest_session_id()
+                    self.assertIsNotNone(sid)
+                    assert sid is not None
+                    state.add_leaderboard_entry(
+                        LeaderboardEntry(
+                            rig_id="SR6",
+                            driver_name="Rig SR6",
+                            car="ks_lotus_evora_gtc",
+                            track="monza",
+                            group_name="Veterans Day",
+                            lap=1,
+                            lap_time_ms=320032,
+                            session_id=sid,
+                            is_valid=True,
+                        )
+                    )
+
+                    # Stop via group endpoint twice (simulates 2 tabs / auto-expire + manual stop)
+                    bg3 = BackgroundTasks()
+                    bg4 = BackgroundTasks()
+                    asyncio.run(send_group_cmd(group.id, Command(rig_id="GROUP", action="KILL_RACE"), bg3))
+                    asyncio.run(send_group_cmd(group.id, Command(rig_id="GROUP", action="KILL_RACE"), bg4))
+                    _drain_bg(bg3)
+                    _drain_bg(bg4)
+
+                    # Per-rig stop after group stop should not re-emit podium
+                    bg5 = BackgroundTasks()
+                    asyncio.run(send_single_cmd(Command(rig_id="SR6", action="KILL_RACE"), bg5))
+                    _drain_bg(bg5)
+
+                    start_embeds = [t for t in dispatched_webhooks if "Launched" in t]
+                    stop_embeds = [t for t in dispatched_webhooks if "Stopped" in t]
+                    podium_embeds = [t for t in dispatched_webhooks if "Session Completed" in t]
+                    self.assertEqual(len(start_embeds), 1)
+                    self.assertEqual(len(stop_embeds), 1)
+                    self.assertEqual(len(podium_embeds), 1)
+
+                    # Direct notify_session_podium duplicate calls suppressed by webhook dedup
+                    standings = state.leaderboard_db.get_session_standings(sid)
+                    assert standings is not None
+                    notify_session_podium("https://discord.com/api/webhooks/test/direct", standings)
+                    notify_session_podium("https://discord.com/api/webhooks/test/direct", standings)
+                    direct_podiums = [t for t in dispatched_webhooks if "Session Completed" in t]
+                    self.assertEqual(len(direct_podiums), 2)  # +1 for direct URL, 2nd suppressed
+
+                    # Different titles are not suppressed
+                    send_discord_webhook("https://discord.com/api/webhooks/test/direct", "Unique 1", "Desc")
+                    send_discord_webhook("https://discord.com/api/webhooks/test/direct", "Unique 2", "Desc")
+                    self.assertIn("Unique 1", dispatched_webhooks)
+                    self.assertIn("Unique 2", dispatched_webhooks)
+
+
 if __name__ == "__main__":
     unittest.main()

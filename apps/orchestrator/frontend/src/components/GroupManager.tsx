@@ -1199,15 +1199,9 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
 
                                 {/* Single STOP button — kills race on all rigs + stops server */}
                                 <button onClick={async () => {
-                                    // Fire KILL_RACE directly to each rig (same path as the working rig power button)
-                                    // instead of the group command route, which queues background tasks.
-                                    const killPromises: Promise<unknown>[] = selectedGroup.rig_ids.map(rigId =>
-                                        fetch('/api/command', {
-                                            method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ rig_id: rigId, action: 'KILL_RACE' })
-                                        })
-                                    )
+                                    const killPromises: Promise<unknown>[] = [
+                                        sendGroupCommand(selectedGroup.id, 'KILL_RACE'),
+                                    ]
                                     if (selectedGroup.mode === 'multiplayer') {
                                         killPromises.push(stopServerForGroup(selectedGroup.id))
                                     }
