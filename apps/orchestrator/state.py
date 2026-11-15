@@ -310,10 +310,14 @@ class AppState:
             if not group:
                 return None
             for field in ("name", "mode", "track", "track_layout", "weather", "car_pool",
-                          "ai_count", "ai_difficulty", 
+                          "ai_count", "ai_difficulty",
+                          "ai_mode", "traffic_density", "traffic_max_speed_kph",
+                          "traffic_aggression", "traffic_two_way", "traffic_car_pool",
+                          "weather_fx_enabled", "rain_grip_reduction",
+                          "dynamic_weather", "weather_transition_sec",
                           "practice_enabled", "practice_time",
-                          "qualy_enabled", "qualy_time", 
-                          "race_enabled", "race_laps", 
+                          "qualy_enabled", "qualy_time",
+                          "race_enabled", "race_laps",
                           "penalties_enabled", "unlimited_fuel", "damage_enabled",
                           "allow_wrong_way", "sun_angle",
                           "time_mult", "session_duration_min",

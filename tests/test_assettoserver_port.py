@@ -1,0 +1,399 @@
+"""Unit tests for the AssettoServer port components (stdlib unittest)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from apps.orchestrator.services.acserver import (
+    ACServerManager,
+    get_assettoserver_status,
+)
+from apps.orchestrator.services.content_scanner import check_track_ai_support, scan_tracks
+from apps.orchestrator.services.udp_plugin import (
+    ACSP_ADMIN_COMMAND,
+    ACSP_BROADCAST_CHAT,
+    ACSP_CE_COLLISION_WITH_CAR,
+    ACSP_CLIENT_EVENT,
+    ACSP_LAP_COMPLETED,
+    ACSP_NEW_CONNECTION,
+    ACServerUDPBridge,
+    encode_admin_command,
+    encode_broadcast_chat,
+    encode_utf32_string,
+    read_uint8,
+    read_utf32_string,
+)
+from shared.logging_config import QuietPollingFilter
+
+
+def _encode_ascii(text: str) -> bytes:
+    raw = text.encode("ascii", errors="replace")[:255]
+    return bytes([len(raw)]) + raw
+
+
+class TestExtraCfgGeneration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = MagicMock()
+        self.state.settings.content_folder = "/tmp/ac"
+        self.manager = ACServerManager(state=self.state, ac_server_path="")
+
+    def test_race_mode_extra_cfg_yml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yml = self.manager._write_extra_cfg_yml(
+                tmpdir,
+                ai_mode="race",
+                ai_count=6,
+                ai_difficulty=75,
+                weather_fx_enabled=True,
+                rain_grip_reduction=0.15,
+                dynamic_weather=False,
+                write_to_disk=True,
+            )
+            self.assertIn("EnableAi: true", yml)
+            self.assertIn("MaxAiTargetCount: 6", yml)
+            self.assertIn("TwoWayTraffic: false", yml)
+            self.assertIn("EnableWeatherFx: true", yml)
+            self.assertIn("RainTrackGripReductionPercent: 15.0", yml)
+            self.assertNotIn("RandomWeatherPlugin", yml)
+            self.assertNotIn("\t", yml)
+            self.assertTrue((Path(tmpdir) / "cfg" / "extra_cfg.yml").is_file())
+
+    def test_traffic_mode_and_dynamic_weather_yml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yml = self.manager._write_extra_cfg_yml(
+                tmpdir,
+                ai_mode="traffic",
+                ai_count=18,
+                ai_difficulty=80,
+                traffic_density=12,
+                traffic_max_speed_kph=130,
+                traffic_aggression=0.65,
+                traffic_two_way=True,
+                weather_fx_enabled=True,
+                rain_grip_reduction=0.25,
+                dynamic_weather=True,
+                weather_transition_sec=240,
+                write_to_disk=False,
+            )
+            self.assertIn("EnableAi: true", yml)
+            self.assertIn("MaxAiTargetCount: 18", yml)
+            self.assertIn("AiPerPlayerTargetCount: 12", yml)
+            self.assertIn("MaxSpeedKph: 130", yml)
+            self.assertIn("Aggression: 0.65", yml)
+            self.assertIn("TwoWayTraffic: true", yml)
+            self.assertIn("EnablePlugins:\n  - RandomWeatherPlugin", yml)
+            self.assertIn("RainTrackGripReductionPercent: 25.0", yml)
+
+
+class TestServerCfgAndEntryList(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = MagicMock()
+        self.state.settings.content_folder = "/tmp/ac"
+        self.state.settings.enable_csp = True
+        self.state.settings.udp_plugin_base_port = 11000
+        self.state.get_rig.return_value = {
+            "selected_car": "ks_porsche_911_gt3_r_2016",
+            "driver_name": "Alice",
+        }
+        self.manager = ACServerManager(state=self.state, ac_server_path="")
+
+    def test_entry_list_assettoserver_vs_kunos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ai_ids = self.manager._write_entry_list(
+                tmpdir,
+                rig_ids=["rig-1"],
+                cars=["ks_porsche_911_gt3_r_2016"],
+                ai_count=2,
+                ai_difficulty=80,
+                total_slots=4,
+                is_assettoserver=True,
+                ai_mode="traffic",
+                traffic_cars=["bmw_m3_e30"],
+                write_to_disk=True,
+            )
+            self.assertEqual(ai_ids, [1, 2])
+            text = (Path(tmpdir) / "cfg" / "entry_list.ini").read_text(encoding="utf-8")
+            self.assertIn("MODEL=ks_porsche_911_gt3_r_2016", text)
+            self.assertIn("AI=none", text)
+            self.assertIn("MODEL=bmw_m3_e30", text)
+            self.assertIn("DRIVERNAME=Traffic Car 1", text)
+            self.assertIn("AI=fixed", text)
+
+            kunos_ids = self.manager._write_entry_list(
+                tmpdir,
+                rig_ids=["rig-1"],
+                cars=["ks_porsche_911_gt3_r_2016"],
+                ai_count=1,
+                total_slots=3,
+                is_assettoserver=False,
+                ai_mode="race",
+                write_to_disk=False,
+            )
+            self.assertEqual(kunos_ids, [1])
+            rendered, _ = self.manager._render_entry_list(
+                rig_ids=["rig-1"],
+                cars=["ks_porsche_911_gt3_r_2016"],
+                ai_count=1,
+                total_slots=3,
+                is_assettoserver=False,
+                ai_mode="race",
+            )
+            self.assertIn("AI=auto", rendered)
+            self.assertNotIn("AI=fixed", rendered)
+
+    def test_server_cfg_udp_plugin_and_traffic_practice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = self.manager._write_server_cfg(
+                config_dir=tmpdir,
+                name="Shutoko",
+                track="shuto_revival_project_beta",
+                cars=["bmw_m3_e30"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=0,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=12,
+                weather="7",
+                enable_csp=False,
+                write_to_disk=False,
+                practice_enabled=False,
+                udp_plugin_local_port=11000,
+                udp_plugin_address="127.0.0.1:11001",
+                ai_mode="traffic",
+            )
+            assert cfg is not None
+            self.assertIn("TRACK=shuto_revival_project_beta\n", cfg)
+            self.assertIn("UDP_PLUGIN_LOCAL_PORT=11000", cfg)
+            self.assertIn("UDP_PLUGIN_ADDRESS=127.0.0.1:11001", cfg)
+            self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=0", cfg)
+            self.assertIn("__CM_WFX_TYPE=7", cfg)
+
+    def test_preview_group_configs_in_memory(self) -> None:
+        group = MagicMock()
+        group.name = "GT3 Mix"
+        group.rig_ids = ["rig-1"]
+        group.car_pool = ["ks_porsche_911_gt3_r_2016"]
+        group.traffic_car_pool = []
+        group.track = "monza"
+        group.track_layout = None
+        group.race_laps = 5
+        group.practice_time = 0
+        group.qualy_time = 0
+        group.weather = "15"
+        group.sun_angle = 48
+        group.time_mult = 1
+        group.ai_mode = "race"
+        group.ai_count = 3
+        group.ai_difficulty = 80
+        group.traffic_density = 10
+        group.traffic_max_speed_kph = 100
+        group.traffic_aggression = 0.5
+        group.traffic_two_way = False
+        group.weather_fx_enabled = True
+        group.rain_grip_reduction = 0.15
+        group.dynamic_weather = False
+        group.weather_transition_sec = 180
+        group.practice_enabled = False
+        group.qualy_enabled = False
+        group.race_enabled = True
+        group.unlimited_fuel = False
+        group.damage_enabled = True
+        group.penalties_enabled = False
+        self.state.get_group.return_value = group
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.manager._work_dir = tmpdir
+            preview = self.manager.preview_group_configs("grp-1")
+            self.assertEqual(preview["status"], "success")
+            self.assertIn("[SERVER]", str(preview["config"]))
+            self.assertIn("EnableWeatherFx:", str(preview["extra_cfg"]))
+            self.assertIn("[CAR_0]", str(preview["entry_list"]))
+
+
+class TestTrackAiSupport(unittest.TestCase):
+    def test_check_track_ai_support_root_and_layouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tracks_root = Path(tmpdir) / "content" / "tracks"
+            (tracks_root / "track_root_ai" / "ai").mkdir(parents=True)
+            (tracks_root / "track_root_ai" / "ai" / "fast_lane.ai").write_bytes(b"spline")
+
+            (tracks_root / "track_layout_ai" / "gp" / "ai").mkdir(parents=True)
+            (tracks_root / "track_layout_ai" / "gp" / "ai" / "fast_lane.aip").write_bytes(b"spline")
+            (tracks_root / "track_layout_ai" / "ui" / "gp").mkdir(parents=True)
+            (tracks_root / "track_layout_ai" / "ui" / "gp" / "ui_track.json").write_text(
+                '{"name": "Layout GP"}', encoding="utf-8"
+            )
+            (tracks_root / "track_layout_ai" / "no_ai" / "data").mkdir(parents=True)
+            (tracks_root / "track_layout_ai" / "ui" / "no_ai").mkdir(parents=True)
+            (tracks_root / "track_layout_ai" / "ui" / "no_ai" / "ui_track.json").write_text(
+                '{"name": "No AI"}', encoding="utf-8"
+            )
+
+            (tracks_root / "drift_pad" / "data").mkdir(parents=True)
+
+            root_res = check_track_ai_support(tmpdir, "track_root_ai")
+            self.assertTrue(root_res["tracks_dir_found"])
+            self.assertTrue(root_res["has_ai_spline"])
+
+            gp_res = check_track_ai_support(tmpdir, "track_layout_ai", "gp")
+            self.assertTrue(gp_res["has_ai_spline"])
+
+            no_ai_layout_res = check_track_ai_support(tmpdir, "track_layout_ai", "no_ai")
+            self.assertFalse(no_ai_layout_res["has_ai_spline"])
+
+            drift_res = check_track_ai_support(tmpdir, "drift_pad")
+            self.assertFalse(drift_res["has_ai_spline"])
+
+            scanned = {t.id: t for t in scan_tracks(tmpdir)}
+            self.assertTrue(scanned["track_root_ai"].has_ai_spline)
+            self.assertTrue(scanned["track_layout_ai"].has_ai_spline)
+            self.assertFalse(scanned["drift_pad"].has_ai_spline)
+
+
+class TestUDPPluginBridge(unittest.TestCase):
+    def test_encoders_and_incoming_packet_handlers(self) -> None:
+        state = MagicMock()
+        bridge = ACServerUDPBridge(
+            group_id="grp-1",
+            group_name="Shutoko",
+            track="shuto_revival_project_beta",
+            track_layout="",
+            weather="7",
+            server_plugin_port=11000,
+            listen_port=11001,
+            state=state,
+            ai_car_ids={2},
+        )
+
+        # Outgoing admin command / broadcast chat UTF-32LE encoding
+        cmd_pkt = encode_admin_command("/setcspweather Rain 30")
+        pid, offset = read_uint8(cmd_pkt, 0)
+        cmd_text, _ = read_utf32_string(cmd_pkt, offset)
+        self.assertEqual(pid, ACSP_ADMIN_COMMAND)
+        self.assertEqual(cmd_text, "/setcspweather Rain 30")
+
+        chat_pkt = encode_broadcast_chat("Pit window open")
+        pid_c, off_c = read_uint8(chat_pkt, 0)
+        chat_text, _ = read_utf32_string(chat_pkt, off_c)
+        self.assertEqual(pid_c, ACSP_BROADCAST_CHAT)
+        self.assertEqual(chat_text, "Pit window open")
+
+        # Simulate ACSP_NEW_CONNECTION for human car_id=0 and AI car_id=2
+        human_conn = (
+            bytes([ACSP_NEW_CONNECTION])
+            + encode_utf32_string("Max")
+            + encode_utf32_string("76561198000000001")
+            + bytes([0])
+            + _encode_ascii("ks_ferrari_488_gt3")
+            + _encode_ascii("red")
+        )
+        res_conn = bridge.handle_packet(human_conn)
+        self.assertIsNotNone(res_conn)
+        self.assertEqual(res_conn["driver_name"], "Max")
+
+        ai_conn = (
+            bytes([ACSP_NEW_CONNECTION])
+            + encode_utf32_string("Traffic Car 1")
+            + encode_utf32_string("")
+            + bytes([2])
+            + _encode_ascii("abarth500")
+            + _encode_ascii("white")
+        )
+        bridge.handle_packet(ai_conn)
+
+        state.get_group_rigs.return_value = []
+
+        # Simulate human lap completion -> checks group rigs for DB submission
+        human_lap = (
+            bytes([ACSP_LAP_COMPLETED, 0])
+            + struct.pack("<IBB", 91234, 0, 1)
+            + struct.pack("<BIHB", 0, 91234, 1, 1)
+        )
+        res_lap = bridge.handle_packet(human_lap)
+        self.assertIsNotNone(res_lap)
+        self.assertEqual(res_lap["lap_time_ms"], 91234)
+        self.assertTrue(res_lap["is_valid"])
+        self.assertEqual(state.get_group_rigs.call_count, 1)
+
+        # Simulate AI car lap completion -> skipped before group rig / leaderboard lookup
+        ai_lap = bytes([ACSP_LAP_COMPLETED, 2]) + struct.pack("<IBB", 95000, 0, 0)
+        res_ai_lap = bridge.handle_packet(ai_lap)
+        self.assertIsNotNone(res_ai_lap)
+        self.assertEqual(state.get_group_rigs.call_count, 1)
+        self.assertEqual(len(bridge.recent_laps), 2)
+
+        # Simulate collision event
+        collision_pkt = bytes([ACSP_CLIENT_EVENT, ACSP_CE_COLLISION_WITH_CAR, 0, 2]) + struct.pack("<f", 42.5)
+        res_ev = bridge.handle_packet(collision_pkt)
+        self.assertIsNotNone(res_ev)
+        self.assertEqual(res_ev["event"], "collision_car")
+        self.assertAlmostEqual(float(res_ev["impact_speed"]), 42.5, places=1)
+
+
+class TestLoggingAndProvisioning(unittest.TestCase):
+    def test_quiet_polling_filter(self) -> None:
+        flt = QuietPollingFilter()
+        noisy = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:5000", "GET", "/api/server/status", "1.1", 200),
+            None,
+        )
+        post_status = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:5001", "POST", "/rigs/rig-1/status", "1.1", 200),
+            None,
+        )
+        error_req = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:5002", "GET", "/api/server/status", "1.1", 500),
+            None,
+        )
+        start_req = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            "",
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:5003", "POST", "/api/server/start", "1.1", 200),
+            None,
+        )
+        self.assertFalse(flt.filter(noisy))
+        self.assertFalse(flt.filter(post_status))
+        self.assertTrue(flt.filter(error_req))
+        self.assertTrue(flt.filter(start_req))
+
+    def test_get_assettoserver_status_with_configured_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exe_name = "AssettoServer.exe" if os.name == "nt" else "AssettoServer"
+            exe_path = Path(tmpdir) / exe_name
+            exe_path.write_bytes(b"binary")
+            (Path(tmpdir) / "version.json").write_text('{"tag_name": "v0.0.55"}', encoding="utf-8")
+
+            status = get_assettoserver_status(str(tmpdir))
+            self.assertTrue(status["installed"])
+            self.assertEqual(status["version"], "v0.0.55")
+            self.assertEqual(status["exe_path"], str(exe_path))
+
+
+if __name__ == "__main__":
+    unittest.main()

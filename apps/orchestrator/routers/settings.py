@@ -197,7 +197,12 @@ def create_router(state: AppState) -> APIRouter:
         for t in scanned_tracks:
             if t.id not in seen_track_ids:
                 seen_track_ids.add(t.id)
-                tracks_out.append({"id": t.id, "name": t.name, "layouts": t.layouts})
+                tracks_out.append({
+                    "id": t.id,
+                    "name": t.name,
+                    "layouts": t.layouts,
+                    "has_ai_spline": t.has_ai_spline,
+                })
         tracks_out.sort(key=lambda x: str(x["name"]).lower())
 
         return {
@@ -205,6 +210,16 @@ def create_router(state: AppState) -> APIRouter:
             "cars": cars_out,
             "weather": [{"id": w.id, "name": w.name} for w in WEATHER_OPTIONS],
         }
+
+    @router.get("/tracks/{track_id}/ai-support")
+    @router.get("/tracks/{track_id}/{layout_id}/ai-support")
+    async def get_track_ai_support(track_id: str, layout_id: str | None = None) -> dict[str, object]:
+        """Return whether the given track/layout has AI spline files (fast_lane.ai/.aip)."""
+        from apps.orchestrator.services.content_scanner import check_track_ai_support
+        from shared.constants import DEFAULT_AC_FOLDER
+
+        content_folder = state.settings.content_folder or DEFAULT_AC_FOLDER
+        return check_track_ai_support(content_folder, track_id, layout_id)
 
     @router.get("/tracks/{track_id}/map")
     @router.get("/tracks/{track_id}/{layout_id}/map")

@@ -1,5 +1,7 @@
 """Discord webhook service for Ridge-Link."""
 
+from __future__ import annotations
+
 import json
 import logging
 import urllib.request

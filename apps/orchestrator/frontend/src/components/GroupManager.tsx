@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { Users, Plus, Trash2, UserPlus, UserMinus, Play, Power, Server, Settings, Cpu, Gauge, Cloud, Map, Car, Trophy, Timer, Flag, Sun, Clock, ChevronRight, ChevronDown, Zap, Filter, X, Download, RefreshCw, Eye, Search, AlertTriangle, Check, Volume2, QrCode, EyeOff, GripVertical } from 'lucide-react'
+import { Users, Plus, Trash2, UserPlus, UserMinus, Play, Power, Server, Settings, Cpu, Gauge, Cloud, Map, Car, Trophy, Timer, Flag, Sun, Clock, ChevronRight, ChevronDown, Zap, Filter, X, Download, RefreshCw, Eye, Search, AlertTriangle, Check, Volume2, QrCode, EyeOff, GripVertical, Droplets, Send, MessageSquare } from 'lucide-react'
 
 const VOICE_ROOMS = ['Room 1', 'Room 2', 'Room 3', 'Room 4', 'Room 5', 'Room 6']
 
@@ -43,6 +43,16 @@ interface RigGroup {
     track_grip: number
     freeplay: boolean
     voice_channel?: string | null
+    ai_mode?: 'off' | 'race' | 'traffic'
+    traffic_density?: number
+    traffic_max_speed_kph?: number
+    traffic_aggression?: number
+    traffic_two_way?: boolean
+    traffic_car_pool?: string[]
+    weather_fx_enabled?: boolean
+    rain_grip_reduction?: number
+    dynamic_weather?: boolean
+    weather_transition_sec?: number
 }
 
 const AI_STEPS = [
@@ -66,6 +76,15 @@ interface ServerInfo {
     ai_count: number
     ai_difficulty: number
     max_clients: number
+    backend?: string
+    ai_mode?: string
+    udp_plugin_port?: number | null
+}
+
+interface PreviewConfigs {
+    config: string
+    extra_cfg: string
+    entry_list: string
 }
 
 interface Rig {
@@ -121,7 +140,7 @@ const SmartNumberInput = ({ value, onChange, min, max, className, placeholder = 
 }
 
 interface CatalogCar { id: string; name: string; brand: string; car_class: string }
-interface CatalogTrack { id: string; name: string; layouts?: { id: string; name: string }[] }
+interface CatalogTrack { id: string; name: string; has_ai_spline?: boolean; layouts?: { id: string; name: string; has_ai_spline?: boolean }[] }
 interface CatalogWeather { id: string; name: string }
 
 interface GroupManagerProps {
@@ -440,7 +459,13 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const [openPickerRigId, setOpenPickerRigId] = useState<string | null>(null)
 
     // Preview Config modal state
-    const [previewConfig, setPreviewConfig] = useState<string | null>(null)
+    const [previewConfig, setPreviewConfig] = useState<PreviewConfigs | null>(null)
+    const [previewTab, setPreviewTab] = useState<'server_cfg' | 'extra_cfg' | 'entry_list'>('server_cfg')
+
+    // Track AI spline availability & live server control state
+    const [trackAiSupported, setTrackAiSupported] = useState<boolean | null>(null)
+    const [adminBroadcast, setAdminBroadcast] = useState('')
+    const [liveActionNotice, setLiveActionNotice] = useState<string | null>(null)
 
     // Spectator state
     const [spectatorGroupId, setSpectatorGroupId] = useState<string | null>(null)
@@ -762,10 +787,24 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 ai_difficulty: group.ai_difficulty,
                 sun_angle: group.sun_angle,
                 time_mult: group.time_mult,
+                ai_mode: group.ai_mode ?? 'race',
+                traffic_density: group.traffic_density ?? 10,
+                traffic_max_speed_kph: group.traffic_max_speed_kph ?? 100,
+                traffic_aggression: group.traffic_aggression ?? 0.5,
+                traffic_two_way: group.traffic_two_way ?? false,
+                traffic_car_pool: group.traffic_car_pool ?? [],
+                weather_fx_enabled: group.weather_fx_enabled ?? true,
+                rain_grip_reduction: group.rain_grip_reduction ?? 0.15,
+                dynamic_weather: group.dynamic_weather ?? false,
+                weather_transition_sec: group.weather_transition_sec ?? 180,
             })
         })
         const data = await res.json()
         fetchServers()
+        if (data.status === 'success' && data.ai_warning) {
+            setLiveActionNotice(data.ai_warning)
+            setTimeout(() => setLiveActionNotice(null), 6000)
+        }
         if (data.status === 'error') {
             let msg = `Server failed: ${data.message}\n`
 
@@ -802,6 +841,45 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
         fetchServers()
     }
 
+    const pushLiveWeather = async (groupId: string, weatherId: string, transitionSec: number = 0) => {
+        try {
+            const res = await fetch(`/api/server/${groupId}/weather`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ weather: weatherId, transition_sec: transitionSec }),
+            })
+            const data = await res.json()
+            setLiveActionNotice(data.status === 'success' ? 'Live weather command sent' : (data.message || 'Failed to push weather'))
+            setTimeout(() => setLiveActionNotice(null), 3500)
+        } catch {
+            setLiveActionNotice('Failed to reach server for live weather')
+            setTimeout(() => setLiveActionNotice(null), 3500)
+        }
+    }
+
+    const sendAdminBroadcast = async (groupId: string) => {
+        const msg = adminBroadcast.trim()
+        if (!msg) return
+        try {
+            const res = await fetch(`/api/server/${groupId}/chat`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: msg }),
+            })
+            const data = await res.json()
+            if (data.status === 'success') {
+                setAdminBroadcast('')
+                setLiveActionNotice('Broadcast sent to server')
+            } else {
+                setLiveActionNotice(data.message || 'Broadcast failed')
+            }
+            setTimeout(() => setLiveActionNotice(null), 3500)
+        } catch {
+            setLiveActionNotice('Failed to reach server for broadcast')
+            setTimeout(() => setLiveActionNotice(null), 3500)
+        }
+    }
+
     /* ---- Derived data ---- */
 
     const assignedRigIds = new Set(groups.flatMap(g => g.rig_ids))
@@ -810,6 +888,38 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const selectedGroup = groups.find(g => g.id === selectedGroupId) || null
     const selectedServer = selectedGroupId ? getServerForGroup(selectedGroupId) : null
     const isSelectedServerRunning = selectedServer?.status === 'running'
+
+    // Track AI spline validation for selected track + layout
+    useEffect(() => {
+        if (!selectedGroup?.track) {
+            setTrackAiSupported(null)
+            return
+        }
+        const trackId = selectedGroup.track
+        const layoutId = selectedGroup.track_layout || ''
+        const catTrack = tracks.find(t => t.id === trackId)
+        const layoutObj = catTrack?.layouts?.find(l => l.id === layoutId)
+        const fallbackSupport = layoutObj?.has_ai_spline ?? catTrack?.has_ai_spline ?? null
+
+        let cancelled = false
+        const url = layoutId
+            ? `/api/tracks/${encodeURIComponent(trackId)}/${encodeURIComponent(layoutId)}/ai-support`
+            : `/api/tracks/${encodeURIComponent(trackId)}/ai-support`
+        fetch(url)
+            .then(r => r.ok ? r.json() : null)
+            .then(data => {
+                if (cancelled) return
+                if (data && data.tracks_dir_found) {
+                    setTrackAiSupported(Boolean(data.has_ai_spline))
+                } else {
+                    setTrackAiSupported(fallbackSupport)
+                }
+            })
+            .catch(() => {
+                if (!cancelled) setTrackAiSupported(fallbackSupport)
+            })
+        return () => { cancelled = true }
+    }, [selectedGroup?.track, selectedGroup?.track_layout, tracks])
 
     /* ---- Render ---- */
 
@@ -1118,7 +1228,12 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             }
                                             const data = await res.json()
                                             if (data.status === 'success') {
-                                                setPreviewConfig(data.config)
+                                                setPreviewTab('server_cfg')
+                                                setPreviewConfig({
+                                                    config: data.config || '',
+                                                    extra_cfg: data.extra_cfg || '',
+                                                    entry_list: data.entry_list || '',
+                                                })
                                             } else {
                                                 alert(data.message)
                                             }
@@ -1426,6 +1541,85 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                             {/* Track Grip */}
                             <SliderRow label="Grip" icon={Gauge} value={selectedGroup.track_grip ?? 100} min={50} max={100} unit="%"
                                 onChange={v => updateGroup(selectedGroup.id, { track_grip: v })} />
+
+                            {/* WeatherFX & Rain Physics */}
+                            <div className="pt-3 border-t border-white/5 space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="flex items-center gap-1.5 text-[9px] uppercase font-black text-white/50 tracking-widest">
+                                        <Droplets size={11} className="text-sky-400" /> WeatherFX &amp; Rain
+                                    </span>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => updateGroup(selectedGroup.id, { weather_fx_enabled: !(selectedGroup.weather_fx_enabled ?? true) })}
+                                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${(selectedGroup.weather_fx_enabled ?? true)
+                                                ? 'bg-sky-500/20 text-sky-400 border border-sky-500/40'
+                                                : 'bg-white/5 text-white/40 border border-white/10'
+                                                }`}
+                                        >
+                                            WeatherFX {(selectedGroup.weather_fx_enabled ?? true) ? 'ON' : 'OFF'}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => updateGroup(selectedGroup.id, { dynamic_weather: !(selectedGroup.dynamic_weather ?? false) })}
+                                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.dynamic_weather
+                                                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
+                                                : 'bg-white/5 text-white/40 border border-white/10'
+                                                }`}
+                                        >
+                                            Dynamic {selectedGroup.dynamic_weather ? 'ON' : 'OFF'}
+                                        </button>
+                                        {isSelectedServerRunning && (
+                                            <button
+                                                type="button"
+                                                onClick={() => pushLiveWeather(selectedGroup.id, selectedGroup.weather, selectedGroup.weather_transition_sec ?? 0)}
+                                                className="px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest bg-ridge-brand/20 text-ridge-brand border border-ridge-brand/40 hover:bg-ridge-brand/30 transition-all"
+                                            >
+                                                Push Weather Live
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {(selectedGroup.weather_fx_enabled ?? true) && (
+                                    <SliderRow
+                                        label="Rain Grip Loss"
+                                        icon={Droplets}
+                                        value={Math.round((selectedGroup.rain_grip_reduction ?? 0.15) * 100)}
+                                        min={0}
+                                        max={50}
+                                        unit="%"
+                                        onChange={v => updateGroup(selectedGroup.id, { rain_grip_reduction: v / 100 })}
+                                    />
+                                )}
+
+                                {isSelectedServerRunning && (
+                                    <div className="flex items-center gap-2 pt-1">
+                                        <MessageSquare size={12} className="text-white/40 shrink-0" />
+                                        <input
+                                            type="text"
+                                            value={adminBroadcast}
+                                            onChange={e => setAdminBroadcast(e.target.value)}
+                                            onKeyDown={e => { if (e.key === 'Enter') sendAdminBroadcast(selectedGroup.id) }}
+                                            placeholder="Broadcast message to drivers on this server..."
+                                            className="flex-1 bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-ridge-brand"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => sendAdminBroadcast(selectedGroup.id)}
+                                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-ridge-brand/30 text-white/80 hover:text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-all"
+                                        >
+                                            <Send size={10} /> Send
+                                        </button>
+                                    </div>
+                                )}
+
+                                {liveActionNotice && (
+                                    <div className="text-[10px] font-bold text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                                        {liveActionNotice}
+                                    </div>
+                                )}
+                            </div>
                         </div>
 
                         {/* ---- RACE SETTINGS ---- */}
@@ -1523,29 +1717,150 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                 </div>
                             </div>
 
-                            {/* AI Controls */}
-                            <div className="flex items-center gap-4 mt-3">
-                                <div className="w-1/3">
-                                    <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
-                                    <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
-                                        onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
-                                        className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
+                            {/* AI & AssettoServer Traffic Controls */}
+                            <div className="pt-3 border-t border-white/5 space-y-3 mt-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="flex items-center gap-1.5 text-[9px] uppercase font-black text-white/50 tracking-widest">
+                                        <Cpu size={10} /> AI &amp; Traffic Mode
+                                    </label>
+                                    {trackAiSupported !== false && (
+                                        <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-lg border border-white/10">
+                                            {(['off', 'race', 'traffic'] as const).map(modeOpt => {
+                                                const currentMode = selectedGroup.ai_mode ?? 'race'
+                                                const active = currentMode === modeOpt
+                                                const labels: Record<string, string> = {
+                                                    off: 'Off',
+                                                    race: 'Race Bots',
+                                                    traffic: 'AI Traffic',
+                                                }
+                                                return (
+                                                    <button
+                                                        key={modeOpt}
+                                                        type="button"
+                                                        onClick={() => updateGroup(selectedGroup.id, { ai_mode: modeOpt })}
+                                                        className={`px-2.5 py-1 rounded-md text-[9px] font-black uppercase tracking-wider transition-all ${active
+                                                            ? 'bg-ridge-brand text-white shadow'
+                                                            : 'text-white/40 hover:text-white/80'
+                                                            }`}
+                                                    >
+                                                        {labels[modeOpt]}
+                                                    </button>
+                                                )
+                                            })}
+                                        </div>
+                                    )}
                                 </div>
-                                <div className={`flex-1 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
-                                    <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
-                                    <div className="flex items-center gap-3">
-                                        <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
-                                        <input type="range" min={0} max={5} step={1}
-                                            value={AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) >= 0 ? AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) : 3}
-                                            onChange={e => updateGroup(selectedGroup.id, { ai_difficulty: AI_STEPS[parseInt(e.target.value)].value })}
-                                            className="flex-1 accent-ridge-brand cursor-pointer h-1"
-                                            disabled={selectedGroup.ai_count === 0} />
-                                        <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">5</span>
-                                        <span className="text-xs font-black w-24 text-right text-white/70">
-                                            {selectedGroup.ai_count === 0 ? 'No AI' : `${AI_STEPS.find(s => s.value === selectedGroup.ai_difficulty)?.label ?? 'Medium'} (${selectedGroup.ai_difficulty})`}
-                                        </span>
+
+                                {trackAiSupported === false ? (
+                                    <div className="flex items-center gap-2 rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[10px] font-bold text-amber-300">
+                                        <AlertTriangle size={14} className="shrink-0" />
+                                        <span>AI &amp; Traffic unavailable: this track/layout has no AI spline (fast_lane.ai / fast_lane.aip).</span>
                                     </div>
-                                </div>
+                                ) : (selectedGroup.ai_mode ?? 'race') === 'off' ? (
+                                    <p className="text-[10px] text-white/35 font-bold uppercase tracking-widest">
+                                        AI disabled — multiplayer grid contains human drivers only
+                                    </p>
+                                ) : (selectedGroup.ai_mode ?? 'race') === 'race' ? (
+                                    <div className="flex items-center gap-4">
+                                        <div className="w-1/3">
+                                            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
+                                            <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
+                                                onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
+                                                className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
+                                        </div>
+                                        <div className={`flex-1 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
+                                            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
+                                            <div className="flex items-center gap-3">
+                                                <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
+                                                <input type="range" min={0} max={5} step={1}
+                                                    value={AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) >= 0 ? AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) : 3}
+                                                    onChange={e => updateGroup(selectedGroup.id, { ai_difficulty: AI_STEPS[parseInt(e.target.value)].value })}
+                                                    className="flex-1 accent-ridge-brand cursor-pointer h-1"
+                                                    disabled={selectedGroup.ai_count === 0} />
+                                                <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">5</span>
+                                                <span className="text-xs font-black w-24 text-right text-white/70">
+                                                    {selectedGroup.ai_count === 0 ? 'No AI' : `${AI_STEPS.find(s => s.value === selectedGroup.ai_difficulty)?.label ?? 'Medium'} (${selectedGroup.ai_difficulty})`}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="space-y-3 bg-white/[0.02] border border-white/10 rounded-xl p-3">
+                                        <div className="grid grid-cols-3 gap-3">
+                                            <div>
+                                                <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Density / Player</label>
+                                                <SmartNumberInput
+                                                    min={1}
+                                                    max={40}
+                                                    value={selectedGroup.traffic_density ?? 10}
+                                                    onChange={(val: number) => updateGroup(selectedGroup.id, { traffic_density: Math.max(1, val) })}
+                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Total Traffic Pool</label>
+                                                <SmartNumberInput
+                                                    min={0}
+                                                    max={60}
+                                                    value={selectedGroup.ai_count}
+                                                    onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: Math.max(0, val) })}
+                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Car Preset</label>
+                                                <Select
+                                                    value={carPresets.find(p => JSON.stringify(p.car_ids) === JSON.stringify(selectedGroup.traffic_car_pool || []))?.id || ''}
+                                                    onChange={e => {
+                                                        const p = carPresets.find(x => x.id === e.target.value)
+                                                        updateGroup(selectedGroup.id, { traffic_car_pool: p ? p.car_ids : [] })
+                                                    }}
+                                                >
+                                                    <option value="">Use Group Car Pool</option>
+                                                    {carPresets.map(p => (
+                                                        <option key={p.id} value={p.id}>{p.name} ({p.car_ids.length})</option>
+                                                    ))}
+                                                </Select>
+                                            </div>
+                                        </div>
+
+                                        <SliderRow
+                                            label="Max Speed"
+                                            icon={Gauge}
+                                            value={selectedGroup.traffic_max_speed_kph ?? 100}
+                                            min={40}
+                                            max={220}
+                                            step={5}
+                                            unit=" km/h"
+                                            onChange={v => updateGroup(selectedGroup.id, { traffic_max_speed_kph: v })}
+                                        />
+
+                                        <div className="flex items-center gap-3">
+                                            <div className="flex-1">
+                                                <SliderRow
+                                                    label="Aggression"
+                                                    icon={Zap}
+                                                    value={Math.round((selectedGroup.traffic_aggression ?? 0.5) * 100)}
+                                                    min={0}
+                                                    max={100}
+                                                    step={5}
+                                                    unit="%"
+                                                    onChange={v => updateGroup(selectedGroup.id, { traffic_aggression: v / 100 })}
+                                                />
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => updateGroup(selectedGroup.id, { traffic_two_way: !(selectedGroup.traffic_two_way ?? false) })}
+                                                className={`px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.traffic_two_way
+                                                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                                    : 'bg-white/5 text-white/40 border border-white/10'
+                                                    }`}
+                                            >
+                                                2-Way Traffic: {selectedGroup.traffic_two_way ? 'ON' : 'OFF'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
 
                             {/* Session Timer + Freeplay */}
@@ -1600,39 +1915,64 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
             </div>
 
             {/* Preview Config Modal */}
-            {previewConfig && (
-                <div className="fixed inset-0 bg-black/80 z-[100] flex items-center justify-center p-8 backdrop-blur-sm">
-                    <div className="bg-[#111] border border-white/10 rounded-2xl p-6 w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl">
-                        <div className="flex justify-between items-center mb-4">
-                            <h3 className="text-lg font-black italic uppercase text-ridge-brand flex items-center gap-2">
-                                <Server size={18} /> Server Config Preview
-                            </h3>
-                            <button onClick={() => setPreviewConfig(null)} className="text-white/40 hover:text-white transition-colors">
-                                <X size={20} />
-                            </button>
-                        </div>
-                        <div className="flex-1 overflow-auto bg-black border border-white/5 rounded-xl p-4 mb-4">
-                            <pre className="text-[10px] font-mono text-white/70 whitespace-pre-wrap">{previewConfig}</pre>
-                        </div>
-                        <div className="flex justify-end gap-3">
-                            <button onClick={() => setPreviewConfig(null)} className="px-4 py-2 rounded-xl text-xs font-bold text-white/50 hover:text-white transition-colors bg-white/5 hover:bg-white/10">
-                                Close
-                            </button>
-                            <button onClick={() => {
-                                const blob = new Blob([previewConfig], { type: 'text/plain' })
-                                const url = URL.createObjectURL(blob)
-                                const a = document.createElement('a')
-                                a.href = url
-                                a.download = `server_cfg.ini`
-                                a.click()
-                                URL.revokeObjectURL(url)
-                            }} className="px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest text-white bg-ridge-brand/80 hover:bg-ridge-brand transition-colors flex items-center gap-2">
-                                <Download size={14} /> Download Config
-                            </button>
+            {previewConfig && (() => {
+                const tabContent: Record<'server_cfg' | 'extra_cfg' | 'entry_list', { label: string; filename: string; text: string }> = {
+                    server_cfg: { label: 'server_cfg.ini', filename: 'server_cfg.ini', text: previewConfig.config },
+                    extra_cfg: { label: 'extra_cfg.yml', filename: 'extra_cfg.yml', text: previewConfig.extra_cfg },
+                    entry_list: { label: 'entry_list.ini', filename: 'entry_list.ini', text: previewConfig.entry_list },
+                }
+                const active = tabContent[previewTab]
+                return (
+                    <div className="fixed inset-0 bg-black/80 z-[100] flex items-center justify-center p-8 backdrop-blur-sm">
+                        <div className="bg-[#111] border border-white/10 rounded-2xl p-6 w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl">
+                            <div className="flex justify-between items-center mb-3">
+                                <h3 className="text-lg font-black italic uppercase text-ridge-brand flex items-center gap-2">
+                                    <Server size={18} /> Server Config Preview
+                                </h3>
+                                <button onClick={() => setPreviewConfig(null)} className="text-white/40 hover:text-white transition-colors">
+                                    <X size={20} />
+                                </button>
+                            </div>
+                            <div className="flex items-center gap-2 mb-3 border-b border-white/10 pb-2">
+                                {(Object.keys(tabContent) as Array<'server_cfg' | 'extra_cfg' | 'entry_list'>).map(key => (
+                                    <button
+                                        key={key}
+                                        type="button"
+                                        onClick={() => setPreviewTab(key)}
+                                        className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all ${previewTab === key
+                                            ? 'bg-ridge-brand text-white'
+                                            : 'bg-white/5 text-white/50 hover:text-white'
+                                            }`}
+                                    >
+                                        {tabContent[key].label}
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="flex-1 overflow-auto bg-black border border-white/5 rounded-xl p-4 mb-4">
+                                <pre className="text-[10px] font-mono text-white/70 whitespace-pre-wrap">
+                                    {active.text || `(No ${active.filename} content yet)`}
+                                </pre>
+                            </div>
+                            <div className="flex justify-end gap-3">
+                                <button onClick={() => setPreviewConfig(null)} className="px-4 py-2 rounded-xl text-xs font-bold text-white/50 hover:text-white transition-colors bg-white/5 hover:bg-white/10">
+                                    Close
+                                </button>
+                                <button onClick={() => {
+                                    const blob = new Blob([active.text], { type: 'text/plain' })
+                                    const url = URL.createObjectURL(blob)
+                                    const a = document.createElement('a')
+                                    a.href = url
+                                    a.download = active.filename
+                                    a.click()
+                                    URL.revokeObjectURL(url)
+                                }} className="px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest text-white bg-ridge-brand/80 hover:bg-ridge-brand transition-colors flex items-center gap-2">
+                                    <Download size={14} /> Download {active.filename}
+                                </button>
+                            </div>
                         </div>
                     </div>
-                </div>
-            )}
+                )
+            })()}
         </div>
     )
 }
