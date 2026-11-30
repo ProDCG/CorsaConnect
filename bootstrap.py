@@ -259,10 +259,11 @@ def main() -> None:
         want_firewall = _ask_yes_no("Configure Windows Firewall rules?", default=True)
         want_autostart = _ask_yes_no("Auto-start Ridge-Link on reboot/login?", default=True)
         want_mumble = _ask_yes_no("Enable Mumble voice chat?", default=True)
+        want_assettoserver = _ask_yes_no("Download/install AssettoServer (required for AI traffic & WeatherFX)?", default=True)
         print()
 
         step = 0
-        total = 3 + int(want_firewall) + int(want_autostart) + int(want_mumble)
+        total = 4 + int(want_firewall) + int(want_autostart) + int(want_mumble) + int(want_assettoserver)
 
         if want_firewall:
             step += 1
@@ -276,6 +277,22 @@ def main() -> None:
         step += 1
         _print_step(step, total, "Setting up frontend...")
         setup_frontend()
+
+        if want_assettoserver:
+            step += 1
+            _print_step(step, total, "Downloading & installing AssettoServer...")
+            try:
+                from apps.orchestrator.services.acserver import install_assettoserver
+
+                repo_root = os.path.dirname(os.path.abspath(__file__))
+                res = install_assettoserver(target_dir=os.path.join(repo_root, "data", "assettoserver"))
+                if res.get("status") == "success":
+                    print(f"  Installed AssettoServer {res.get('version', '')} -> {res.get('exe_path', '')}")
+                else:
+                    print(f"  WARNING: AssettoServer install failed: {res.get('message', 'unknown error')}")
+                    print("  You can retry later from Settings -> AssettoServer in the dashboard.")
+            except Exception as exc:
+                print(f"  WARNING: AssettoServer install skipped ({exc})")
 
         step += 1
         _print_step(step, total, "Creating content directory...")

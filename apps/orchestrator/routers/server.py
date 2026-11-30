@@ -11,7 +11,11 @@ import logging
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from apps.orchestrator.services.acserver import ACServerManager
+from apps.orchestrator.services.acserver import (
+    ACServerManager,
+    get_assettoserver_status,
+    install_assettoserver,
+)
 from apps.orchestrator.services.spectator import SpectatorService
 from apps.orchestrator.state import AppState
 
@@ -21,7 +25,6 @@ router = APIRouter(prefix="/server", tags=["server"])
 
 # Spectator service singleton (one AC spectator window per admin PC)
 _spectator: SpectatorService = SpectatorService()
-
 
 
 class StartServerRequest(BaseModel):
@@ -39,10 +42,45 @@ class StartServerRequest(BaseModel):
     ai_difficulty: int = 80
     sun_angle: int = 48
     time_mult: int = 1
+    ai_mode: str | None = None
+    traffic_density: int | None = None
+    traffic_max_speed_kph: int | None = None
+    traffic_aggression: float | None = None
+    traffic_two_way: bool | None = None
+    traffic_car_pool: list[str] | None = None
+    weather_fx_enabled: bool | None = None
+    rain_grip_reduction: float | None = None
+    dynamic_weather: bool | None = None
+    weather_transition_sec: int | None = None
+
+
+class LiveWeatherRequest(BaseModel):
+    """Request body for pushing live CSP WeatherFX changes to a running server."""
+
+    weather: str
+    transition_sec: int = 0
+
+
+class BroadcastChatRequest(BaseModel):
+    """Request body for broadcasting an admin chat message to a running server."""
+
+    message: str
+
+
+class AdminCommandRequest(BaseModel):
+    """Request body for sending an ACSP admin command to a running server."""
+
+    command: str
 
 
 # Singleton server manager — created when router is bound to state
 _manager: ACServerManager | None = None
+
+
+def stop_all_servers() -> None:
+    """Stop all running dedicated servers and UDP bridges on shutdown."""
+    if _manager is not None:
+        _manager.stop_all()
 
 
 def create_router(state: AppState) -> APIRouter:
@@ -71,7 +109,7 @@ def create_router(state: AppState) -> APIRouter:
 
     @router.post("/start")
     async def start_server(req: StartServerRequest) -> dict[str, object]:
-        """Start an AC server for a specific group."""
+        """Start a dedicated server for a specific group."""
         assert _manager is not None
         group = state.get_group(req.group_id)
         if not group:
@@ -91,6 +129,16 @@ def create_router(state: AppState) -> APIRouter:
             ai_difficulty=req.ai_difficulty,
             sun_angle=req.sun_angle,
             time_mult=req.time_mult,
+            ai_mode=req.ai_mode,
+            traffic_density=req.traffic_density,
+            traffic_max_speed_kph=req.traffic_max_speed_kph,
+            traffic_aggression=req.traffic_aggression,
+            traffic_two_way=req.traffic_two_way,
+            traffic_car_pool=req.traffic_car_pool,
+            weather_fx_enabled=req.weather_fx_enabled,
+            rain_grip_reduction=req.rain_grip_reduction,
+            dynamic_weather=req.dynamic_weather,
+            weather_transition_sec=req.weather_transition_sec,
         )
 
         if result.get("status") == "success":
@@ -161,29 +209,71 @@ def create_router(state: AppState) -> APIRouter:
         except Exception as e:
             result["entry_list"] = f"Could not read: {e}"
 
+        # Read generated extra_cfg.yml (AssettoServer) if present
+        extra_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
+        if os.path.isfile(extra_path):
+            try:
+                with open(extra_path, encoding="utf-8") as f:
+                    result["extra_cfg"] = f.read()
+            except Exception as e:
+                result["extra_cfg"] = f"Could not read: {e}"
+
         return result
 
     @router.get("/preview-config/{group_id}")
-    async def preview_config(group_id: str) -> dict[str, str]:
-        """Preview the server_cfg.ini for a group without starting it."""
+    async def preview_config(group_id: str) -> dict[str, object]:
+        """Preview server_cfg.ini, extra_cfg.yml, and entry_list.ini for a group."""
         assert _manager is not None
-        group = state.get_group(group_id)
-        if not group:
-            return {"status": "error", "message": "Group not found"}
+        return _manager.preview_group_configs(group_id)
 
-        import os
-        
-        # Read the direct config from disk if it exists
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        cfg_path = os.path.join(repo_root, "data", "servers", group_id, "cfg", "server_cfg.ini")
-        
-        if os.path.exists(cfg_path):
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg_str = f.read()
-        else:
-            cfg_str = f"Config file not found at {cfg_path}. Please start the server at least once to generate it."
+    @router.get("/assettoserver/status")
+    async def assettoserver_status() -> dict[str, object]:
+        """Return AssettoServer binary availability, version, and backend setting."""
+        status = get_assettoserver_status(state.settings.assettoserver_path)
+        return {
+            **status,
+            "server_backend": state.settings.server_backend,
+            "udp_plugin_base_port": state.settings.udp_plugin_base_port,
+        }
 
-        return {"status": "success", "config": cfg_str}
+    @router.post("/assettoserver/install")
+    async def assettoserver_install() -> dict[str, object]:
+        """Download and extract the latest AssettoServer release into data/assettoserver/."""
+        import asyncio
+
+        result = await asyncio.to_thread(install_assettoserver)
+        if result.get("status") == "success":
+            exe_path = str(result.get("exe_path", ""))
+            if exe_path:
+                state.settings = state.settings.model_copy(update={"assettoserver_path": exe_path})
+        return result
+
+    @router.post("/{group_id}/weather")
+    async def set_live_weather(group_id: str, req: LiveWeatherRequest) -> dict[str, object]:
+        """Push live CSP WeatherFX change to a running group server via UDP bridge."""
+        assert _manager is not None
+        result = _manager.set_live_weather(group_id, req.weather, transition_sec=req.transition_sec)
+        if result.get("status") == "success":
+            state.update_group(group_id, weather=req.weather)
+        return result
+
+    @router.post("/{group_id}/chat")
+    async def broadcast_chat(group_id: str, req: BroadcastChatRequest) -> dict[str, object]:
+        """Broadcast an admin chat message to all drivers in the group's server."""
+        assert _manager is not None
+        return _manager.broadcast_chat(group_id, req.message)
+
+    @router.post("/{group_id}/admin-command")
+    async def send_admin_command(group_id: str, req: AdminCommandRequest) -> dict[str, object]:
+        """Send an ACSP admin command (e.g. /setcspweather, /next_session) to a server."""
+        assert _manager is not None
+        return _manager.send_admin_command(group_id, req.command)
+
+    @router.get("/{group_id}/telemetry")
+    async def get_group_telemetry(group_id: str) -> dict[str, object]:
+        """Get live ACSP UDP plugin telemetry for a group's server."""
+        assert _manager is not None
+        return _manager.get_group_telemetry(group_id)
 
     @router.post("/spectate/{group_id}")
     async def spectate_group(group_id: str, monitor: int = 1) -> dict[str, object]:

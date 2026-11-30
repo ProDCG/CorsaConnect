@@ -45,6 +45,11 @@ class AppState:
         self._mumble_assignments: dict[str, str] = {}  # rig_id -> channel name
         self._active_session: dict[str, object] | None = None
         self._latest_session_id: str | None = None
+        self._sessions: dict[str, dict[str, object]] = {}
+        self._finished_session_ids: set[str] = set()
+        self._notified_podium_sessions: set[str] = set()
+        self._finalized_sessions: set[str] = set()
+        self._notified_start_sessions: set[str] = set()
 
         # Persistence
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -254,6 +259,35 @@ class AppState:
             if rig_id in self._rigs:
                 self._rigs[rig_id][field] = value
 
+    def claim_lap_completion(self, rig_id: str, completed_laps: int) -> tuple[bool, int]:
+        """Atomically check and update lap progression for a rig.
+
+        Returns `(is_new_lap, prev_laps)` where `is_new_lap` is True only when
+        `completed_laps > prev_laps` and the rig's race telemetry is armed.
+        """
+        with self._lock:
+            r_obj = self._rigs.get(rig_id)
+            if not r_obj:
+                return False, 0
+            prev_laps = int(r_obj.get("last_lap_count", 0) or 0)
+            race_armed = bool(r_obj.get("race_armed", True))
+
+            if completed_laps == 0:
+                r_obj["last_lap_count"] = 0
+                r_obj["race_armed"] = True
+                return False, prev_laps
+            if completed_laps < prev_laps:
+                r_obj["last_lap_count"] = completed_laps
+                r_obj["race_armed"] = True
+                return False, prev_laps
+            if completed_laps > prev_laps:
+                r_obj["last_lap_count"] = completed_laps
+                if not race_armed:
+                    logger.debug("Rig %s: ignoring stale lap count %d before session reset", rig_id, completed_laps)
+                    return False, prev_laps
+                return True, prev_laps
+            return False, prev_laps
+
     def remove_stale_rigs(self, timeout: float = 10.0) -> list[str]:
         """Remove rigs with no heartbeat for `timeout` seconds. Returns removed IDs."""
         now = time.time()
@@ -310,10 +344,14 @@ class AppState:
             if not group:
                 return None
             for field in ("name", "mode", "track", "track_layout", "weather", "car_pool",
-                          "ai_count", "ai_difficulty", 
+                          "ai_count", "ai_difficulty",
+                          "ai_mode", "traffic_density", "traffic_max_speed_kph",
+                          "traffic_aggression", "traffic_two_way", "traffic_car_pool",
+                          "weather_fx_enabled", "rain_grip_reduction",
+                          "dynamic_weather", "weather_transition_sec",
                           "practice_enabled", "practice_time",
-                          "qualy_enabled", "qualy_time", 
-                          "race_enabled", "race_laps", 
+                          "qualy_enabled", "qualy_time",
+                          "race_enabled", "race_laps",
                           "penalties_enabled", "unlimited_fuel", "damage_enabled",
                           "allow_wrong_way", "sun_angle",
                           "time_mult", "session_duration_min",
@@ -444,6 +482,41 @@ class AppState:
         """Insert or update the session-best table (keeps only fastest lap per driver per session)."""
         self._leaderboard_db.upsert_session_best(entry)
 
+    def record_lap_atomic(
+        self,
+        entry: LeaderboardEntry,
+        *,
+        time_tol_ms: int = 25,
+        window_sec: float = 8.0,
+    ) -> tuple[bool, int | None]:
+        """Atomically deduplicate and persist a completed lap.
+
+        Returns `(recorded, prev_best_ms)` where `recorded` is True only if this
+        lap was newly inserted (not already submitted by another telemetry source)
+        and `prev_best_ms` is the prior track record before insertion.
+        """
+        with self._lock:
+            if self._leaderboard_db.has_recent_duplicate(
+                entry.rig_id,
+                entry.lap_time_ms,
+                entry.timestamp,
+                time_tol_ms=time_tol_ms,
+                window_sec=window_sec,
+            ):
+                return False, None
+
+            prev_best_ms: int | None = None
+            if entry.is_valid and entry.track:
+                existing_bests = self._leaderboard_db.get_by_track(entry.track, limit=1)
+                if existing_bests and existing_bests[0].lap_time_ms:
+                    prev_best_ms = existing_bests[0].lap_time_ms
+
+            self._leaderboard_db.insert(entry)
+            self._leaderboard.append(entry)
+            if entry.is_valid:
+                self._leaderboard_db.upsert_session_best(entry)
+            return True, prev_best_ms
+
     @property
     def leaderboard_db(self) -> LeaderboardDB:
         return self._leaderboard_db
@@ -523,6 +596,65 @@ class AppState:
     # Race session tracking (supports multiple concurrent sessions)
     # ------------------------------------------------------------------
 
+    def mark_session_podium_notified(self, session_id: str) -> bool:
+        """Return True once per session when scheduling podium Discord notification."""
+        with self._lock:
+            if not hasattr(self, "_notified_podium_sessions"):
+                self._notified_podium_sessions = set()
+            if session_id in self._notified_podium_sessions:
+                return False
+            self._notified_podium_sessions.add(session_id)
+            return True
+
+    def mark_session_finalized(self, session_id: str) -> bool:
+        """Return True once per session when scheduling final Ridge API lap sync."""
+        with self._lock:
+            if not hasattr(self, "_finalized_sessions"):
+                self._finalized_sessions = set()
+            if session_id in self._finalized_sessions:
+                return False
+            self._finalized_sessions.add(session_id)
+            return True
+
+    def mark_session_start_notified(self, session_id: str) -> bool:
+        """Return True once per session when scheduling race-start Discord debug notification."""
+        with self._lock:
+            if not hasattr(self, "_notified_start_sessions"):
+                self._notified_start_sessions = set()
+            if session_id in self._notified_start_sessions:
+                return False
+            self._notified_start_sessions.add(session_id)
+            return True
+
+    def get_recent_active_session(
+        self,
+        group_id: str | None = None,
+        rig_ids: list[str] | None = None,
+        max_age_sec: float = 10.0,
+    ) -> str | None:
+        """Return an active 'racing' session started within `max_age_sec` for the same target."""
+        now = time.time()
+        req_rids = set(rig_ids or [])
+        with self._lock:
+            if not hasattr(self, "_sessions"):
+                return None
+            for sid, sdata in self._sessions.items():
+                if sdata.get("status") != "racing":
+                    continue
+                started_at = float(sdata.get("started_at", 0) or 0)
+                if now - started_at > max_age_sec:
+                    continue
+                s_rids = set(sdata.get("rig_ids") or [])
+                if group_id is not None:
+                    if sdata.get("group_id") == group_id and (not req_rids or s_rids == req_rids):
+                        return sid
+                else:
+                    if req_rids and s_rids == req_rids:
+                        return sid
+                    if not req_rids and sdata.get("group_id") is None:
+                        return sid
+        return None
+
     def start_race_session(
         self,
         track: str,
@@ -569,46 +701,86 @@ class AppState:
         return session_id
 
     def finish_race_session(self, session_id: str | None = None, rig_ids: list[str] | None = None) -> list[str]:
-        """Mark sessions as finished and return the finished session IDs."""
+        """Mark sessions as finished and return newly finished session IDs (idempotent)."""
         finished_sids: list[str] = []
         with self._lock:
             if not hasattr(self, "_sessions"):
                 self._sessions = {}
+            if not hasattr(self, "_finished_session_ids"):
+                self._finished_session_ids = set()
             now = time.time()
+
+            def _clear_rigs_for_session(sid: str, session_rig_ids: object = None) -> None:
+                if isinstance(session_rig_ids, (list, tuple, set)):
+                    for rid in session_rig_ids:
+                        r_obj = self._rigs.get(str(rid))
+                        if r_obj and str(r_obj.get("current_session_id") or "") == sid:
+                            r_obj["current_session_id"] = None
+                for r_obj in self._rigs.values():
+                    if str(r_obj.get("current_session_id") or "") == sid:
+                        r_obj["current_session_id"] = None
+
+            def _record_finished(sid: str) -> None:
+                if sid not in self._finished_session_ids and sid not in finished_sids:
+                    self._finished_session_ids.add(sid)
+                    finished_sids.append(sid)
+
             if session_id and session_id in self._sessions:
-                if self._sessions[session_id].get("status") != "finished":
-                    self._sessions[session_id]["status"] = "finished"
-                    self._sessions[session_id]["finished_at"] = now
-                    finished_sids.append(session_id)
+                sdata = self._sessions[session_id]
+                if sdata.get("status") != "finished":
+                    sdata["status"] = "finished"
+                    sdata["finished_at"] = now
+                    _record_finished(session_id)
                     logger.info("Finished race session: %s", session_id)
+                _clear_rigs_for_session(session_id, sdata.get("rig_ids"))
+                if self._active_session and self._active_session.get("session_id") == session_id:
+                    self._active_session["status"] = "finished"
+                    self._active_session["finished_at"] = now
             elif rig_ids:
                 for sid, sdata in self._sessions.items():
                     s_rids = sdata.get("rig_ids", [])
-                    if any(r in s_rids for r in rig_ids):
+                    if isinstance(s_rids, (list, tuple, set)) and any(r in s_rids for r in rig_ids):
                         if sdata.get("status") != "finished":
                             sdata["status"] = "finished"
                             sdata["finished_at"] = now
-                            finished_sids.append(sid)
+                            _record_finished(sid)
                             logger.info("Finished race session for rigs %s: %s", rig_ids, sid)
+                        _clear_rigs_for_session(sid, s_rids)
+                        if self._active_session and self._active_session.get("session_id") == sid:
+                            self._active_session["status"] = "finished"
+                            self._active_session["finished_at"] = now
                 for rid in rig_ids:
                     r_obj = self._rigs.get(rid)
                     if r_obj and r_obj.get("current_session_id"):
                         csid = str(r_obj["current_session_id"])
-                        if csid not in finished_sids:
-                            finished_sids.append(csid)
                         r_obj["current_session_id"] = None
+                        sess = self._sessions.get(csid)
+                        if sess is not None:
+                            if sess.get("status") != "finished":
+                                sess["status"] = "finished"
+                                sess["finished_at"] = now
+                                _record_finished(csid)
+                            _clear_rigs_for_session(csid, sess.get("rig_ids"))
+                        else:
+                            _record_finished(csid)
             else:
                 for sid, sdata in self._sessions.items():
                     if sdata.get("status") == "racing":
                         sdata["status"] = "finished"
                         sdata["finished_at"] = now
-                        finished_sids.append(sid)
+                        _record_finished(sid)
                 for r_obj in self._rigs.values():
                     if r_obj.get("current_session_id"):
                         csid = str(r_obj["current_session_id"])
-                        if csid not in finished_sids:
-                            finished_sids.append(csid)
                         r_obj["current_session_id"] = None
+                        sess = self._sessions.get(csid)
+                        if sess is not None:
+                            if sess.get("status") != "finished":
+                                sess["status"] = "finished"
+                                sess["finished_at"] = now
+                                _record_finished(csid)
+                        else:
+                            _record_finished(csid)
                 if self._active_session:
                     self._active_session["status"] = "finished"
                     self._active_session["finished_at"] = now
@@ -631,11 +803,19 @@ class AppState:
                 self._sessions = {}
             if session_id:
                 self._sessions.pop(session_id, None)
+                self._finished_session_ids.discard(session_id)
+                self._notified_podium_sessions.discard(session_id)
+                self._finalized_sessions.discard(session_id)
+                self._notified_start_sessions.discard(session_id)
                 for rig in self._rigs.values():
                     if rig.get("current_session_id") == session_id:
                         rig["current_session_id"] = None
             else:
                 self._sessions.clear()
+                self._finished_session_ids.clear()
+                self._notified_podium_sessions.clear()
+                self._finalized_sessions.clear()
+                self._notified_start_sessions.clear()
                 self._active_session = None
                 self._latest_session_id = None
                 for rig in self._rigs.values():

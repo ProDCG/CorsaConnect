@@ -119,3 +119,28 @@ def test_notify_session_podium():
         assert "Driver B" in embed["fields"][1]["name"]
         assert "Driver C" in embed["fields"][2]["name"]
 
+
+def test_webhook_deduplication_suppresses_identical_payloads():
+    from apps.orchestrator.services.discord import clear_webhook_dedup_cache
+
+    clear_webhook_dedup_cache()
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_response = MagicMock()
+        mock_response.status = 204
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+
+        webhook_url = "https://discord.com/api/webhooks/test/dedup"
+        for _ in range(5):
+            send_discord_webhook(
+                webhook_url,
+                "🏆 Session Completed: Veterans Day",
+                "The race session at Monza has concluded!",
+                [{"name": "🥇 1st Place — Rig SR6", "value": "**Time:** 5:20.032", "inline": False}],
+            )
+
+        assert mock_urlopen.call_count == 1
+
+        # A distinct embed goes through normally
+        send_discord_webhook(webhook_url, "Different Title", "Different Desc", [])
+        assert mock_urlopen.call_count == 2
+

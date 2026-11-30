@@ -38,6 +38,7 @@ class HeartbeatService:
         self._fail_count: int = 0
         self._cycle: int = 0
         self._thread: threading.Thread | None = None
+        self._last_logged_state: tuple[str, str | None, bool] | None = None
 
     def start(self) -> None:
         """Launch the heartbeat loop in a daemon thread."""
@@ -141,8 +142,10 @@ class HeartbeatService:
                         except requests.RequestException:
                             pass
 
-                # Periodic status log
-                if self._cycle % 10 == 0 and not is_racing:
+                # Log status only when state/car/standalone mode changes
+                current_state = (self.agent.status, self.agent.selected_car, self.config.standalone_mode)
+                if current_state != self._last_logged_state:
+                    self._last_logged_state = current_state
                     mode = "[STANDALONE] " if self.config.standalone_mode else ""
                     logger.info(
                         "%sStatus=%s // Car=%s",

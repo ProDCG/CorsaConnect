@@ -59,6 +59,16 @@ class RigGroup(BaseModel):
     car_pool: list[str] = Field(default_factory=list)
     ai_count: int = 0
     ai_difficulty: int = 80  # 0-100 (AC's AI strength)
+    ai_mode: str = "race"  # "off" | "race" | "traffic"
+    traffic_density: int = 10  # AiPerPlayerTargetCount when ai_mode == "traffic"
+    traffic_max_speed_kph: int = 100
+    traffic_aggression: float = 0.5
+    traffic_two_way: bool = False
+    traffic_car_pool: list[str] = Field(default_factory=list)
+    weather_fx_enabled: bool = True
+    rain_grip_reduction: float = 0.15
+    dynamic_weather: bool = False
+    weather_transition_sec: int = 180
     practice_enabled: bool = False
     practice_time: int = 0
     qualy_enabled: bool = False
@@ -97,6 +107,16 @@ class RigGroupUpdate(BaseModel):
     car_pool: list[str] | None = None
     ai_count: int | None = None
     ai_difficulty: int | None = None
+    ai_mode: str | None = None
+    traffic_density: int | None = None
+    traffic_max_speed_kph: int | None = None
+    traffic_aggression: float | None = None
+    traffic_two_way: bool | None = None
+    traffic_car_pool: list[str] | None = None
+    weather_fx_enabled: bool | None = None
+    rain_grip_reduction: float | None = None
+    dynamic_weather: bool | None = None
+    weather_transition_sec: int | None = None
     practice_enabled: bool | None = None
     practice_time: int | None = None
     qualy_enabled: bool | None = None
@@ -167,6 +187,9 @@ class GlobalSettings(BaseModel):
     sync_source_path: str = r"\\ADMIN-PC\RidgeContent"
     sync_target_path: str = r"C:\Program Files (x86)\Steam\steamapps\common\assettocorsa"
     enable_csp: bool = False
+    server_backend: str = "auto"  # "auto" | "assettoserver" | "acserver"
+    assettoserver_path: str = ""
+    udp_plugin_base_port: int = 11000
     discord_webhook_url: str | None = None
     discord_channel_name: str | None = "#track-records"
     discord_notify_records: bool = True

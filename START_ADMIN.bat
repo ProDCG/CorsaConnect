@@ -20,6 +20,8 @@ REM --- Kill previous session ---
 taskkill /F /IM python.exe 2>nul
 taskkill /F /IM pythonw.exe 2>nul
 taskkill /F /IM node.exe 2>nul
+taskkill /F /IM AssettoServer.exe 2>nul
+taskkill /F /IM acServer.exe 2>nul
 taskkill /F /IM mumble-server.exe 2>nul
 taskkill /F /IM murmur.exe 2>nul
 timeout /t 2 /nobreak >nul
