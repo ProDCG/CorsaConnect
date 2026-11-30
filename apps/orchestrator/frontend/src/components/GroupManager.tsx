@@ -738,7 +738,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
                 race_laps: group.race_laps,
-                ai_count: group.ai_count,
+                ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
                 car_pool: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
                 use_server: group.mode === 'multiplayer',
@@ -760,7 +760,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
                 race_laps: group.race_laps,
-                ai_count: group.ai_count,
+                ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
                 car_pool: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
                 use_server: group.mode === 'multiplayer',
@@ -1755,28 +1755,35 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                         AI disabled — multiplayer grid contains human drivers only
                                     </p>
                                 ) : (selectedGroup.ai_mode ?? 'race') === 'race' ? (
-                                    <div className="flex items-center gap-4">
-                                        <div className="w-1/3">
-                                            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
-                                            <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
-                                                onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
-                                                className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
-                                        </div>
-                                        <div className={`flex-1 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
-                                            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
-                                            <div className="flex items-center gap-3">
-                                                <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
-                                                <input type="range" min={0} max={5} step={1}
-                                                    value={AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) >= 0 ? AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) : 3}
-                                                    onChange={e => updateGroup(selectedGroup.id, { ai_difficulty: AI_STEPS[parseInt(e.target.value)].value })}
-                                                    className="flex-1 accent-ridge-brand cursor-pointer h-1"
-                                                    disabled={selectedGroup.ai_count === 0} />
-                                                <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">5</span>
-                                                <span className="text-xs font-black w-24 text-right text-white/70">
-                                                    {selectedGroup.ai_count === 0 ? 'No AI' : `${AI_STEPS.find(s => s.value === selectedGroup.ai_difficulty)?.label ?? 'Medium'} (${selectedGroup.ai_difficulty})`}
-                                                </span>
+                                    <div className="space-y-2">
+                                        <div className="flex items-center gap-4">
+                                            <div className="w-1/3">
+                                                <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
+                                                <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
+                                                    onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
+                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
+                                            </div>
+                                            <div className={`flex-1 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
+                                                <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
+                                                <div className="flex items-center gap-3">
+                                                    <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
+                                                    <input type="range" min={0} max={5} step={1}
+                                                        value={AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) >= 0 ? AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) : 3}
+                                                        onChange={e => updateGroup(selectedGroup.id, { ai_difficulty: AI_STEPS[parseInt(e.target.value)].value })}
+                                                        className="flex-1 accent-ridge-brand cursor-pointer h-1"
+                                                        disabled={selectedGroup.ai_count === 0} />
+                                                    <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">5</span>
+                                                    <span className="text-xs font-black w-24 text-right text-white/70">
+                                                        {selectedGroup.ai_count === 0 ? 'No AI' : `${AI_STEPS.find(s => s.value === selectedGroup.ai_difficulty)?.label ?? 'Medium'} (${selectedGroup.ai_difficulty})`}
+                                                    </span>
+                                                </div>
                                             </div>
                                         </div>
+                                        {selectedGroup.mode === 'multiplayer' && selectedGroup.ai_count > 0 && (
+                                            <p className="text-[10px] text-white/40">
+                                                AssettoServer multiplayer AI spawns as spline AI in Practice/Trackday sessions (Practice is auto-enabled).
+                                            </p>
+                                        )}
                                     </div>
                                 ) : (
                                     <div className="space-y-3 bg-white/[0.02] border border-white/10 rounded-xl p-3">

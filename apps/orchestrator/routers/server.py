@@ -77,6 +77,12 @@ class AdminCommandRequest(BaseModel):
 _manager: ACServerManager | None = None
 
 
+def stop_all_servers() -> None:
+    """Stop all running dedicated servers and UDP bridges on shutdown."""
+    if _manager is not None:
+        _manager.stop_all()
+
+
 def create_router(state: AppState) -> APIRouter:
     """Create the server router bound to the given application state."""
     global _manager

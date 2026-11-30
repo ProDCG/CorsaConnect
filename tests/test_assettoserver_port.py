@@ -57,12 +57,22 @@ class TestExtraCfgGeneration(unittest.TestCase):
             )
             self.assertIn("EnableAi: true", yml)
             self.assertIn("MaxAiTargetCount: 6", yml)
+            self.assertIn("CorneringSpeedFactor:", yml)
             self.assertIn("TwoWayTraffic: false", yml)
             self.assertIn("EnableWeatherFx: true", yml)
-            self.assertIn("RainTrackGripReductionPercent: 15.0", yml)
-            self.assertNotIn("RandomWeatherPlugin", yml)
+            self.assertIn("MinimumCSPVersion: 1937", yml)
+            for forbidden in (
+                "RainTrackGripReductionPercent",
+                "Aggression",
+                "Consistency",
+                "MinRacingSkill",
+                "MaxRacingSkill",
+                "RandomWeatherPlugin",
+            ):
+                self.assertNotIn(forbidden, yml)
             self.assertNotIn("\t", yml)
             self.assertTrue((Path(tmpdir) / "cfg" / "extra_cfg.yml").is_file())
+            self.assertFalse((Path(tmpdir) / "cfg" / "plugin_random_weather_cfg.yml").exists())
 
     def test_traffic_mode_and_dynamic_weather_yml(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -79,16 +89,39 @@ class TestExtraCfgGeneration(unittest.TestCase):
                 rain_grip_reduction=0.25,
                 dynamic_weather=True,
                 weather_transition_sec=240,
-                write_to_disk=False,
+                write_to_disk=True,
             )
             self.assertIn("EnableAi: true", yml)
             self.assertIn("MaxAiTargetCount: 18", yml)
             self.assertIn("AiPerPlayerTargetCount: 12", yml)
             self.assertIn("MaxSpeedKph: 130", yml)
-            self.assertIn("Aggression: 0.65", yml)
             self.assertIn("TwoWayTraffic: true", yml)
+            self.assertIn("MinimumCSPVersion: 1937", yml)
             self.assertIn("EnablePlugins:\n  - RandomWeatherPlugin", yml)
-            self.assertIn("RainTrackGripReductionPercent: 25.0", yml)
+            for forbidden in (
+                "RainTrackGripReductionPercent",
+                "Aggression",
+                "Consistency",
+                "MinRacingSkill",
+                "MaxRacingSkill",
+            ):
+                self.assertNotIn(forbidden, yml)
+
+            rw_path = Path(tmpdir) / "cfg" / "plugin_random_weather_cfg.yml"
+            self.assertTrue(rw_path.is_file())
+            rw_text = rw_path.read_text(encoding="utf-8")
+            self.assertIn("MinTransitionDurationSeconds: 240", rw_text)
+            self.assertIn("MaxTransitionDurationSeconds: 480", rw_text)
+
+            # Disabling dynamic weather cleans up plugin_random_weather_cfg.yml
+            self.manager._write_extra_cfg_yml(
+                tmpdir,
+                ai_mode="traffic",
+                ai_count=18,
+                dynamic_weather=False,
+                write_to_disk=True,
+            )
+            self.assertFalse(rw_path.exists())
 
 
 class TestServerCfgAndEntryList(unittest.TestCase):
@@ -162,19 +195,74 @@ class TestServerCfgAndEntryList(unittest.TestCase):
                 qualy_time=0,
                 max_clients=12,
                 weather="7",
-                enable_csp=False,
+                enable_csp=True,
                 write_to_disk=False,
                 practice_enabled=False,
+                race_enabled=True,
                 udp_plugin_local_port=11000,
                 udp_plugin_address="127.0.0.1:11001",
                 ai_mode="traffic",
+                is_assettoserver=True,
+                ai_count=10,
             )
             assert cfg is not None
-            self.assertIn("TRACK=shuto_revival_project_beta\n", cfg)
+            self.assertIn("TRACK=csp/1937/../shuto_revival_project_beta\n", cfg)
+            self.assertNotIn("REAL_CONDITIONS_PARAMS=", cfg)
+            self.assertNotIn("[__CM_DYNAMIC_TRACK_OFF]", cfg)
             self.assertIn("UDP_PLUGIN_LOCAL_PORT=11000", cfg)
             self.assertIn("UDP_PLUGIN_ADDRESS=127.0.0.1:11001", cfg)
-            self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=0", cfg)
+            self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=90\nIS_OPEN=1\nINFINITE=1", cfg)
+            self.assertIn("[__CM_RACE_OFF]", cfg)
             self.assertIn("__CM_WFX_TYPE=7", cfg)
+
+            # AssettoServer race-AI also auto-enables Practice
+            as_race_cfg = self.manager._write_server_cfg(
+                config_dir=tmpdir,
+                name="RaceAI",
+                track="monza",
+                cars=["bmw_m3_e30"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=12,
+                weather="15",
+                enable_csp=False,
+                write_to_disk=False,
+                practice_enabled=False,
+                race_enabled=True,
+                ai_mode="race",
+                is_assettoserver=True,
+                ai_count=4,
+            )
+            assert as_race_cfg is not None
+            self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=90\nIS_OPEN=1\nINFINITE=1", as_race_cfg)
+            self.assertIn("[RACE]\nNAME=Race", as_race_cfg)
+
+            # Legacy Kunos acServer preserves csp/2000/../D/../ path & REAL_CONDITIONS_PARAMS
+            kunos_cfg = self.manager._write_server_cfg(
+                config_dir=tmpdir,
+                name="Kunos",
+                track="monza",
+                cars=["bmw_m3_e30"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=10,
+                qualy_time=0,
+                max_clients=10,
+                weather="15",
+                enable_csp=True,
+                write_to_disk=False,
+                is_assettoserver=False,
+            )
+            assert kunos_cfg is not None
+            self.assertIn("TRACK=csp/2000/../D/../monza\n", kunos_cfg)
+            self.assertIn("REAL_CONDITIONS_PARAMS=", kunos_cfg)
+            self.assertIn("[__CM_DYNAMIC_TRACK_OFF]", kunos_cfg)
 
     def test_preview_group_configs_in_memory(self) -> None:
         group = MagicMock()
@@ -239,6 +327,11 @@ class TestTrackAiSupport(unittest.TestCase):
 
             (tracks_root / "drift_pad" / "data").mkdir(parents=True)
 
+            # Multi-layout default resolution (e.g., ks_nordschleife -> nordschleife)
+            (tracks_root / "ks_nordschleife" / "nordschleife" / "ai").mkdir(parents=True)
+            (tracks_root / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.ai").write_bytes(b"spline")
+            (tracks_root / "ks_nordschleife" / "no_ai" / "data").mkdir(parents=True)
+
             root_res = check_track_ai_support(tmpdir, "track_root_ai")
             self.assertTrue(root_res["tracks_dir_found"])
             self.assertTrue(root_res["has_ai_spline"])
@@ -249,6 +342,13 @@ class TestTrackAiSupport(unittest.TestCase):
             no_ai_layout_res = check_track_ai_support(tmpdir, "track_layout_ai", "no_ai")
             self.assertFalse(no_ai_layout_res["has_ai_spline"])
 
+            nords_default_res = check_track_ai_support(tmpdir, "ks_nordschleife")
+            self.assertEqual(nords_default_res["layout_id"], "nordschleife")
+            self.assertTrue(nords_default_res["has_ai_spline"])
+
+            nords_no_ai_res = check_track_ai_support(tmpdir, "ks_nordschleife", "no_ai")
+            self.assertFalse(nords_no_ai_res["has_ai_spline"])
+
             drift_res = check_track_ai_support(tmpdir, "drift_pad")
             self.assertFalse(drift_res["has_ai_spline"])
 
@@ -256,6 +356,113 @@ class TestTrackAiSupport(unittest.TestCase):
             self.assertTrue(scanned["track_root_ai"].has_ai_spline)
             self.assertTrue(scanned["track_layout_ai"].has_ai_spline)
             self.assertFalse(scanned["drift_pad"].has_ai_spline)
+
+    def test_sync_backfills_layout_ai_and_start_server_checks(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ac_root = root / "ac"
+            cars_dir = ac_root / "content" / "cars"
+            tracks_dir = ac_root / "content" / "tracks"
+
+            # One valid car, one incomplete rig car missing data/ & data.acd
+            (cars_dir / "valid_car" / "data").mkdir(parents=True)
+            (cars_dir / "incomplete_car" / "ui").mkdir(parents=True)
+
+            # Multi-layout track initially synced without layout AI spline
+            (tracks_dir / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True)
+
+            as_dir = root / "as_bin"
+            as_dir.mkdir(parents=True)
+            exe_name = "AssettoServer.exe" if os.name == "nt" else "AssettoServer"
+            exe_path = as_dir / exe_name
+            exe_path.write_bytes(b"exe")
+            companion = as_dir / "companion.json"
+            companion.write_text("v1", encoding="utf-8")
+
+            work_dir = root / "servers"
+            work_dir.mkdir(parents=True)
+
+            state = MagicMock()
+            state.settings.content_folder = str(ac_root)
+            state.settings.server_backend = "assettoserver"
+            state.settings.assettoserver_path = str(exe_path)
+            state.settings.enable_csp = True
+            state.settings.udp_plugin_base_port = 11000
+
+            group = MagicMock()
+            group.rig_ids = ["rig-1"]
+            group.track_layout = None
+            group.ai_mode = "race"
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 100
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.traffic_car_pool = []
+            group.weather_fx_enabled = True
+            group.rain_grip_reduction = 0.0
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = False
+            group.qualy_enabled = False
+            group.race_enabled = True
+            group.penalties_enabled = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.allow_wrong_way = False
+            state.get_group.return_value = group
+            state.get_rig.return_value = {"selected_car": "incomplete_car", "driver_name": "Bob"}
+
+            manager = ACServerManager(state=state, ac_server_path="")
+            manager._work_dir = str(work_dir)
+
+            # Pre-seed server track dir without layout AI, then add layout AI in source
+            srv_dir = work_dir / "grp-1"
+            (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True)
+            (tracks_dir / "ks_nordschleife" / "nordschleife" / "ai").mkdir(parents=True)
+            (tracks_dir / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").write_bytes(b"aip")
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 4321
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res = manager.start_server(
+                    group_id="grp-1",
+                    group_name="Nords",
+                    track="ks_nordschleife",
+                    cars=["valid_car"],
+                    ai_count=3,
+                )
+
+            self.assertEqual(res["status"], "success")
+            self.assertIn("ai_warning", res)
+            self.assertIn("Practice session was auto-enabled", str(res["ai_warning"]))
+            self.assertEqual(res["validated_cars"], ["valid_car"])
+            self.assertTrue(
+                (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").is_file()
+            )
+            extra_opts = (srv_dir / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
+            self.assertIn("DISABLE_RAIN_PHYSICS=1", extra_opts)
+            self.assertEqual((srv_dir / "companion.json").read_text(encoding="utf-8"), "v1")
+
+            # Upgrading companion file refreshes target on next start
+            companion.write_text("v2-updated", encoding="utf-8")
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res2 = manager.start_server(
+                    group_id="grp-1",
+                    group_name="Nords",
+                    track="ks_nordschleife",
+                    cars=["valid_car"],
+                    ai_count=3,
+                )
+            self.assertEqual(res2["status"], "success")
+            self.assertEqual((srv_dir / "companion.json").read_text(encoding="utf-8"), "v2-updated")
 
 
 class TestUDPPluginBridge(unittest.TestCase):
@@ -484,6 +691,7 @@ class TestDiscordDeduplication(unittest.TestCase):
 
             fastapi_mod.APIRouter = _APIRouter  # type: ignore[attr-defined]
             fastapi_mod.BackgroundTasks = _BackgroundTasks  # type: ignore[attr-defined]
+            fastapi_mod.Request = object  # type: ignore[attr-defined]
             stubs["fastapi"] = fastapi_mod
 
         return stubs
@@ -650,6 +858,209 @@ class TestDiscordDeduplication(unittest.TestCase):
                     send_discord_webhook("https://discord.com/api/webhooks/test/direct", "Unique 2", "Desc")
                     self.assertIn("Unique 1", dispatched_webhooks)
                     self.assertIn("Unique 2", dispatched_webhooks)
+
+    def test_cross_source_lap_dedup_and_track_record_preserved(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = self._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+
+            from apps.orchestrator.routers.rigs import create_router as create_rigs_router
+            from apps.orchestrator.services.discord import clear_webhook_dedup_cache
+            from apps.orchestrator.state import AppState
+            from shared.models import RigStatusUpdate
+
+            clear_webhook_dedup_cache()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                s = state.settings
+                s.discord_webhook_url = "https://discord.com/api/webhooks/test/records"
+                s.discord_notify_records = True
+                s.discord_debug_webhook_url = "https://discord.com/api/webhooks/debug/laps"
+                s.discord_debug_lap_complete = True
+                s.ridge_auto_sync = True
+                s.ridge_api_key = "test-api-key"
+                state.settings = s
+
+                ridge_mock = MagicMock()
+                state.ridge_service = ridge_mock  # type: ignore[attr-defined]
+
+                group = state.create_group("GT3 Trackday", mode="multiplayer")
+                state.update_group(group.id, track="monza", car_pool=["ks_ferrari_488_gt3"])
+                state.upsert_rig(
+                    "SR1",
+                    {
+                        "ip": "127.0.0.1",
+                        "status": "racing",
+                        "driver_name": "Alice",
+                        "selected_car": "ks_ferrari_488_gt3",
+                        "race_armed": True,
+                        "last_lap_count": 0,
+                    },
+                )
+                state.add_rig_to_group(group.id, "SR1")
+                sid = state.start_race_session(
+                    track="monza",
+                    group_name="GT3 Trackday",
+                    group_id=group.id,
+                    rig_ids=["SR1"],
+                )
+
+                rigs_router = create_rigs_router(state)
+                routes = getattr(rigs_router, "routes", None)
+                if not isinstance(routes, dict):
+                    routes = {getattr(r, "path", ""): getattr(r, "endpoint", None) for r in rigs_router.routes}
+                update_rig_status = routes["/rigs/{rig_id}/status"]
+
+                bridge = ACServerUDPBridge(
+                    group_id=group.id,
+                    group_name="GT3 Trackday",
+                    track="monza",
+                    track_layout="",
+                    weather="15",
+                    server_plugin_port=11000,
+                    listen_port=11001,
+                    state=state,
+                    async_notifications=False,
+                )
+                conn_pkt = (
+                    bytes([ACSP_NEW_CONNECTION])
+                    + encode_utf32_string("Alice")
+                    + encode_utf32_string("76561198000000001")
+                    + bytes([0])
+                    + _encode_ascii("ks_ferrari_488_gt3")
+                    + _encode_ascii("red")
+                )
+                bridge.handle_packet(conn_pkt)
+
+                dispatched_titles: list[str] = []
+
+                def fake_urlopen(req: object, timeout: float = 5.0) -> MagicMock:
+                    import json as _json
+                    payload = _json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+                    dispatched_titles.append(payload["embeds"][0]["title"])
+                    resp = MagicMock()
+                    resp.status = 204
+                    resp.__enter__.return_value = resp
+                    return resp
+
+                def _drain_bg(bg: object) -> None:
+                    if hasattr(bg, "run_all"):
+                        bg.run_all()  # type: ignore[attr-defined]
+                    else:
+                        for task in getattr(bg, "tasks", []):
+                            task.func(*task.args, **task.kwargs)
+
+                def fake_request() -> object:
+                    req = MagicMock()
+                    req.headers = {}
+                    req.client = MagicMock()
+                    req.client.host = "127.0.0.1"
+                    return req
+
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    # Order A: UDP bridge records Lap 1 first (1:45.000), then rig heartbeat arrives
+                    lap1_pkt = bytes([ACSP_LAP_COMPLETED, 0]) + struct.pack("<IBB", 105000, 0, 0)
+                    bridge.handle_packet(lap1_pkt)
+
+                    bg1 = BackgroundTasks()
+                    asyncio.run(
+                        update_rig_status(
+                            "SR1",
+                            RigStatusUpdate(
+                                status="racing",
+                                telemetry={"completed_laps": 1, "last_lap_time": 105000, "last_lap_valid": True},
+                            ),
+                            fake_request(),
+                            bg1,
+                        )
+                    )
+                    _drain_bg(bg1)
+
+                    laps_after_a = state.leaderboard_db.get_by_session(sid)
+                    self.assertEqual(len(laps_after_a), 1)
+                    self.assertEqual(laps_after_a[0].lap_time_ms, 105000)
+                    record_embeds_a = [t for t in dispatched_titles if "track record" in t.lower()]
+                    self.assertEqual(len(record_embeds_a), 1)
+                    self.assertEqual(ridge_mock.sync_session_laps.call_count, 1)
+
+                    # Order B: Rig heartbeat records Lap 2 first (1:42.000), then UDP bridge packet arrives
+                    bg2 = BackgroundTasks()
+                    asyncio.run(
+                        update_rig_status(
+                            "SR1",
+                            RigStatusUpdate(
+                                status="racing",
+                                telemetry={"completed_laps": 2, "last_lap_time": 102000, "last_lap_valid": True},
+                            ),
+                            fake_request(),
+                            bg2,
+                        )
+                    )
+                    _drain_bg(bg2)
+
+                    lap2_pkt = bytes([ACSP_LAP_COMPLETED, 0]) + struct.pack("<IBB", 102000, 0, 0)
+                    bridge.handle_packet(lap2_pkt)
+
+                    laps_after_b = state.leaderboard_db.get_by_session(sid)
+                    self.assertEqual(len(laps_after_b), 2)
+                    record_embeds_b = [t for t in dispatched_titles if "track record" in t.lower()]
+                    self.assertEqual(len(record_embeds_b), 2)
+                    self.assertEqual(ridge_mock.sync_session_laps.call_count, 2)
+
+    def test_solo_ai_off_dispatches_zero_and_shutdown_stops_servers(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = self._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+
+            from apps.orchestrator.routers import server as server_router
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.state import AppState
+            from shared.models import Command
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                group = state.create_group("Solo Practice", mode="solo")
+                state.update_group(group.id, ai_mode="off", ai_count=5)
+                state.upsert_rig("SR1", {"ip": "10.0.0.10", "status": "idle", "selected_car": "abarth500"})
+                state.add_rig_to_group(group.id, "SR1")
+
+                cmd_router = create_commands_router(state)
+                routes = getattr(cmd_router, "routes", None)
+                if not isinstance(routes, dict):
+                    routes = {getattr(r, "path", ""): getattr(r, "endpoint", None) for r in cmd_router.routes}
+                send_group_cmd = routes["/command/group/{group_id}"]
+
+                bg = BackgroundTasks()
+                with patch("apps.orchestrator.routers.commands.dispatch_command") as mock_dispatch:
+                    asyncio.run(send_group_cmd(group.id, Command(rig_id="GROUP", action="LAUNCH_RACE"), bg))
+                    if hasattr(bg, "run_all"):
+                        bg.run_all()  # type: ignore[attr-defined]
+                    else:
+                        for task in getattr(bg, "tasks", []):
+                            task.func(*task.args, **task.kwargs)
+                    mock_dispatch.assert_called_once()
+                    dispatched_payload = mock_dispatch.call_args[0][2]
+                    self.assertEqual(dispatched_payload["ai_count"], 0)
+                    self.assertFalse(dispatched_payload["use_server"])
+
+                # Shutdown helper calls stop_all on active manager
+                mock_mgr = MagicMock()
+                prev_mgr = server_router._manager
+                try:
+                    server_router._manager = mock_mgr
+                    server_router.stop_all_servers()
+                    mock_mgr.stop_all.assert_called_once()
+                finally:
+                    server_router._manager = prev_mgr
 
 
 if __name__ == "__main__":

@@ -75,9 +75,12 @@ def test_write_extra_cfg_yml_traffic_and_weatherfx():
         assert "MaxSpeedKph: 110" in yml
         assert "TwoWayTraffic: true" in yml
         assert "EnableWeatherFx: true" in yml
-        assert "RainTrackGripReductionPercent: 20.0" in yml
+        assert "MinimumCSPVersion: 1937" in yml
         assert "RandomWeatherPlugin" in yml
+        for forbidden in ("RainTrackGripReductionPercent", "Aggression", "Consistency", "MinRacingSkill", "MaxRacingSkill"):
+            assert forbidden not in yml
         assert (Path(tmpdir) / "cfg" / "extra_cfg.yml").exists()
+        assert (Path(tmpdir) / "cfg" / "plugin_random_weather_cfg.yml").exists()
 
 
 def test_write_entry_list_assettoserver_roles():

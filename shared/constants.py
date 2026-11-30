@@ -190,6 +190,16 @@ CSP_WEATHER_FX_NAMES: dict[str, str] = {
 
 # --- Assetto Corsa Server Config ---
 
+DEFAULT_TRACK_LAYOUTS: dict[str, str] = {
+    "ks_nordschleife": "nordschleife",
+    "ks_silverstone": "gp",
+    "ks_brands_hatch": "gp",
+    "ks_red_bull_ring": "layout_gp",
+    "ks_vallelunga": "extended",
+    "highlands": "highlands",
+    "ks_barcelona": "layout_gp",
+}
+
 AC_SERVER_NAME: str = "Ridge-Link Racing"
 AC_SERVER_PASSWORD: str = "ridge"
 AC_ADMIN_PASSWORD: str = "ridgeadmin"

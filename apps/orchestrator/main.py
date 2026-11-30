@@ -60,6 +60,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Cleanup
     reaper_task.cancel()
     transport.close()
+    server.stop_all_servers()
     mumble_svc.stop()
     ridge_svc.stop()
     logger.info("Background services stopped")

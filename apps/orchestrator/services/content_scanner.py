@@ -11,6 +11,8 @@ import logging
 import os
 from dataclasses import dataclass, field
 
+from shared.constants import DEFAULT_TRACK_LAYOUTS
+
 logger = logging.getLogger("ridge.content_scanner")
 
 
@@ -84,12 +86,13 @@ def check_track_ai_support(
     content_folder: str, track_id: str, layout_id: str | None = None
 ) -> dict[str, object]:
     """Check whether a track (and optional layout) contains AI spline files."""
+    effective_layout = layout_id or DEFAULT_TRACK_LAYOUTS.get(track_id)
     tracks_dir = _resolve_tracks_dir(content_folder)
     if not tracks_dir:
         fallback_ai = track_id in _DEFAULT_AI_TRACKS
         return {
             "track_id": track_id,
-            "layout_id": layout_id,
+            "layout_id": effective_layout,
             "has_ai_spline": fallback_ai,
             "has_pit_lane": fallback_ai,
             "ai_files": ["ai/fast_lane.ai"] if fallback_ai else [],
@@ -100,7 +103,7 @@ def check_track_ai_support(
     if not os.path.isdir(track_dir):
         return {
             "track_id": track_id,
-            "layout_id": layout_id,
+            "layout_id": effective_layout,
             "has_ai_spline": False,
             "has_pit_lane": False,
             "ai_files": [],
@@ -108,11 +111,13 @@ def check_track_ai_support(
         }
 
     inspect_dirs: list[str] = []
-    if layout_id:
-        layout_dir = os.path.join(track_dir, layout_id)
+    if effective_layout:
+        layout_dir = os.path.join(track_dir, effective_layout)
         if os.path.isdir(layout_dir):
             inspect_dirs.append(layout_dir)
-        else:
+        if layout_id is None and (not os.path.isdir(layout_dir) or not _inspect_dir_ai_files(layout_dir)):
+            inspect_dirs.append(track_dir)
+        elif not inspect_dirs and layout_id is not None:
             inspect_dirs.append(track_dir)
     else:
         inspect_dirs.append(track_dir)
@@ -129,7 +134,7 @@ def check_track_ai_support(
 
     return {
         "track_id": track_id,
-        "layout_id": layout_id,
+        "layout_id": effective_layout,
         "has_ai_spline": has_ai_spline,
         "has_pit_lane": has_pit_lane,
         "ai_files": ai_files,

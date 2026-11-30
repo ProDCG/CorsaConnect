@@ -185,6 +185,7 @@ class ACServerUDPBridge:
         listen_port: int,
         state: AppState | None = None,
         ai_car_ids: set[int] | None = None,
+        async_notifications: bool = True,
     ) -> None:
         self.group_id = group_id
         self.group_name = group_name
@@ -195,6 +196,7 @@ class ACServerUDPBridge:
         self.listen_port = listen_port
         self.state = state
         self.ai_car_ids: set[int] = set(ai_car_ids) if ai_car_ids else set()
+        self._async_notifications = async_notifications
 
         self._lock = threading.Lock()
         self._running = False
@@ -556,6 +558,27 @@ class ACServerUDPBridge:
 
         return {"type": f"ACSP_{packet_id}"}
 
+    def _dispatch_side_effect(self, fn: object, *args: object) -> None:
+        """Run a side-effect callback in a background daemon thread (or inline when sync)."""
+        if not callable(fn):
+            return
+
+        def _runner() -> None:
+            try:
+                fn(*args)
+            except Exception as exc:
+                logger.warning("UDP bridge side-effect failed: %s", exc)
+
+        if not self._async_notifications:
+            _runner()
+            return
+
+        threading.Thread(
+            target=_runner,
+            name=f"udp-notify-{self.group_id}",
+            daemon=True,
+        ).start()
+
     def _maybe_record_lap(
         self,
         car_id: int,
@@ -594,16 +617,6 @@ class ACServerUDPBridge:
             or self.group_id
         )
 
-        # Deduplicate against SimHub/mmap telemetry submissions within 5 seconds
-        try:
-            recent_rows = self.state.leaderboard_db.get_all(limit=25)
-            for row in recent_rows:
-                if row.rig_id == rig_id and row.lap_time_ms is not None:
-                    if abs(row.lap_time_ms - lap_time_ms) <= 20 and abs(timestamp - row.timestamp) <= 5.0:
-                        return
-        except Exception:
-            pass
-
         from shared.models import LeaderboardEntry
 
         entry = LeaderboardEntry(
@@ -623,9 +636,15 @@ class ACServerUDPBridge:
             timestamp=timestamp,
             is_valid=is_valid,
         )
-        self.state.add_leaderboard_entry(entry)
-        if is_valid:
-            self.state.upsert_session_best(entry)
+        res = self.state.record_lap_atomic(entry)
+        if isinstance(res, tuple) and len(res) == 2:
+            recorded, prev_best_ms = bool(res[0]), res[1]
+        else:
+            recorded, prev_best_ms = False, None
+
+        if not recorded:
+            return
+
         logger.info(
             "UDP bridge recorded lap for %s (%s): lap %d, %d ms (valid=%s)",
             rig_id,
@@ -634,6 +653,86 @@ class ACServerUDPBridge:
             lap_time_ms,
             is_valid,
         )
+
+        from apps.orchestrator.services.discord import (
+            format_lap_time,
+            notify_track_record,
+            send_debug_notification,
+        )
+
+        settings = getattr(self.state, "settings", None)
+        driver_display = resolved_driver or rig_id
+        uuid_display = str(matched_rig.get("driver_uuid") or "N/A")
+
+        if not is_valid:
+            self._dispatch_side_effect(
+                send_debug_notification,
+                settings,
+                "invalid_lap",
+                f"⚠️ Invalid Lap Completed ({rig_id})",
+                f"Lap #{lap_num} on **{rig_id}** was marked invalid (cut/out-lap).",
+                {
+                    "Lap": lap_num,
+                    "Lap Time": format_lap_time(lap_time_ms),
+                    "Car": entry.car or "N/A",
+                    "Track": self.track or "N/A",
+                    "Valid": "False",
+                },
+                {
+                    "Rig": rig_id,
+                    "Driver": driver_display,
+                    "UUID": uuid_display,
+                },
+                {
+                    "Session ID": session_id,
+                    "Group": self.group_name,
+                },
+            )
+            return
+
+        self._dispatch_side_effect(
+            send_debug_notification,
+            settings,
+            "lap_complete",
+            f"⏱️ Lap #{lap_num} Completed — {rig_id}",
+            f"**{driver_display}** completed lap #{lap_num} in **{format_lap_time(lap_time_ms)}**.",
+            {
+                "Lap Time": format_lap_time(lap_time_ms),
+                "Lap #": lap_num,
+                "Car": entry.car or "N/A",
+                "Track": self.track or "N/A",
+                "Valid": "True",
+            },
+            {
+                "Rig": rig_id,
+                "Driver": driver_display,
+                "UUID": uuid_display,
+            },
+            {
+                "Session ID": session_id,
+                "Group": self.group_name,
+            },
+        )
+
+        if settings and getattr(settings, "ridge_auto_sync", True) and getattr(settings, "ridge_api_key", None):
+            ridge_svc = getattr(self.state, "ridge_service", None)
+            if ridge_svc:
+                self._dispatch_side_effect(ridge_svc.sync_session_laps, session_id, False)
+
+        webhook_url = getattr(settings, "discord_webhook_url", None) if settings else None
+        notify_records = getattr(settings, "discord_notify_records", True) if settings else True
+        if webhook_url and notify_records and self.track:
+            if prev_best_ms is None or lap_time_ms < prev_best_ms:
+                self._dispatch_side_effect(
+                    notify_track_record,
+                    str(webhook_url),
+                    entry.driver_name or "",
+                    self.track,
+                    entry.car or "",
+                    lap_time_ms,
+                    rig_id,
+                    prev_best_ms,
+                )
 
     def get_status(self) -> dict[str, object]:
         """Return live telemetry/plugin snapshot for this group's server."""

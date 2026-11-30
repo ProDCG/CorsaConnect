@@ -416,7 +416,8 @@ def create_router(state: AppState) -> APIRouter:
                     payload["race_laps"] = payload.get("race_laps") or group.race_laps
                     payload["practice_time"] = payload.get("practice_time") or group.practice_time
                     payload["qualy_time"] = payload.get("qualy_time") or group.qualy_time
-                    payload["ai_count"] = group.ai_count
+                    eff_ai_mode = (getattr(group, "ai_mode", "race") or "race").lower()
+                    payload["ai_count"] = 0 if eff_ai_mode == "off" else group.ai_count
                     payload["ai_difficulty"] = group.ai_difficulty
                     payload["car_pool"] = group.car_pool
                     payload["session_duration_min"] = group.session_duration_min

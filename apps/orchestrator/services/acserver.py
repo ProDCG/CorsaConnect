@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 from apps.orchestrator.services.content_scanner import check_track_ai_support
 from apps.orchestrator.services.udp_plugin import ACServerUDPBridge
-from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER
+from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS
 
 if TYPE_CHECKING:
     from apps.orchestrator.state import AppState
@@ -549,20 +549,33 @@ class ACServerManager:
         else:
             eff_ai_count = max(0, ai_count)
 
-        # Validate track AI spline support before spawning AI/traffic
+        # Resolve effective track layout and validate track AI spline support before spawning AI/traffic
+        effective_track_layout = track_layout or DEFAULT_TRACK_LAYOUTS.get(track)
         ac_root = self._resolve_ac_root()
         ac_content_cars = os.path.join(ac_root, "content", "cars")
         ai_warning: str | None = None
         if eff_ai_mode in ("race", "traffic") and eff_ai_count > 0:
-            ai_support = check_track_ai_support(ac_root, track, track_layout)
+            ai_support = check_track_ai_support(ac_root, track, effective_track_layout)
             if ai_support.get("tracks_dir_found") and not ai_support.get("has_ai_spline"):
                 ai_warning = (
-                    f"Track '{track}'{'/' + track_layout if track_layout else ''} has no AI spline "
+                    f"Track '{track}'{'/' + effective_track_layout if effective_track_layout else ''} has no AI spline "
                     "(fast_lane.ai / fast_lane.aip); AI was disabled for this launch."
                 )
                 logger.warning(ai_warning)
                 eff_ai_mode = "off"
                 eff_ai_count = 0
+
+        if (
+            is_assettoserver
+            and eff_ai_mode == "race"
+            and eff_ai_count > 0
+            and not (getattr(group, "practice_enabled", False) if group else False)
+        ):
+            practice_note = (
+                "AssettoServer AI runs in Practice/Trackday mode (ambient spline AI); "
+                "Practice session was auto-enabled."
+            )
+            ai_warning = f"{ai_warning} {practice_note}" if ai_warning else practice_note
 
         # If no cars were provided (empty car_pool), auto-discover from disk
         if not cars:
@@ -602,12 +615,15 @@ class ACServerManager:
             if r:
                 rc = str(r.get("selected_car", ""))
                 if rc and rc != "None":
-                    # Only include rig car if it exists on disk too
-                    rc_dir = os.path.join(ac_content_cars, rc)
-                    if os.path.isdir(rc_dir):
+                    rc_valid, rc_rejected = self._validate_car_list([rc], ac_content_cars)
+                    if rc_valid:
                         all_cars_set.add(rc)
                     else:
-                        logger.warning("Rig '%s' selected car '%s' not found on disk — using default", rid, rc)
+                        reason = rc_rejected[0]["reason"] if rc_rejected else "invalid car"
+                        logger.warning(
+                            "Rig '%s' selected car '%s' rejected (%s) — using default",
+                            rid, rc, reason,
+                        )
 
         all_cars_list = sorted(all_cars_set)
         logger.info("Validated cars for server: %s", all_cars_list)
@@ -626,7 +642,7 @@ class ACServerManager:
         self._write_server_cfg(
             config_dir, group_name, track, all_cars_list, udp_port, tcp_port, http_port,
             race_laps, practice_time, qualy_time, total_slots, weather,
-            sun_angle, time_mult, enable_csp=use_csp_track_hack, track_layout=track_layout,
+            sun_angle, time_mult, enable_csp=enable_csp, track_layout=effective_track_layout,
             practice_enabled=getattr(group, "practice_enabled", False) if group else False,
             qualy_enabled=getattr(group, "qualy_enabled", False) if group else False,
             race_enabled=getattr(group, "race_enabled", True) if group else True,
@@ -636,6 +652,8 @@ class ACServerManager:
             udp_plugin_local_port=udp_plugin_local_port,
             udp_plugin_address=udp_plugin_address,
             ai_mode=eff_ai_mode,
+            is_assettoserver=is_assettoserver,
+            ai_count=eff_ai_count,
         )
 
         ai_car_ids = self._write_entry_list(
@@ -651,6 +669,7 @@ class ACServerManager:
         )
 
         extra_cfg_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
+        rw_cfg_path = os.path.join(config_dir, "cfg", "plugin_random_weather_cfg.yml")
         if is_assettoserver:
             self._write_extra_cfg_yml(
                 config_dir,
@@ -666,19 +685,27 @@ class ACServerManager:
                 dynamic_weather=eff_dynamic_weather,
                 weather_transition_sec=eff_weather_transition,
                 max_clients=total_slots,
+                enable_csp=enable_csp,
                 write_to_disk=True,
             )
-        elif os.path.isfile(extra_cfg_path):
-            try:
-                os.remove(extra_cfg_path)
-            except OSError:
-                pass
+        else:
+            for stale_cfg in (extra_cfg_path, rw_cfg_path):
+                if os.path.isfile(stale_cfg):
+                    try:
+                        os.remove(stale_cfg)
+                    except OSError:
+                        pass
 
         csp_ext_path = os.path.join(config_dir, "cfg", "csp_extra_options.ini")
         try:
+            extra_rules: list[str] = []
             if group and getattr(group, "allow_wrong_way", False):
-                with open(csp_ext_path, "w") as f:
-                    f.write("[EXTRA_RULES]\nALLOW_WRONG_WAY=1\n")
+                extra_rules.append("ALLOW_WRONG_WAY=1")
+            if is_assettoserver and eff_weather_fx and eff_rain_grip <= 0:
+                extra_rules.append("DISABLE_RAIN_PHYSICS=1")
+            if extra_rules:
+                with open(csp_ext_path, "w", encoding="utf-8") as f:
+                    f.write("[EXTRA_RULES]\n" + "\n".join(extra_rules) + "\n")
             elif os.path.exists(csp_ext_path):
                 os.remove(csp_ext_path)
         except Exception as e:
@@ -710,12 +737,21 @@ class ACServerManager:
                 continue  # Never load Kunos Steam DLLs inside AssettoServer
             src_path = os.path.join(ac_server_dir, extra)
             dst_path = os.path.join(config_dir, extra)
-            if os.path.exists(dst_path):
-                continue
             try:
                 if os.path.isfile(src_path):
-                    shutil.copy2(src_path, dst_path)
+                    needs_copy = not os.path.exists(dst_path)
+                    if not needs_copy:
+                        src_stat = os.stat(src_path)
+                        dst_stat = os.stat(dst_path)
+                        needs_copy = (
+                            src_stat.st_size != dst_stat.st_size
+                            or int(src_stat.st_mtime) != int(dst_stat.st_mtime)
+                        )
+                    if needs_copy:
+                        shutil.copy2(src_path, dst_path)
                 elif os.path.isdir(src_path):
+                    if os.path.exists(dst_path):
+                        continue
                     if IS_WINDOWS:
                         subprocess.run(
                             ["cmd", "/c", "mklink", "/J", dst_path, src_path],
@@ -731,7 +767,7 @@ class ACServerManager:
             group_id=group_id,
             group_name=group_name,
             track=track,
-            track_layout=track_layout or "",
+            track_layout=effective_track_layout or "",
             weather=weather,
             server_plugin_port=udp_plugin_local_port,
             listen_port=udp_plugin_listen_port,
@@ -955,6 +991,8 @@ class ACServerManager:
         raw_base = getattr(self.state.settings, "udp_plugin_base_port", DEFAULT_UDP_PLUGIN_BASE_PORT)
         plugin_base = int(raw_base) if isinstance(raw_base, (int, str)) and str(raw_base).isdigit() else DEFAULT_UDP_PLUGIN_BASE_PORT
 
+        effective_track_layout = group.track_layout or DEFAULT_TRACK_LAYOUTS.get(group.track)
+
         # Generate in-memory previews dynamically when configs haven't been created on disk yet
         if not server_cfg:
             server_cfg = self._write_server_cfg(
@@ -972,9 +1010,9 @@ class ACServerManager:
                 group.weather,
                 group.sun_angle,
                 group.time_mult,
-                enable_csp=enable_csp and not is_assettoserver,
+                enable_csp=enable_csp,
                 write_to_disk=False,
-                track_layout=group.track_layout,
+                track_layout=effective_track_layout,
                 practice_enabled=group.practice_enabled,
                 qualy_enabled=group.qualy_enabled,
                 race_enabled=group.race_enabled,
@@ -984,6 +1022,8 @@ class ACServerManager:
                 udp_plugin_local_port=plugin_base,
                 udp_plugin_address=f"127.0.0.1:{plugin_base + 1}",
                 ai_mode=ai_mode,
+                is_assettoserver=is_assettoserver,
+                ai_count=eff_ai_count,
             ) or ""
 
         if not extra_cfg:
@@ -1001,6 +1041,7 @@ class ACServerManager:
                 dynamic_weather=bool(getattr(group, "dynamic_weather", False)),
                 weather_transition_sec=int(getattr(group, "weather_transition_sec", 180)),
                 max_clients=total_slots,
+                enable_csp=enable_csp,
                 write_to_disk=False,
             )
 
@@ -1082,14 +1123,22 @@ class ACServerManager:
                 except Exception as e:
                     logger.warning("Failed to sync track '%s': %s", track_base, e)
             else:
-                # Ensure AI spline directory is present if added after initial sync
+                # Ensure root and layout-level AI spline directories are synced if added later
                 src_ai = os.path.join(src, "ai")
                 dst_ai = os.path.join(dst, "ai")
-                if os.path.isdir(src_ai) and not os.path.isdir(dst_ai):
+                if os.path.isdir(src_ai):
                     try:
                         shutil.copytree(src_ai, dst_ai, dirs_exist_ok=True)
                     except Exception:
                         pass
+                try:
+                    for child in os.listdir(src):
+                        src_layout_ai = os.path.join(src, child, "ai")
+                        if os.path.isdir(src_layout_ai):
+                            dst_layout_ai = os.path.join(dst, child, "ai")
+                            shutil.copytree(src_layout_ai, dst_layout_ai, dirs_exist_ok=True)
+                except Exception:
+                    pass
         else:
             logger.warning("Track '%s' not found in main AC content: %s", track_base, src)
 
@@ -1113,29 +1162,24 @@ class ACServerManager:
         dynamic_weather: bool = False,
         weather_transition_sec: int = 180,
         max_clients: int = 10,
+        enable_csp: bool = False,
         write_to_disk: bool = True,
     ) -> str:
         """Generate AssettoServer extra_cfg.yml using pure Python (no PyYAML dependency)."""
         mode = (ai_mode or "race").lower()
         enable_ai = mode in ("race", "traffic") and (ai_count > 0 or mode == "traffic")
         skill = max(0.1, min(1.0, ai_difficulty / 100.0))
-        min_skill = round(max(0.1, skill - 0.1), 2)
-        max_skill = round(min(1.0, skill + 0.05), 2)
-
-        grip_pct = round(
-            max(0.0, min(100.0, rain_grip_reduction * 100.0 if rain_grip_reduction <= 1.0 else rain_grip_reduction)),
-            1,
-        )
 
         lines: list[str] = [
             "# Auto-generated by CorsaConnect Orchestrator for AssettoServer",
             f"EnableAi: {'true' if enable_ai else 'false'}",
         ]
 
-        if mode == "traffic":
+        if not enable_ai:
+            lines.append("AiParams: {}")
+        elif mode == "traffic":
             target_count = max(ai_count, traffic_density, 1)
             per_player = max(1, traffic_density)
-            aggr = round(max(0.0, min(1.0, traffic_aggression)), 2)
             lines.extend([
                 "AiParams:",
                 f"  MaxAiTargetCount: {target_count}",
@@ -1148,18 +1192,13 @@ class ACServerManager:
                 "  MaxSpawnDistancePoints: 400",
                 "  MinAiSafetyDistanceMeters: 15",
                 "  MaxAiSafetyDistanceMeters: 50",
-                f"  Aggression: {aggr}",
-                "  Consistency: 0.7",
-                f"  MinRacingSkill: {min_skill}",
-                f"  MaxRacingSkill: {max_skill}",
                 f"  MaxSpeedKph: {max(30, int(traffic_max_speed_kph))}",
                 "  CorneringSpeedFactor: 0.85",
                 f"  TwoWayTraffic: {'true' if traffic_two_way else 'false'}",
             ])
         else:
             race_ai_count = max(0, ai_count)
-            race_aggr = round(max(0.2, min(0.95, skill)), 2)
-            race_cons = round(max(0.4, min(0.98, 0.4 + 0.55 * skill)), 2)
+            corner_factor = round(0.85 + 0.3 * skill, 2)
             lines.extend([
                 "AiParams:",
                 f"  MaxAiTargetCount: {race_ai_count}",
@@ -1170,16 +1209,14 @@ class ACServerManager:
                 "  MaxSpawnDistancePoints: 200",
                 "  MinAiSafetyDistanceMeters: 5",
                 "  MaxAiSafetyDistanceMeters: 20",
-                f"  Aggression: {race_aggr}",
-                f"  Consistency: {race_cons}",
-                f"  MinRacingSkill: {min_skill}",
-                f"  MaxRacingSkill: {max_skill}",
+                f"  CorneringSpeedFactor: {corner_factor}",
                 "  TwoWayTraffic: false",
             ])
 
+        lines.append(f"EnableWeatherFx: {'true' if weather_fx_enabled else 'false'}")
+        if weather_fx_enabled or enable_csp:
+            lines.append("MinimumCSPVersion: 1937")
         lines.extend([
-            f"EnableWeatherFx: {'true' if weather_fx_enabled else 'false'}",
-            f"RainTrackGripReductionPercent: {grip_pct}",
             "IgnoreConfigurationErrors:",
             "  MissingCarChecksums: true",
             "  MissingTrackParams: true",
@@ -1189,17 +1226,36 @@ class ACServerManager:
 
         if dynamic_weather:
             lines.extend([
-                f"# Weather transition duration hint: {max(10, int(weather_transition_sec))}s",
                 "EnablePlugins:",
                 "  - RandomWeatherPlugin",
             ])
 
         yml_str = "\n".join(lines) + "\n"
         if write_to_disk:
-            yml_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
-            os.makedirs(os.path.dirname(yml_path), exist_ok=True)
+            cfg_dir = os.path.join(config_dir, "cfg")
+            os.makedirs(cfg_dir, exist_ok=True)
+            yml_path = os.path.join(cfg_dir, "extra_cfg.yml")
             with open(yml_path, "w", encoding="utf-8") as f:
                 f.write(yml_str)
+
+            rw_path = os.path.join(cfg_dir, "plugin_random_weather_cfg.yml")
+            if dynamic_weather:
+                t_sec = max(10, int(weather_transition_sec))
+                rw_yml = (
+                    "# Auto-generated by CorsaConnect Orchestrator for AssettoServer RandomWeatherPlugin\n"
+                    "MinWeatherDurationMinutes: 15\n"
+                    "MaxWeatherDurationMinutes: 45\n"
+                    f"MinTransitionDurationSeconds: {t_sec}\n"
+                    f"MaxTransitionDurationSeconds: {max(t_sec, t_sec * 2)}\n"
+                )
+                with open(rw_path, "w", encoding="utf-8") as f:
+                    f.write(rw_yml)
+            elif os.path.isfile(rw_path):
+                try:
+                    os.remove(rw_path)
+                except OSError:
+                    pass
+
             logger.info("Wrote extra_cfg.yml: ai_mode=%s enable_ai=%s weather_fx=%s", mode, enable_ai, weather_fx_enabled)
         return yml_str
 
@@ -1231,35 +1287,30 @@ class ACServerManager:
         udp_plugin_local_port: int | None = None,
         udp_plugin_address: str = "",
         ai_mode: str = "race",
+        is_assettoserver: bool = False,
+        ai_count: int = 0,
     ) -> str | None:
         """Write server_cfg.ini for an AC dedicated server."""
         if not cars:
             return None  # Cannot write server config without any cars
         car_str = ";".join(cars)
-        
-        if enable_csp:
+
+        use_kunos_csp_plugin = enable_csp and not is_assettoserver
+        if enable_csp and is_assettoserver:
+            base_track = f"csp/1937/../{track}"
+        elif use_kunos_csp_plugin:
             base_track = f"csp/2000/../D/../{track}"
         else:
             base_track = track
 
-        config_track = track_layout if track_layout else ""
-        
-        # We auto-assign their most common/expected layout if the user didn't specify one
-        default_layouts = {
-            "ks_nordschleife": "nordschleife",
-            "ks_silverstone": "gp",
-            "ks_brands_hatch": "gp",
-            "ks_red_bull_ring": "layout_gp",
-            "ks_vallelunga": "extended",
-            "highlands": "highlands",
-            "ks_barcelona": "layout_gp"
-        }
-        
-        if not config_track and track in default_layouts:
-            config_track = default_layouts[track]
+        config_track = track_layout or DEFAULT_TRACK_LAYOUTS.get(track, "")
 
-        # Traffic/freeroam sessions need Practice open so AssettoServer spawns ambient cars
-        effective_practice = practice_enabled or ((ai_mode or "").lower() == "traffic")
+        # AssettoServer traffic/AI requires Practice open; zero practice_time uses positive fallback + INFINITE=1
+        ai_mode_norm = (ai_mode or "race").lower()
+        is_traffic = ai_mode_norm == "traffic"
+        needs_ai_practice = is_traffic or (is_assettoserver and ai_mode_norm == "race" and ai_count > 0)
+        effective_practice = practice_enabled or needs_ai_practice
+        effective_race = race_enabled and not (is_assettoserver and is_traffic)
         plugin_local_port_str = str(udp_plugin_local_port) if udp_plugin_local_port else ""
 
         cfg = (
@@ -1329,11 +1380,14 @@ class ACServerManager:
 
         # Practice session — use __CM_PRACTICE_OFF to disable
         if effective_practice:
+            eff_practice_time = practice_time if practice_time > 0 else 90
+            infinite_line = "INFINITE=1\n" if (needs_ai_practice and practice_time <= 0) else ""
             cfg += (
                 f"[PRACTICE]\n"
                 f"NAME=Practice\n"
-                f"TIME={practice_time}\n"
+                f"TIME={eff_practice_time}\n"
                 f"IS_OPEN=1\n"
+                f"{infinite_line}"
                 f"\n"
             )
         else:
@@ -1364,7 +1418,7 @@ class ACServerManager:
             )
 
         # Race session — use __CM_RACE_OFF prefix when disabled
-        if race_enabled:
+        if effective_race:
             cfg += (
                 f"[RACE]\n"
                 f"NAME=Race\n"
@@ -1387,7 +1441,7 @@ class ACServerManager:
                 "\n"
             )
 
-        dyn_track_header = "[__CM_DYNAMIC_TRACK_OFF]" if enable_csp else "[DYNAMIC_TRACK]"
+        dyn_track_header = "[__CM_DYNAMIC_TRACK_OFF]" if use_kunos_csp_plugin else "[DYNAMIC_TRACK]"
         
         # Fallback if sun_angle is None
         if sun_angle is None:
@@ -1450,10 +1504,10 @@ class ACServerManager:
             f"REGISTER_TO_CM_LOBBY=1\n"
             f"\n"
             f"[__CM_PLUGIN]\n"
-            f"ACTIVE={1 if enable_csp else 0}\n"
+            f"ACTIVE={1 if use_kunos_csp_plugin else 0}\n"
             f"REAL_CONDITIONS=0\n"
         )
-        if enable_csp:
+        if use_kunos_csp_plugin:
             import json, base64
                 
             # Generate the real conditions JSON and encode it dynamically to ensure time is forced

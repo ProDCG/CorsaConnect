@@ -218,6 +218,8 @@ def create_router(state: AppState) -> APIRouter:
                     if is_valid is False or is_valid == 0:
                         logger.info("Rig %s lap %d completed but marked INVALID (out-lap/cut) — skipping leaderboard", rig_id, completed)
                         # Record invalid lap in raw laps DB if lap_time_ms is valid so it can be synced/inspected
+                        inv_recorded = True
+                        active_sid = str(rig.get("current_session_id") or state.get_latest_session_id() or (rig_group.id if rig_group else "session"))
                         if lap_time_ms and lap_time_ms > 0:
                             inv_entry = LeaderboardEntry(
                                 rig_id=rig_id,
@@ -230,42 +232,44 @@ def create_router(state: AppState) -> APIRouter:
                                 group_name=rig_group.name if rig_group else None,
                                 lap=int(completed),
                                 lap_time_ms=lap_time_ms,
-                                session_id=str(rig.get("current_session_id") or state.get_latest_session_id() or (rig_group.id if rig_group else "session")),
+                                session_id=active_sid,
                                 is_valid=False,
                             )
-                            state.add_leaderboard_entry(inv_entry)
-                        # Optional Discord debug notification for invalid lap
-                        background_tasks.add_task(
-                            send_debug_notification,
-                            state.settings,
-                            "invalid_lap",
-                            f"⚠️ Invalid Lap Completed ({rig_id})",
-                            f"Lap #{int(completed)} on **{rig_id}** was marked invalid (cut/out-lap).",
-                            {
-                                "Lap": int(completed),
-                                "Lap Time": format_lap_time(lap_time_ms),
-                                "Car": str(rig.get("selected_car") or "N/A"),
-                                "Track": track_name or "N/A",
-                                "Valid": "False",
-                            },
-                            {
-                                "Rig": rig_id,
-                                "Driver": str(rig.get("driver_name") or "Unassigned"),
-                                "UUID": str(rig.get("driver_uuid") or "N/A"),
-                            },
-                            {
-                                "Session ID": str(rig.get("current_session_id") or "N/A"),
-                                "Group": rig_group.name if rig_group else "N/A",
-                            },
-                        )
+                            inv_recorded, _ = state.record_lap_atomic(inv_entry)
+                        if inv_recorded:
+                            # Optional Discord debug notification for invalid lap
+                            background_tasks.add_task(
+                                send_debug_notification,
+                                state.settings,
+                                "invalid_lap",
+                                f"⚠️ Invalid Lap Completed ({rig_id})",
+                                f"Lap #{int(completed)} on **{rig_id}** was marked invalid (cut/out-lap).",
+                                {
+                                    "Lap": int(completed),
+                                    "Lap Time": format_lap_time(lap_time_ms),
+                                    "Car": str(rig.get("selected_car") or "N/A"),
+                                    "Track": track_name or "N/A",
+                                    "Valid": "False",
+                                },
+                                {
+                                    "Rig": rig_id,
+                                    "Driver": str(rig.get("driver_name") or "Unassigned"),
+                                    "UUID": str(rig.get("driver_uuid") or "N/A"),
+                                },
+                                {
+                                    "Session ID": str(rig.get("current_session_id") or "N/A"),
+                                    "Group": rig_group.name if rig_group else "N/A",
+                                },
+                            )
+                        else:
+                            logger.debug(
+                                "Rig %s invalid lap %d (%s ms) already recorded — skipping duplicate",
+                                rig_id,
+                                completed,
+                                lap_time_ms,
+                            )
                     else:
                         if lap_time_ms and lap_time_ms > 0:
-                            prev_best_ms: int | None = None
-                            if track_name:
-                                existing_bests = state.leaderboard_db.get_by_track(track_name, limit=1)
-                                if existing_bests and existing_bests[0].lap_time_ms:
-                                    prev_best_ms = existing_bests[0].lap_time_ms
-
                             active_sid = str(rig.get("current_session_id") or state.get_latest_session_id() or (rig_group.id if rig_group else "session"))
                             entry = LeaderboardEntry(
                                 rig_id=rig_id,
@@ -281,61 +285,67 @@ def create_router(state: AppState) -> APIRouter:
                                 session_id=active_sid,
                                 is_valid=True,
                             )
-                            state.add_leaderboard_entry(entry)
-                            # Also upsert into session_best (peak performance per driver)
-                            state.upsert_session_best(entry)
-                            logger.info(
-                                "Recorded lap for %s (driver: %s): lap %d, time: %d ms",
-                                rig_id, entry.driver_name, completed, lap_time_ms
-                            )
+                            recorded, prev_best_ms = state.record_lap_atomic(entry)
+                            if not recorded:
+                                logger.debug(
+                                    "Rig %s lap %d (%d ms) already recorded (e.g. via UDP bridge) — skipping duplicate",
+                                    rig_id,
+                                    completed,
+                                    lap_time_ms,
+                                )
+                            else:
+                                logger.info(
+                                    "Recorded lap for %s (driver: %s): lap %d, time: %d ms",
+                                    rig_id, entry.driver_name, completed, lap_time_ms
+                                )
 
-                            # Send Discord Debug Notification for completed lap if enabled
-                            background_tasks.add_task(
-                                send_debug_notification,
-                                state.settings,
-                                "lap_complete",
-                                f"⏱️ Lap #{int(completed)} Completed — {rig_id}",
-                                f"**{entry.driver_name or rig_id}** completed lap #{int(completed)} in **{format_lap_time(lap_time_ms)}**.",
-                                {
-                                    "Lap Time": format_lap_time(lap_time_ms),
-                                    "Lap #": int(completed),
-                                    "Car": entry.car or "N/A",
-                                    "Track": track_name or "N/A",
-                                    "Valid": "True",
-                                },
-                                {
-                                    "Rig": rig_id,
-                                    "Driver": entry.driver_name or "Unassigned",
-                                    "UUID": entry.driver_uuid or "N/A",
-                                },
-                                {
-                                    "Session ID": active_sid,
-                                    "Group": rig_group.name if rig_group else "N/A",
-                                },
-                            )
+                                # Send Discord Debug Notification for completed lap if enabled
+                                background_tasks.add_task(
+                                    send_debug_notification,
+                                    state.settings,
+                                    "lap_complete",
+                                    f"⏱️ Lap #{int(completed)} Completed — {rig_id}",
+                                    f"**{entry.driver_name or rig_id}** completed lap #{int(completed)} in **{format_lap_time(lap_time_ms)}**.",
+                                    {
+                                        "Lap Time": format_lap_time(lap_time_ms),
+                                        "Lap #": int(completed),
+                                        "Car": entry.car or "N/A",
+                                        "Track": track_name or "N/A",
+                                        "Valid": "True",
+                                    },
+                                    {
+                                        "Rig": rig_id,
+                                        "Driver": entry.driver_name or "Unassigned",
+                                        "UUID": entry.driver_uuid or "N/A",
+                                    },
+                                    {
+                                        "Session ID": active_sid,
+                                        "Group": rig_group.name if rig_group else "N/A",
+                                    },
+                                )
 
-                            # Auto-sync lap batch to Ridge API if enabled
-                            if getattr(state.settings, "ridge_auto_sync", True) and getattr(state.settings, "ridge_api_key", None):
-                                ridge_svc = getattr(state, "ridge_service", None)
-                                if ridge_svc:
-                                    background_tasks.add_task(ridge_svc.sync_session_laps, active_sid, False)
+                                # Auto-sync lap batch to Ridge API if enabled
+                                if getattr(state.settings, "ridge_auto_sync", True) and getattr(state.settings, "ridge_api_key", None):
+                                    ridge_svc = getattr(state, "ridge_service", None)
+                                    if ridge_svc:
+                                        background_tasks.add_task(ridge_svc.sync_session_laps, active_sid, False)
 
-                            # Check Discord notification for new all-time track record
-                            webhook_url = getattr(state.settings, "discord_webhook_url", None)
-                            notify_records = getattr(state.settings, "discord_notify_records", True)
-                            if webhook_url and notify_records and track_name:
-                                if prev_best_ms is None or lap_time_ms < prev_best_ms:
-                                    from apps.orchestrator.services.discord import notify_track_record
-                                    background_tasks.add_task(
-                                        notify_track_record,
-                                        str(webhook_url),
-                                        entry.driver_name or "",
-                                        track_name,
-                                        entry.car or "",
-                                        lap_time_ms,
-                                        rig_id,
-                                        prev_best_ms,
-                                    )
+                                # Check Discord notification for new all-time track record
+                                webhook_url = getattr(state.settings, "discord_webhook_url", None)
+                                notify_records = getattr(state.settings, "discord_notify_records", True)
+                                if webhook_url and notify_records and track_name:
+                                    if prev_best_ms is None or lap_time_ms < prev_best_ms:
+                                        from apps.orchestrator.services.discord import notify_track_record
+                                        background_tasks.add_task(
+                                            notify_track_record,
+                                            str(webhook_url),
+                                            entry.driver_name or "",
+                                            track_name,
+                                            entry.car or "",
+                                            lap_time_ms,
+                                            rig_id,
+                                            prev_best_ms,
+                                        )
 
         # Service connectivity indicators
         if update.simhub_connected is not None:

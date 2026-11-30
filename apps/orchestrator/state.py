@@ -482,6 +482,41 @@ class AppState:
         """Insert or update the session-best table (keeps only fastest lap per driver per session)."""
         self._leaderboard_db.upsert_session_best(entry)
 
+    def record_lap_atomic(
+        self,
+        entry: LeaderboardEntry,
+        *,
+        time_tol_ms: int = 25,
+        window_sec: float = 8.0,
+    ) -> tuple[bool, int | None]:
+        """Atomically deduplicate and persist a completed lap.
+
+        Returns `(recorded, prev_best_ms)` where `recorded` is True only if this
+        lap was newly inserted (not already submitted by another telemetry source)
+        and `prev_best_ms` is the prior track record before insertion.
+        """
+        with self._lock:
+            if self._leaderboard_db.has_recent_duplicate(
+                entry.rig_id,
+                entry.lap_time_ms,
+                entry.timestamp,
+                time_tol_ms=time_tol_ms,
+                window_sec=window_sec,
+            ):
+                return False, None
+
+            prev_best_ms: int | None = None
+            if entry.is_valid and entry.track:
+                existing_bests = self._leaderboard_db.get_by_track(entry.track, limit=1)
+                if existing_bests and existing_bests[0].lap_time_ms:
+                    prev_best_ms = existing_bests[0].lap_time_ms
+
+            self._leaderboard_db.insert(entry)
+            self._leaderboard.append(entry)
+            if entry.is_valid:
+                self._leaderboard_db.upsert_session_best(entry)
+            return True, prev_best_ms
+
     @property
     def leaderboard_db(self) -> LeaderboardDB:
         return self._leaderboard_db
