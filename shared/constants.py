@@ -107,6 +107,18 @@ class WeatherDef:
 
 
 WEATHER_OPTIONS: list[WeatherDef] = [
+    WeatherDef("0", "Light thunderstorm"),
+    WeatherDef("1", "Thunderstorm"),
+    WeatherDef("2", "Heavy thunderstorm"),
+    WeatherDef("3", "Light drizzle"),
+    WeatherDef("4", "Drizzle"),
+    WeatherDef("5", "Heavy drizzle"),
+    WeatherDef("6", "Light rain"),
+    WeatherDef("7", "Rain"),
+    WeatherDef("8", "Heavy rain"),
+    WeatherDef("9", "Light snow"),
+    WeatherDef("10", "Snow"),
+    WeatherDef("11", "Heavy snow"),
     WeatherDef("12", "Light sleet"),
     WeatherDef("13", "Sleet"),
     WeatherDef("14", "Heavy sleet"),
@@ -131,8 +143,62 @@ WEATHER_OPTIONS: list[WeatherDef] = [
     WeatherDef("None", "None"),
 ]
 
+# Maps numeric/string weather preset IDs to CSP WeatherFX names (AssettoServer /setcspweather)
+CSP_WEATHER_FX_NAMES: dict[str, str] = {
+    "0": "LightThunderstorm",
+    "1": "Thunderstorm",
+    "2": "HeavyThunderstorm",
+    "3": "LightDrizzle",
+    "4": "Drizzle",
+    "5": "HeavyDrizzle",
+    "6": "LightRain",
+    "7": "Rain",
+    "8": "HeavyRain",
+    "9": "LightSnow",
+    "10": "Snow",
+    "11": "HeavySnow",
+    "12": "LightSleet",
+    "13": "Sleet",
+    "14": "HeavySleet",
+    "15": "Clear",
+    "16": "FewClouds",
+    "17": "ScatteredClouds",
+    "18": "BrokenClouds",
+    "19": "OvercastClouds",
+    "20": "Fog",
+    "21": "Mist",
+    "22": "Smoke",
+    "23": "Haze",
+    "24": "Sand",
+    "25": "Dust",
+    "26": "Squalls",
+    "27": "Tornado",
+    "28": "Hurricane",
+    "29": "Cold",
+    "30": "Hot",
+    "31": "Windy",
+    "32": "Hail",
+    "0_sun": "Clear",
+    "1_nosun": "OvercastClouds",
+    "2_clouds": "ScatteredClouds",
+    "3_clear": "Clear",
+    "4_mid_clouds": "BrokenClouds",
+    "5_light_clouds": "FewClouds",
+    "6_heavy_clouds": "OvercastClouds",
+}
+
 
 # --- Assetto Corsa Server Config ---
+
+DEFAULT_TRACK_LAYOUTS: dict[str, str] = {
+    "ks_nordschleife": "nordschleife",
+    "ks_silverstone": "gp",
+    "ks_brands_hatch": "gp",
+    "ks_red_bull_ring": "layout_gp",
+    "ks_vallelunga": "extended",
+    "highlands": "highlands",
+    "ks_barcelona": "layout_gp",
+}
 
 AC_SERVER_NAME: str = "Ridge-Link Racing"
 AC_SERVER_PASSWORD: str = "ridge"

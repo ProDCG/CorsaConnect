@@ -70,6 +70,16 @@ export interface RigGroup {
     track_grip?: number
     freeplay?: boolean
     voice_channel?: string | null
+    ai_mode?: 'off' | 'race' | 'traffic'
+    traffic_density?: number
+    traffic_max_speed_kph?: number
+    traffic_aggression?: number
+    traffic_two_way?: boolean
+    traffic_car_pool?: string[]
+    weather_fx_enabled?: boolean
+    rain_grip_reduction?: number
+    dynamic_weather?: boolean
+    weather_transition_sec?: number
 }
 
 export interface Driver {
@@ -138,6 +148,11 @@ export interface GlobalSettings {
     ridge_poll_interval_sec?: number
     ridge_qr_ttl_sec?: number
     ridge_show_qr_on_rigs?: boolean
+
+    // AssettoServer & UDP Bridge Settings
+    server_backend?: 'auto' | 'assettoserver' | 'acserver'
+    assettoserver_path?: string
+    udp_plugin_base_port?: number
 }
 
 export interface Branding {

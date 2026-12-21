@@ -1,6 +1,16 @@
 import React, { useState, useEffect } from 'react'
-import { Settings, Save, HardDrive, Shield, Video, Image, CheckCircle2, AlertTriangle, RefreshCw, Send, Trash2, RotateCcw, Globe, Key, Eye, EyeOff, QrCode } from 'lucide-react'
+import { Settings, Save, HardDrive, Shield, Video, Image, CheckCircle2, AlertTriangle, RefreshCw, Send, Trash2, RotateCcw, Globe, Key, Eye, EyeOff, QrCode, Server, Download } from 'lucide-react'
 import { GlobalSettings, Branding } from '../../types'
+
+interface AssettoServerStatus {
+    installed: boolean
+    exe_path: string
+    install_dir: string
+    version: string
+    installed_at?: string
+    platform?: string
+    expected_asset?: string
+}
 
 export const SettingsModule: React.FC = () => {
     const [settings, setSettings] = useState<GlobalSettings | null>(null)
@@ -23,6 +33,13 @@ export const SettingsModule: React.FC = () => {
     const [logoUrl, setLogoUrl] = useState('')
     const [videoUrl, setVideoUrl] = useState('')
 
+    // AssettoServer engine & UDP bridge settings
+    const [serverBackend, setServerBackend] = useState<'auto' | 'assettoserver' | 'acserver'>('auto')
+    const [assettoserverPath, setAssettoserverPath] = useState('')
+    const [udpPluginBasePort, setUdpPluginBasePort] = useState(11000)
+    const [asStatus, setAsStatus] = useState<AssettoServerStatus | null>(null)
+    const [isInstallingAs, setIsInstallingAs] = useState(false)
+
     // Ridge Sim Racing API settings
     const [ridgeApiUrl, setRidgeApiUrl] = useState('https://theridge.fun/racing-api/')
     const [ridgeApiKey, setRidgeApiKey] = useState('')
@@ -33,6 +50,18 @@ export const SettingsModule: React.FC = () => {
     const [ridgeQrTtl, setRidgeQrTtl] = useState(600)
     const [ridgeShowQrOnRigs, setRidgeShowQrOnRigs] = useState(false)
     const [isTestingRidge, setIsTestingRidge] = useState(false)
+
+    const fetchAssettoServerStatus = async () => {
+        try {
+            const res = await fetch('/server/assettoserver/status')
+            if (res.ok) {
+                const data: AssettoServerStatus = await res.json()
+                setAsStatus(data)
+            }
+        } catch {
+            // Non-fatal if orchestrator endpoint is unavailable
+        }
+    }
 
     const fetchData = async () => {
         setIsLoading(true)
@@ -54,6 +83,9 @@ export const SettingsModule: React.FC = () => {
                 setRaceLaps(s.race_laps || 5)
                 setRaceTime(s.race_time || 15)
                 setAllowDrs(s.allow_drs !== false)
+                setServerBackend(s.server_backend || 'auto')
+                setAssettoserverPath(s.assettoserver_path || '')
+                setUdpPluginBasePort(s.udp_plugin_base_port || 11000)
                 setRidgeApiUrl(s.ridge_api_url || 'https://theridge.fun/racing-api/')
                 setRidgeApiKey(s.ridge_api_key || '')
                 setRidgeTestMode(Boolean(s.ridge_test_mode))
@@ -69,6 +101,8 @@ export const SettingsModule: React.FC = () => {
                 setLogoUrl(b.logo_url || '')
                 setVideoUrl(b.video_url || '')
             }
+
+            await fetchAssettoServerStatus()
         } catch (e) {
             console.error('Failed to load settings:', e)
         } finally {
@@ -79,6 +113,32 @@ export const SettingsModule: React.FC = () => {
     useEffect(() => {
         fetchData()
     }, [])
+
+    const handleInstallAssettoServer = async () => {
+        setIsInstallingAs(true)
+        try {
+            const res = await fetch('/server/assettoserver/install', { method: 'POST' })
+            const data = await res.json()
+            if (data.status === 'success') {
+                if (data.exe_path) setAssettoserverPath(data.exe_path)
+                setStatusMsg({
+                    type: 'success',
+                    text: `Installed AssettoServer ${data.version || ''} at ${data.exe_path}`,
+                })
+                await fetchAssettoServerStatus()
+            } else {
+                setStatusMsg({
+                    type: 'error',
+                    text: `AssettoServer install failed: ${data.message || 'Unknown error'}`,
+                })
+            }
+            setTimeout(() => setStatusMsg(null), 5000)
+        } catch (e: any) {
+            setStatusMsg({ type: 'error', text: `Install request failed: ${e.message}` })
+        } finally {
+            setIsInstallingAs(false)
+        }
+    }
 
     const handleSave = async () => {
         if (!settings) return
@@ -95,6 +155,9 @@ export const SettingsModule: React.FC = () => {
                 race_laps: raceLaps,
                 race_time: raceTime,
                 allow_drs: allowDrs,
+                server_backend: serverBackend,
+                assettoserver_path: assettoserverPath.trim(),
+                udp_plugin_base_port: Math.max(1024, Number(udpPluginBasePort) || 11000),
                 ridge_api_url: ridgeApiUrl.trim() || 'https://theridge.fun/racing-api/',
                 ridge_api_key: ridgeApiKey.trim() || null,
                 ridge_test_mode: ridgeTestMode,
@@ -559,6 +622,103 @@ export const SettingsModule: React.FC = () => {
                             className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold transition-all shadow-lg shadow-rose-600/30"
                         >
                             Clear Data
+                        </button>
+                    </div>
+                </div>
+
+                {/* 6. AssettoServer Engine & Dedicated Server */}
+                <div className="bg-ridge-panel/80 border border-white/10 rounded-2xl p-5 space-y-4 backdrop-blur-md">
+                    <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
+                            <Server className="w-4 h-4 text-sky-400" />
+                            AssettoServer Engine &amp; UDP Bridge
+                        </h3>
+                        <span
+                            className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                                asStatus?.installed
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}
+                        >
+                            {asStatus?.installed
+                                ? `Installed ${asStatus.version ? `(${asStatus.version})` : ''}`
+                                : 'Not Installed'}
+                        </span>
+                    </div>
+
+                    <p className="text-xs text-white/50">
+                        AssettoServer powers AI Traffic, Race Bots without Kunos limits, CSP WeatherFX/Rain, and the bidirectional ACSP UDP telemetry plugin.
+                    </p>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
+                                Server Backend
+                            </label>
+                            <select
+                                value={serverBackend}
+                                onChange={e => setServerBackend(e.target.value as 'auto' | 'assettoserver' | 'acserver')}
+                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
+                            >
+                                <option value="auto">Auto (Prefer AssettoServer, fallback acServer)</option>
+                                <option value="assettoserver">AssettoServer Only</option>
+                                <option value="acserver">Stock Kunos acServer.exe Only</option>
+                            </select>
+                        </div>
+
+                        <div>
+                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
+                                UDP Plugin Base Port
+                            </label>
+                            <input
+                                type="number"
+                                min={1024}
+                                max={65000}
+                                value={udpPluginBasePort}
+                                onChange={e => setUdpPluginBasePort(Number(e.target.value) || 11000)}
+                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
+                            />
+                        </div>
+                    </div>
+
+                    <div>
+                        <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
+                            AssettoServer Executable / Folder Path (Optional)
+                        </label>
+                        <input
+                            type="text"
+                            value={assettoserverPath}
+                            onChange={e => setAssettoserverPath(e.target.value)}
+                            placeholder="Auto-detected in data/assettoserver/"
+                            className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-white/25 font-mono focus:outline-none focus:border-sky-500"
+                        />
+                        {asStatus?.exe_path && (
+                            <p className="text-[10px] text-white/40 mt-1 font-mono truncate">
+                                Active binary: {asStatus.exe_path}
+                            </p>
+                        )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                        <button
+                            type="button"
+                            onClick={handleInstallAssettoServer}
+                            disabled={isInstallingAs}
+                            className="px-4 py-2 bg-sky-600/80 hover:bg-sky-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-lg shadow-sky-600/20"
+                        >
+                            {isInstallingAs ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                                <Download className="w-3.5 h-3.5" />
+                            )}
+                            {isInstallingAs ? 'Downloading AssettoServer...' : 'Download / Install AssettoServer'}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={fetchAssettoServerStatus}
+                            className="px-3 py-2 bg-white/5 hover:bg-white/10 text-white/60 hover:text-white rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all"
+                        >
+                            Re-check
                         </button>
                     </div>
                 </div>

@@ -423,22 +423,22 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             os.remove(last_race)
             logger.info("Deleted stale last_race.ini")
 
-        # --- DIAGNOSTIC: dump full race.ini content to log ---
-        logger.info("=" * 60)
-        logger.info("RACE.INI WRITTEN TO: %s", cfg_path)
-        logger.info("=" * 60)
+        # --- DIAGNOSTIC: dump full race.ini content at debug level ---
+        logger.debug("=" * 60)
+        logger.debug("RACE.INI WRITTEN TO: %s", cfg_path)
+        logger.debug("=" * 60)
         try:
             with open(cfg_path) as f:
                 written_content = f.read()
             for line in written_content.splitlines():
-                logger.info("  %s", line)
-            logger.info("=" * 60)
+                logger.debug("  %s", line)
+            logger.debug("=" * 60)
 
             # Verify critical values
             for check_key in ["SUN_ANGLE", "__CM_WEATHER_TYPE", "NAME=", "TRACK="]:
                 matches = [line for line in written_content.splitlines() if check_key in line]
                 for m in matches:
-                    logger.info("VERIFY %s: %s", check_key, m.strip())
+                    logger.debug("VERIFY %s: %s", check_key, m.strip())
 
             # Explicitly log the [REMOTE] section for multiplayer debugging
             remote_lines = []
@@ -451,10 +451,10 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
                 if in_remote:
                     remote_lines.append(line)
             if remote_lines:
-                logger.info("=== [REMOTE] SECTION ===")
+                logger.debug("=== [REMOTE] SECTION ===")
                 for rl in remote_lines:
-                    logger.info("  %s", rl)
-                logger.info("========================")
+                    logger.debug("  %s", rl)
+                logger.debug("========================")
         except Exception as ve:
             logger.warning("Verification read failed: %s", ve)
 
@@ -602,7 +602,7 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
 
     try:
         # Pre-launch verification: re-read race.ini to ensure nothing overwrote it
-        logger.info("--- PRE-LAUNCH CHECK (500ms after write) ---")
+        logger.debug("--- PRE-LAUNCH CHECK (500ms after write) ---")
         time.sleep(0.5)
 
         try:
@@ -610,9 +610,9 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
                 pre_launch = f.read()
             sun_lines = [line for line in pre_launch.splitlines() if "SUN_ANGLE" in line]
             weather_lines = [line for line in pre_launch.splitlines() if line.startswith("NAME=")]
-            logger.info("PRE-LAUNCH SUN_ANGLE: %s", sun_lines)
-            logger.info("PRE-LAUNCH WEATHER: %s", weather_lines)
-            logger.info("PRE-LAUNCH file size: %d bytes", len(pre_launch))
+            logger.debug("PRE-LAUNCH SUN_ANGLE: %s", sun_lines)
+            logger.debug("PRE-LAUNCH WEATHER: %s", weather_lines)
+            logger.debug("PRE-LAUNCH file size: %d bytes", len(pre_launch))
         except Exception as e:
             logger.warning("PRE-LAUNCH check failed: %s", e)
 

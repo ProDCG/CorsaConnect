@@ -72,12 +72,17 @@ def create_router(state: AppState) -> APIRouter:
         notify_podiums = getattr(state.settings, "discord_notify_podiums", False)
         ridge_svc = getattr(state, "ridge_service", None)
 
-        for sid in finished_sids:
-            # Finalize & sync laps with Ridge API if auto-sync is enabled
-            if ridge_svc and getattr(state.settings, "ridge_auto_sync", True) and getattr(state.settings, "ridge_api_key", None):
+        for sid in dict.fromkeys(finished_sids):
+            # Finalize & sync laps with Ridge API if auto-sync is enabled (once per session)
+            if (
+                ridge_svc
+                and getattr(state.settings, "ridge_auto_sync", True)
+                and getattr(state.settings, "ridge_api_key", None)
+                and state.mark_session_finalized(sid)
+            ):
                 bg_tasks.add_task(ridge_svc.sync_session_laps, sid, True)
 
-            if webhook_url and notify_podiums:
+            if webhook_url and notify_podiums and state.mark_session_podium_notified(sid):
                 from apps.orchestrator.services.discord import notify_session_podium
                 standings = state.leaderboard_db.get_session_standings(sid)
                 if standings:
@@ -91,7 +96,17 @@ def create_router(state: AppState) -> APIRouter:
         track_layout: str | None = None,
         bg_tasks: BackgroundTasks | None = None,
     ) -> str:
-        """Reuse an existing pre-registered check-in session for these rigs, or create a new one."""
+        """Reuse an existing pre-registered or recently started active session, or create a new one."""
+        recent_sid = state.get_recent_active_session(
+            group_id=group_id,
+            rig_ids=rig_ids,
+            max_age_sec=10.0,
+        )
+        if recent_sid:
+            for rid in rig_ids:
+                state.update_rig_field(rid, "show_qr", False)
+            return recent_sid
+
         existing_sid: str | None = None
         for rid in rig_ids:
             r_obj = state.get_rig(rid)
@@ -143,6 +158,7 @@ def create_router(state: AppState) -> APIRouter:
         if not rig:
             return {"status": "error", "message": "Rig not found"}
 
+        was_active = rig.get("status") in ("racing", "ready") or bool(rig.get("current_session_id"))
         new_status = action_status_map.get(command.action)
         if new_status:
             state.update_rig_field(command.rig_id, "status", new_status)
@@ -154,16 +170,17 @@ def create_router(state: AppState) -> APIRouter:
             state.update_rig_field(command.rig_id, "kill_requested_at", time.time())
             finished_sids = state.finish_race_session(rig_ids=[command.rig_id])
             _check_and_notify_podiums(finished_sids, background_tasks)
-            background_tasks.add_task(
-                send_debug_notification,
-                state.settings,
-                "race_stop",
-                f"🛑 Race Stopped — {command.rig_id}",
-                f"Dispatched `KILL_RACE` to **{command.rig_id}**.",
-                None,
-                {"Rigs": _format_rigs_with_drivers([command.rig_id])},
-                {"Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
-            )
+            if finished_sids or was_active:
+                background_tasks.add_task(
+                    send_debug_notification,
+                    state.settings,
+                    "race_stop",
+                    f"🛑 Race Stopped — {command.rig_id}",
+                    f"Dispatched `KILL_RACE` to **{command.rig_id}**.",
+                    None,
+                    {"Rigs": _format_rigs_with_drivers([command.rig_id])},
+                    {"Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
+                )
         elif command.action == "LAUNCH_RACE":
             # Clear any previous kill guard so the sled's "racing" heartbeat
             # isn't blocked — we're intentionally starting a new race.
@@ -181,16 +198,17 @@ def create_router(state: AppState) -> APIRouter:
                 track_layout=t_layout,
                 bg_tasks=background_tasks,
             )
-            background_tasks.add_task(
-                send_debug_notification,
-                state.settings,
-                "race_start",
-                f"🟢 Race Launched — {command.rig_id}",
-                f"Launching race on **{command.rig_id}** at **{track}**.",
-                {"Track": track, "Car": str(rig.get("selected_car") or command.car or "N/A")},
-                {"Rigs": _format_rigs_with_drivers([command.rig_id]), "UUID": str(rig.get("driver_uuid") or "N/A")},
-                {"Session ID": sid, "Group": gname},
-            )
+            if state.mark_session_start_notified(sid):
+                background_tasks.add_task(
+                    send_debug_notification,
+                    state.settings,
+                    "race_start",
+                    f"🟢 Race Launched — {command.rig_id}",
+                    f"Launching race on **{command.rig_id}** at **{track}**.",
+                    {"Track": track, "Car": str(rig.get("selected_car") or command.car or "N/A")},
+                    {"Rigs": _format_rigs_with_drivers([command.rig_id]), "UUID": str(rig.get("driver_uuid") or "N/A")},
+                    {"Session ID": sid, "Group": gname},
+                )
 
         if command.action == "SETUP_MODE":
             state.update_rig_field(command.rig_id, "selected_car", None)
@@ -214,30 +232,37 @@ def create_router(state: AppState) -> APIRouter:
             all_rids = [str(r["rig_id"]) for r in state.get_rigs()]
             track = command.track or "monza"
             sid = _reuse_or_start_session(track=track, group_name="Global Race", group_id=None, rig_ids=all_rids, bg_tasks=background_tasks)
-            background_tasks.add_task(
-                send_debug_notification,
-                state.settings,
-                "race_start",
-                "🟢 Global Race Launched",
-                f"Launching global race across **{len(all_rids)}** rig(s) at **{track}**.",
-                {"Track": track},
-                {"Rigs": _format_rigs_with_drivers(all_rids)},
-                {"Session ID": sid, "Group": "Global Race"},
-            )
+            if state.mark_session_start_notified(sid):
+                background_tasks.add_task(
+                    send_debug_notification,
+                    state.settings,
+                    "race_start",
+                    "🟢 Global Race Launched",
+                    f"Launching global race across **{len(all_rids)}** rig(s) at **{track}**.",
+                    {"Track": track},
+                    {"Rigs": _format_rigs_with_drivers(all_rids)},
+                    {"Session ID": sid, "Group": "Global Race"},
+                )
         elif command.action == "KILL_RACE":
-            all_rids = [str(r["rig_id"]) for r in state.get_rigs()]
+            all_rigs = state.get_rigs()
+            all_rids = [str(r["rig_id"]) for r in all_rigs]
+            was_any_active = any(
+                r.get("status") in ("racing", "ready") or bool(r.get("current_session_id"))
+                for r in all_rigs
+            )
             finished_sids = state.finish_race_session()
             _check_and_notify_podiums(finished_sids, background_tasks)
-            background_tasks.add_task(
-                send_debug_notification,
-                state.settings,
-                "race_stop",
-                "🛑 Global Race Stopped",
-                "Dispatched global `KILL_RACE` to all rigs.",
-                None,
-                {"Rigs": _format_rigs_with_drivers(all_rids)},
-                {"Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
-            )
+            if finished_sids or was_any_active:
+                background_tasks.add_task(
+                    send_debug_notification,
+                    state.settings,
+                    "race_stop",
+                    "🛑 Global Race Stopped",
+                    "Dispatched global `KILL_RACE` to all rigs.",
+                    None,
+                    {"Rigs": _format_rigs_with_drivers(all_rids)},
+                    {"Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
+                )
 
         for rig in state.get_rigs():
             rig_id = str(rig["rig_id"])
@@ -313,6 +338,10 @@ def create_router(state: AppState) -> APIRouter:
         # For KILL_RACE, explicitly mark ALL rigs in this group as idle
         # (even ones that may have gone stale from _rigs dict)
         if command.action == "KILL_RACE":
+            was_any_active = any(
+                r.get("status") in ("racing", "ready") or bool(r.get("current_session_id"))
+                for r in state.get_group_rigs(group_id)
+            )
             for rid in group.rig_ids:
                 state.update_rig_field(rid, "status", "idle")
                 state.update_rig_field(rid, "kill_requested_at", time.time())
@@ -320,16 +349,17 @@ def create_router(state: AppState) -> APIRouter:
                 state.update_rig_field(rid, "race_armed", False)
             finished_sids = state.finish_race_session(rig_ids=list(group.rig_ids))
             _check_and_notify_podiums(finished_sids, background_tasks)
-            background_tasks.add_task(
-                send_debug_notification,
-                state.settings,
-                "race_stop",
-                f"🛑 Group Race Stopped — {group.name}",
-                f"Stopped race for group **{group.name}** ({len(group.rig_ids)} rigs).",
-                {"Track": group.track},
-                {"Rigs": _format_rigs_with_drivers(list(group.rig_ids))},
-                {"Group": group.name, "Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
-            )
+            if finished_sids or was_any_active:
+                background_tasks.add_task(
+                    send_debug_notification,
+                    state.settings,
+                    "race_stop",
+                    f"🛑 Group Race Stopped — {group.name}",
+                    f"Stopped race for group **{group.name}** ({len(group.rig_ids)} rigs).",
+                    {"Track": group.track},
+                    {"Rigs": _format_rigs_with_drivers(list(group.rig_ids))},
+                    {"Group": group.name, "Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
+                )
             logger.info("KILL_RACE: set %d rigs to idle for group '%s'", len(group.rig_ids), group.name)
         elif command.action == "LAUNCH_RACE":
             for rid in group.rig_ids:
@@ -345,16 +375,17 @@ def create_router(state: AppState) -> APIRouter:
                 track_layout=group.track_layout,
                 bg_tasks=background_tasks,
             )
-            background_tasks.add_task(
-                send_debug_notification,
-                state.settings,
-                "race_start",
-                f"🟢 Group Race Launched — {group.name}",
-                f"Launching **{group.mode}** session for group **{group.name}** at **{track}**.",
-                {"Track": track, "Layout": group.track_layout or "default", "Weather": group.weather},
-                {"Rigs": _format_rigs_with_drivers(list(group.rig_ids))},
-                {"Session ID": sid, "Group": group.name, "Mode": group.mode},
-            )
+            if state.mark_session_start_notified(sid):
+                background_tasks.add_task(
+                    send_debug_notification,
+                    state.settings,
+                    "race_start",
+                    f"🟢 Group Race Launched — {group.name}",
+                    f"Launching **{group.mode}** session for group **{group.name}** at **{track}**.",
+                    {"Track": track, "Layout": group.track_layout or "default", "Weather": group.weather},
+                    {"Rigs": _format_rigs_with_drivers(list(group.rig_ids))},
+                    {"Session ID": sid, "Group": group.name, "Mode": group.mode},
+                )
             logger.info("LAUNCH_RACE: cleared kill guard, started session, and reset lap counts for %d rigs in group '%s'", len(group.rig_ids), group.name)
 
 
@@ -385,7 +416,8 @@ def create_router(state: AppState) -> APIRouter:
                     payload["race_laps"] = payload.get("race_laps") or group.race_laps
                     payload["practice_time"] = payload.get("practice_time") or group.practice_time
                     payload["qualy_time"] = payload.get("qualy_time") or group.qualy_time
-                    payload["ai_count"] = group.ai_count
+                    eff_ai_mode = (getattr(group, "ai_mode", "race") or "race").lower()
+                    payload["ai_count"] = 0 if eff_ai_mode == "off" else group.ai_count
                     payload["ai_difficulty"] = group.ai_difficulty
                     payload["car_pool"] = group.car_pool
                     payload["session_duration_min"] = group.session_duration_min
