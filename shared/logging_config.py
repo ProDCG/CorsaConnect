@@ -6,6 +6,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import re
+import sys
 
 _ACCESS_LINE_RE = re.compile(r'"(?P<method>[A-Z]+)\s+(?P<path>[^\s?"]+)[^"]*"\s+(?P<status>\d{3})')
 
@@ -97,11 +98,18 @@ def setup_logging(app_name: str, log_file: str, level: int = logging.INFO) -> No
 
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(formatter)
+    # When stderr is redirected to a file (e.g. START_ADMIN.bat -> ridge_crash.log),
+    # only emit warnings/errors to avoid unbounded duplicate crash logs.
+    try:
+        if not sys.stderr.isatty():
+            stream_handler.setLevel(logging.WARNING)
+    except Exception:
+        pass
 
     file_handler = RotatingFileHandler(
         str(log_path),
-        maxBytes=5_242_880,
-        backupCount=3,
+        maxBytes=2_097_152,
+        backupCount=1,
         encoding="utf-8",
     )
     file_handler.setFormatter(formatter)

@@ -727,7 +727,15 @@ class ACServerManager:
             return {"status": "error", "message": f"Could not copy server exe: {e}"}
 
         # Sync car/track content from main AC install to this server's content dir
-        self._sync_server_content(config_dir, all_cars_list, track, enable_csp=use_csp_track_hack)
+        # Note: AssettoServer with TRACK=csp/1937/../<track> resolves to content/tracks/csp/<track>,
+        # so CSP track placement is required for both backends, while Kunos surfaces.ini patching is legacy-only.
+        self._sync_server_content(
+            config_dir,
+            all_cars_list,
+            track,
+            enable_csp=enable_csp,
+            patch_surfaces=use_csp_track_hack,
+        )
 
         # Copy/link companion DLLs/plugins required by the selected server binary
         for extra in os.listdir(ac_server_dir):
@@ -780,6 +788,7 @@ class ACServerManager:
 
         # Launch server from the isolated per-group directory
         try:
+            self._cleanup_server_logs(config_dir, remove_output_log=False)
             log_path = os.path.join(config_dir, "server_output.log")
             logger.info("%s log -> %s", "AssettoServer" if is_assettoserver else "AC server", log_path)
             log_file = open(log_path, "w")
@@ -787,6 +796,7 @@ class ACServerManager:
                 proc = subprocess.Popen(
                     [local_exe],
                     cwd=config_dir,
+                    stdin=subprocess.DEVNULL,
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                     creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0,  # type: ignore[attr-defined]
@@ -797,11 +807,20 @@ class ACServerManager:
             # ── Health check: wait up to 3s to see if server stays alive ──
             for _ in range(6):
                 time.sleep(0.5)
-                if proc.poll() is not None:
+                polled = proc.poll()
+                current_log = self._read_text_optional(log_path) if is_assettoserver else ""
+                fatal_detected = is_assettoserver and self._has_fatal_startup_log(current_log)
+                if polled is not None or fatal_detected:
+                    if polled is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
                     if udp_bridge is not None:
                         udp_bridge.stop()
-                    crash_log = self._read_text_optional(log_path)[-3000:] or "(could not read log)"
-                    exit_code = proc.returncode
+                    crash_log = (current_log or self._read_text_optional(log_path))[-3000:] or "(could not read log)"
+                    exit_code = proc.returncode if proc.returncode is not None else -1
 
                     problem_cars: list[str] = []
                     for line in crash_log.splitlines():
@@ -900,8 +919,42 @@ class ACServerManager:
             except subprocess.TimeoutExpired:
                 server.process.kill()
 
+        # Delete completed session server logs so verbose AssettoServer logs don't accumulate
+        self._cleanup_server_logs(server.config_dir, remove_output_log=True)
+
         logger.info("Dedicated server (%s) stopped for '%s'", server.backend, server.group_name)
         return {"status": "success"}
+
+    @staticmethod
+    def _has_fatal_startup_log(log_text: str) -> bool:
+        """Detect fatal AssettoServer startup errors even if the process blocks on a keypress."""
+        if not log_text:
+            return False
+        return any(
+            marker in log_text
+            for marker in (
+                "AssettoServer has failed to start",
+                "Error starting server",
+                "Press any other key to exit",
+                " [FTL] ",
+            )
+        )
+
+    @staticmethod
+    def _cleanup_server_logs(config_dir: str, *, remove_output_log: bool = True) -> None:
+        """Remove accumulated AssettoServer/acServer log files to keep disk usage small."""
+        if not config_dir:
+            return
+        logs_dir = os.path.join(config_dir, "logs")
+        if os.path.isdir(logs_dir):
+            shutil.rmtree(logs_dir, ignore_errors=True)
+        if remove_output_log:
+            output_log = os.path.join(config_dir, "server_output.log")
+            if os.path.isfile(output_log):
+                try:
+                    os.remove(output_log)
+                except OSError:
+                    pass
 
     def stop_all(self) -> None:
         """Stop all running servers."""
@@ -1069,11 +1122,18 @@ class ACServerManager:
     # ------------------------------------------------------------------
 
     def _sync_server_content(
-        self, ac_server_dir: str, cars: list[str], track: str, enable_csp: bool = False
+        self,
+        ac_server_dir: str,
+        cars: list[str],
+        track: str,
+        enable_csp: bool = False,
+        *,
+        patch_surfaces: bool | None = None,
     ) -> None:
         """Copy car/track data from main AC install into the server's content dir."""
         main_content = self._resolve_ac_content_dir()
         server_content = os.path.join(ac_server_dir, "content")
+        should_patch_surfaces = enable_csp if patch_surfaces is None else patch_surfaces
 
         if not os.path.isdir(main_content):
             logger.warning("Main AC content dir not found: %s", main_content)
@@ -1110,7 +1170,7 @@ class ACServerManager:
                     shutil.copytree(src, dst, dirs_exist_ok=True)
                     logger.info("Synced track to server content: %s (CSP path: %s)", track_base, enable_csp)
 
-                    if enable_csp:
+                    if should_patch_surfaces:
                         surfaces_ini = os.path.join(dst, "data", "surfaces.ini")
                         if os.path.isfile(surfaces_ini):
                             with open(surfaces_ini, "r", encoding="utf-8", errors="ignore") as f:

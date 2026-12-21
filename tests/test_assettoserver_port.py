@@ -417,17 +417,23 @@ class TestTrackAiSupport(unittest.TestCase):
             manager = ACServerManager(state=state, ac_server_path="")
             manager._work_dir = str(work_dir)
 
-            # Pre-seed server track dir without layout AI, then add layout AI in source
+            # Pre-seed server CSP track dir without layout AI, then add layout AI in source
             srv_dir = work_dir / "grp-1"
-            (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True)
+            (srv_dir / "content" / "tracks" / "csp" / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True)
             (tracks_dir / "ks_nordschleife" / "nordschleife" / "ai").mkdir(parents=True)
             (tracks_dir / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").write_bytes(b"aip")
+
+            # Also seed an un-synced track with surfaces.ini to verify AssettoServer does NOT patch SURFACE_0
+            (tracks_dir / "monza" / "data").mkdir(parents=True)
+            (tracks_dir / "monza" / "data" / "surfaces.ini").write_text("[SURFACE_0]\nKEY=ROAD\n", encoding="utf-8")
+            (tracks_dir / "monza" / "ai").mkdir(parents=True)
+            (tracks_dir / "monza" / "ai" / "fast_lane.ai").write_bytes(b"monza-ai")
 
             fake_proc = MagicMock()
             fake_proc.poll.return_value = None
             fake_proc.pid = 4321
 
-            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc) as mock_popen, patch(
                 "apps.orchestrator.services.acserver.time.sleep"
             ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
                 res = manager.start_server(
@@ -439,15 +445,33 @@ class TestTrackAiSupport(unittest.TestCase):
                 )
 
             self.assertEqual(res["status"], "success")
+            import subprocess as _sp
+            self.assertEqual(mock_popen.call_args.kwargs.get("stdin"), _sp.DEVNULL)
             self.assertIn("ai_warning", res)
             self.assertIn("Practice session was auto-enabled", str(res["ai_warning"]))
             self.assertEqual(res["validated_cars"], ["valid_car"])
             self.assertTrue(
-                (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").is_file()
+                (srv_dir / "content" / "tracks" / "csp" / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").is_file()
             )
             extra_opts = (srv_dir / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
             self.assertIn("DISABLE_RAIN_PHYSICS=1", extra_opts)
             self.assertEqual((srv_dir / "companion.json").read_text(encoding="utf-8"), "v1")
+
+            # Verify fresh CSP track sync for AssettoServer puts ai/ under content/tracks/csp/<track> without patching surfaces.ini
+            manager._sync_server_content(str(srv_dir), ["valid_car"], "monza", enable_csp=True, patch_surfaces=False)
+            self.assertTrue((srv_dir / "content" / "tracks" / "csp" / "monza" / "ai" / "fast_lane.ai").is_file())
+            self.assertIn(
+                "[SURFACE_0]",
+                (srv_dir / "content" / "tracks" / "csp" / "monza" / "data" / "surfaces.ini").read_text(encoding="utf-8"),
+            )
+
+            # Seed AssettoServer logs/ folder and verify stop_server cleans up both logs/ and server_output.log
+            (srv_dir / "logs").mkdir(exist_ok=True)
+            (srv_dir / "logs" / "log-20261221.txt").write_text("huge debug log", encoding="utf-8")
+            self.assertTrue((srv_dir / "server_output.log").is_file())
+            manager.stop_server("grp-1")
+            self.assertFalse((srv_dir / "logs").exists())
+            self.assertFalse((srv_dir / "server_output.log").exists())
 
             # Upgrading companion file refreshes target on next start
             companion.write_text("v2-updated", encoding="utf-8")
@@ -463,6 +487,33 @@ class TestTrackAiSupport(unittest.TestCase):
                 )
             self.assertEqual(res2["status"], "success")
             self.assertEqual((srv_dir / "companion.json").read_text(encoding="utf-8"), "v2-updated")
+
+            # Fatal AssettoServer startup log while process waits on keypress must be caught & killed
+            hung_proc = MagicMock()
+            hung_proc.poll.return_value = None
+            hung_proc.returncode = None
+
+            def _fake_popen_fatal(_cmd: object, **kwargs: object) -> MagicMock:
+                stdout_f = kwargs.get("stdout")
+                if stdout_f is not None:
+                    stdout_f.write("[15:29:41 FTL] Error starting server\nAssettoServer has failed to start.\nPress any other key to exit\n")  # type: ignore[union-attr]
+                    stdout_f.flush()  # type: ignore[union-attr]
+                return hung_proc
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", side_effect=_fake_popen_fatal), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res_fatal = manager.start_server(
+                    group_id="grp-fatal",
+                    group_name="FatalGroup",
+                    track="monza",
+                    cars=["valid_car"],
+                    ai_count=3,
+                )
+            self.assertEqual(res_fatal["status"], "error")
+            self.assertIn("AssettoServer has failed to start", str(res_fatal.get("server_log", "")))
+            hung_proc.terminate.assert_called_once()
+            self.assertNotIn("grp-fatal", manager._servers)
 
 
 class TestUDPPluginBridge(unittest.TestCase):
