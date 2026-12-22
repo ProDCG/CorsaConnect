@@ -261,6 +261,8 @@ class ACServerInstance:
     udp_plugin_port: int | None = None
     udp_plugin_listen_port: int | None = None
     udp_bridge: ACServerUDPBridge | None = None
+    weather_fx_enabled: bool = True
+    csp_features: list[str] = field(default_factory=list)
 
 
 class ACServerManager:
@@ -863,6 +865,7 @@ class ACServerManager:
                 udp_plugin_port=udp_plugin_local_port,
                 udp_plugin_listen_port=udp_plugin_listen_port,
                 udp_bridge=udp_bridge,
+                weather_fx_enabled=eff_weather_fx,
             )
             self._servers[group_id] = server
             logger.info(
@@ -971,12 +974,67 @@ class ACServerManager:
             return (lan_ip, server.port, server.http_port)
         return None
 
+    _DEFAULT_ASSETTOSERVER_FEATURES: tuple[str, ...] = (
+        "SPECTATING_AWARE",
+        "LOWER_CLIENTS_SENDING_RATE",
+        "EMOJI",
+    )
+
+    @staticmethod
+    def _extract_csp_features(payload: object) -> list[str]:
+        """Extract deduplicated CSP feature tokens from server /INFO or /api/details JSON."""
+        if not isinstance(payload, dict):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for key in ("features", "extraFeatures", "cfeature"):
+            raw = payload.get(key)
+            if isinstance(raw, (list, tuple)):
+                items = [str(item).strip() for item in raw]
+            elif isinstance(raw, str):
+                items = [part.strip() for part in raw.split(",")]
+            else:
+                continue
+            for token in items:
+                if token and token not in seen:
+                    seen.add(token)
+                    result.append(token)
+        return result
+
+    @classmethod
+    def _fetch_server_csp_features(
+        cls,
+        http_port: int,
+        *,
+        weather_fx_enabled: bool = True,
+        timeout: float = 0.5,
+    ) -> list[str]:
+        """Query local AssettoServer HTTP metadata for advertised CSP feature flags."""
+        for path in ("/INFO", "/api/details"):
+            url = f"http://127.0.0.1:{http_port}{path}"
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                features = cls._extract_csp_features(payload)
+                if features:
+                    return features
+            except Exception:
+                continue
+        fallback: list[str] = ["WEATHERFX_V1"] if weather_fx_enabled else []
+        fallback.extend(cls._DEFAULT_ASSETTOSERVER_FEATURES)
+        return fallback
+
     def get_server_connection_info(self, group_id: str) -> dict[str, object] | None:
         """Get full connection metadata for a group's running server."""
         server = self._servers.get(group_id)
         if server and server.process and server.process.poll() is None:
             from shared.utils import get_local_ip
             lan_ip = get_local_ip()
+            if server.backend == "assettoserver" and not server.csp_features:
+                server.csp_features = self._fetch_server_csp_features(
+                    server.http_port,
+                    weather_fx_enabled=server.weather_fx_enabled,
+                )
             return {
                 "ip": lan_ip,
                 "port": server.port,
@@ -984,6 +1042,7 @@ class ACServerManager:
                 "server_name": f"Ridge - {server.group_name}",
                 "backend": server.backend,
                 "is_assettoserver": server.backend == "assettoserver",
+                "csp_features": list(server.csp_features) if server.backend == "assettoserver" else [],
             }
         return None
 

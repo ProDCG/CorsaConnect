@@ -1170,7 +1170,26 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
                 assert ini_ext is not None
                 ext_text = Path(ini_ext).read_text(encoding="utf-8")
                 self.assertIn("SERVER_NAME=Ridge - Mason\n", ext_text)
-                self.assertIn("__CM_EXTENDED=1", ext_text)
+                self.assertIn("__CM_EXTENDED=1\n", ext_text)
+                self.assertIn("__FEATURES=WEATHERFX_V1,SPECTATING_AWARE,LOWER_CLIENTS_SENDING_RATE,EMOJI", ext_text)
+
+                ini_custom = generate_race_ini(
+                    fake_cfg,
+                    {
+                        "car": "ks_abarth_595ss",
+                        "track": "monza",
+                        "use_server": True,
+                        "server_ip": "192.168.108.10",
+                        "server_port": 9600,
+                        "server_http_port": 8080,
+                        "server_name": "Ridge - Custom",
+                        "use_csp_extended": True,
+                        "csp_features": ["WEATHERFX_V1", "CUSTOM_FLAG", "WEATHERFX_V1"],
+                    },
+                )
+                assert ini_custom is not None
+                custom_text = Path(ini_custom).read_text(encoding="utf-8")
+                self.assertIn("__FEATURES=WEATHERFX_V1,CUSTOM_FLAG", custom_text)
 
                 ini_off = generate_race_ini(
                     fake_cfg,
@@ -1185,6 +1204,7 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
                 off_text = Path(ini_off).read_text(encoding="utf-8")
                 self.assertIn("SERVER_NAME=Ridge-Link\n", off_text)
                 self.assertIn("__CM_EXTENDED=0", off_text)
+                self.assertNotIn("__FEATURES=", off_text)
 
                 ini_kunos = generate_race_ini(
                     fake_cfg,
@@ -1200,6 +1220,53 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
                 kunos_text = Path(ini_kunos).read_text(encoding="utf-8")
                 self.assertIn("SERVER_NAME=Ridge - Legacy\n", kunos_text)
                 self.assertIn("__CM_EXTENDED=0", kunos_text)
+                self.assertNotIn("__FEATURES=", kunos_text)
+
+    def test_ensure_weather_fx_ini_preserves_pure_lcs(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.sled.launcher import _ensure_weather_fx_ini, generate_race_ini
+
+            ext_dir = Path(tmpdir) / "Documents" / "Assetto Corsa" / "cfg" / "extension"
+            wf_path = Path(_ensure_weather_fx_ini(str(ext_dir)))
+            default_text = wf_path.read_text(encoding="utf-8")
+            self.assertIn("[BASIC]\nENABLED=1\n", default_text)
+            self.assertIn("[CONTROLLER]\nACTIVE=1\nIMPLEMENTATION=pure\n", default_text)
+
+            pure_lcs = (
+                "[BASIC]\n"
+                "CONTROLLER='pureCtrl static'\n"
+                "IMPLEMENTATION=Pure LCS\n"
+                "\n"
+                "[CONTROLLER]\n"
+                "ACTIVE=0\n"
+                "IMPLEMENTATION=pure\n"
+                "\n"
+                "[__PLUGINS]\n"
+                "IMPLEMENTATION_SETTINGS=\n"
+            )
+            wf_path.write_text(pure_lcs, encoding="utf-8")
+
+            fake_cfg = MagicMock()
+            fake_cfg.rig_id = "SR4"
+            fake_cfg.default_car = "ks_abarth_595ss"
+            fake_cfg.local_ac_folder = tmpdir
+            fake_cfg.orchestrator_ip = "192.168.108.100"
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                generate_race_ini(fake_cfg, {"car": "ks_abarth_595ss", "track": "magione"})
+
+            merged = wf_path.read_text(encoding="utf-8")
+            self.assertIn("CONTROLLER='pureCtrl static'\n", merged)
+            self.assertIn("IMPLEMENTATION=Pure LCS\n", merged)
+            self.assertIn("ENABLED=1\n", merged)
+            self.assertIn("ACTIVE=1\n", merged)
+            self.assertIn("IMPLEMENTATION=pure\n", merged)
+            self.assertIn("[__PLUGINS]\nIMPLEMENTATION_SETTINGS=\n", merged)
+            self.assertEqual(merged.count("ENABLED="), 1)
+            self.assertEqual(merged.count("ACTIVE="), 1)
 
     def test_command_handler_forwards_missing_launch_params(self) -> None:
         import sys
@@ -1228,6 +1295,7 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
                     "use_server": True,
                     "server_name": "Ridge - Mason",
                     "use_csp_extended": True,
+                    "csp_features": ["WEATHERFX_V1", "EMOJI"],
                 }
             )
             agent.launch_race.assert_called_once()
@@ -1237,6 +1305,7 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
             self.assertTrue(forwarded["allow_wrong_way"])
             self.assertEqual(forwarded["server_name"], "Ridge - Mason")
             self.assertTrue(forwarded["use_csp_extended"])
+            self.assertEqual(forwarded["csp_features"], ["WEATHERFX_V1", "EMOJI"])
 
     def test_spectator_race_ini_csp_remote_fields(self) -> None:
         from unittest.mock import patch
@@ -1258,6 +1327,22 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
             text = Path(ini_path).read_text(encoding="utf-8")
             self.assertIn("SERVER_NAME=Ridge - Mason\n", text)
             self.assertIn("__CM_EXTENDED=1\n", text)
+            self.assertIn("__FEATURES=WEATHERFX_V1,SPECTATING_AWARE,LOWER_CLIENTS_SENDING_RATE,EMOJI\n", text)
+
+            ini_custom = _generate_spectator_race_ini(
+                server_ip="127.0.0.1",
+                server_port=9600,
+                server_http_port=8080,
+                track="monza",
+                config_track="",
+                car="ks_ferrari_488_gt3",
+                sun_angle=48.0,
+                server_name="Ridge - Mason",
+                use_csp_extended=True,
+                csp_features=["WEATHERFX_V1", "EMOJI"],
+            )
+            custom_text = Path(ini_custom).read_text(encoding="utf-8")
+            self.assertIn("__FEATURES=WEATHERFX_V1,EMOJI\n", custom_text)
 
             ini_default = _generate_spectator_race_ini(
                 server_ip="127.0.0.1",
@@ -1271,6 +1356,84 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
             default_text = Path(ini_default).read_text(encoding="utf-8")
             self.assertIn("SERVER_NAME=Ridge-Link\n", default_text)
             self.assertIn("__CM_EXTENDED=0\n", default_text)
+            self.assertNotIn("__FEATURES=", default_text)
+
+    def test_server_connection_info_fetches_and_falls_back_csp_features(self) -> None:
+        from unittest.mock import patch
+
+        from apps.orchestrator.services.acserver import ACServerInstance
+
+        self.assertEqual(
+            ACServerManager._extract_csp_features(
+                {"features": ["WEATHERFX_V1", "EMOJI", "WEATHERFX_V1"], "extraFeatures": "SPECTATING_AWARE, EMOJI"}
+            ),
+            ["WEATHERFX_V1", "EMOJI", "SPECTATING_AWARE"],
+        )
+        self.assertEqual(
+            ACServerManager._extract_csp_features({"cfeature": "WEATHERFX_V1,LOWER_CLIENTS_SENDING_RATE"}),
+            ["WEATHERFX_V1", "LOWER_CLIENTS_SENDING_RATE"],
+        )
+
+        state = MagicMock()
+        state.settings.content_folder = "/tmp/ac"
+        manager = ACServerManager(state=state, ac_server_path="")
+
+        alive_proc = MagicMock()
+        alive_proc.poll.return_value = None
+
+        # Live /INFO JSON response populates cached csp_features
+        manager._servers["grp-live"] = ACServerInstance(
+            group_id="grp-live",
+            group_name="Live",
+            port=9600,
+            http_port=8080,
+            process=alive_proc,
+            backend="assettoserver",
+            weather_fx_enabled=True,
+        )
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = b'{"features":["WEATHERFX_V1","SPECTATING_AWARE","EMOJI"]}'
+        fake_resp.__enter__.return_value = fake_resp
+        with patch("apps.orchestrator.services.acserver.urllib.request.urlopen", return_value=fake_resp), patch(
+            "shared.utils.get_local_ip", return_value="192.168.108.100"
+        ):
+            info = manager.get_server_connection_info("grp-live")
+        assert info is not None
+        self.assertEqual(info["csp_features"], ["WEATHERFX_V1", "SPECTATING_AWARE", "EMOJI"])
+
+        # Fallback when HTTP fails: WEATHERFX_V1 included iff weather_fx_enabled=True
+        manager._servers["grp-wfx-on"] = ACServerInstance(
+            group_id="grp-wfx-on",
+            group_name="WfxOn",
+            port=9601,
+            http_port=8081,
+            process=alive_proc,
+            backend="assettoserver",
+            weather_fx_enabled=True,
+        )
+        manager._servers["grp-wfx-off"] = ACServerInstance(
+            group_id="grp-wfx-off",
+            group_name="WfxOff",
+            port=9602,
+            http_port=8082,
+            process=alive_proc,
+            backend="assettoserver",
+            weather_fx_enabled=False,
+        )
+        with patch("apps.orchestrator.services.acserver.urllib.request.urlopen", side_effect=OSError("refused")), patch(
+            "shared.utils.get_local_ip", return_value="192.168.108.100"
+        ):
+            info_on = manager.get_server_connection_info("grp-wfx-on")
+            info_off = manager.get_server_connection_info("grp-wfx-off")
+        assert info_on is not None and info_off is not None
+        self.assertEqual(
+            info_on["csp_features"],
+            ["WEATHERFX_V1", "SPECTATING_AWARE", "LOWER_CLIENTS_SENDING_RATE", "EMOJI"],
+        )
+        self.assertEqual(
+            info_off["csp_features"],
+            ["SPECTATING_AWARE", "LOWER_CLIENTS_SENDING_RATE", "EMOJI"],
+        )
 
 
 if __name__ == "__main__":

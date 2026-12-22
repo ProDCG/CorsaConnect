@@ -86,6 +86,7 @@ class CommandHandler:
                 "server_http_port": payload.get("server_http_port", 8080),
                 "server_name": payload.get("server_name", ""),
                 "use_csp_extended": payload.get("use_csp_extended", False),
+                "csp_features": payload.get("csp_features", []),
                 "ai_count": payload.get("ai_count", 0),
                 "ai_difficulty": payload.get("ai_difficulty", 80),
                 "car_pool": payload.get("car_pool", []),

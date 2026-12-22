@@ -303,6 +303,15 @@ def create_router(state: AppState) -> APIRouter:
         # Resolve track config
         config_track = group.track_layout or ""
 
+        # Resolve advertised CSP features if available
+        conn_info = _manager.get_server_connection_info(group_id)
+        raw_feats = conn_info.get("csp_features") if isinstance(conn_info, dict) else None
+        csp_features = (
+            [str(f).strip() for f in raw_feats if str(f).strip()]
+            if isinstance(raw_feats, (list, tuple))
+            else None
+        )
+
         result = _spectator.launch(
             group_id=group_id,
             server_ip=server_ip,
@@ -319,6 +328,7 @@ def create_router(state: AppState) -> APIRouter:
                 server.backend == "assettoserver"
                 or bool(getattr(state.settings, "enable_csp", False))
             ),
+            csp_features=csp_features,
         )
         return result
 

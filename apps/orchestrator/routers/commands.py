@@ -319,6 +319,7 @@ def create_router(state: AppState) -> APIRouter:
         server_name: str = f"Ridge - {group.name}"
         server_backend: str = ""
         is_assettoserver: bool = False
+        csp_features: list[str] = []
         if command.action == "LAUNCH_RACE" and group.mode == "multiplayer":
             # Import the server manager to look up the running server's port
             from apps.orchestrator.routers.server import _manager as srv_mgr
@@ -332,6 +333,9 @@ def create_router(state: AppState) -> APIRouter:
                     server_name = str(conn_info.get("server_name") or server_name)
                     server_backend = str(conn_info.get("backend") or "")
                     is_assettoserver = bool(conn_info.get("is_assettoserver", server_backend == "assettoserver"))
+                    raw_feats = conn_info.get("csp_features")
+                    if isinstance(raw_feats, (list, tuple)):
+                        csp_features = [str(f).strip() for f in raw_feats if str(f).strip()]
                     logger.info(
                         "Multiplayer group '%s': server at %s:%d (backend=%s)",
                         group.name, server_ip, server_port, server_backend or "unknown",
@@ -457,6 +461,7 @@ def create_router(state: AppState) -> APIRouter:
                             is_assettoserver or getattr(state.settings, "enable_csp", False)
                         )
                         payload["server_backend"] = server_backend
+                        payload["csp_features"] = csp_features
                 background_tasks.add_task(dispatch_command, str(rig["ip"]), COMMAND_PORT, payload)
                 responses.append(f"Sled {rig_id}")
 

@@ -17,6 +17,127 @@ IS_WINDOWS = os.name == "nt"
 # Using Monza (central European) coords; difference between tracks is negligible.
 _DEFAULT_GEOTAG = (45.6156, 9.2811)
 
+# Default CSP feature flags matching Content Manager's AssettoServer [REMOTE] __FEATURES.
+_DEFAULT_CSP_FEATURES: tuple[str, ...] = (
+    "WEATHERFX_V1",
+    "SPECTATING_AWARE",
+    "LOWER_CLIENTS_SENDING_RATE",
+    "EMOJI",
+)
+
+
+def _normalize_csp_features(raw: object) -> list[str]:
+    """Normalize CSP feature flags from a list/tuple or comma-separated string."""
+    if isinstance(raw, (list, tuple)):
+        items = [str(item).strip() for item in raw]
+    elif isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in items:
+        if token and token not in seen:
+            seen.add(token)
+            result.append(token)
+    return result
+
+
+def _ensure_weather_fx_ini(ext_dir: str) -> str:
+    """Ensure WeatherFX is enabled in weather_fx.ini without wiping Pure LCS settings."""
+    os.makedirs(ext_dir, exist_ok=True)
+    weather_fx_path = os.path.join(ext_dir, "weather_fx.ini")
+    if not os.path.isfile(weather_fx_path):
+        with open(weather_fx_path, "w", encoding="utf-8") as wf:
+            wf.write(
+                "[BASIC]\n"
+                "ENABLED=1\n\n"
+                "[CONTROLLER]\n"
+                "ACTIVE=1\n"
+                "IMPLEMENTATION=pure\n"
+            )
+        return weather_fx_path
+
+    with open(weather_fx_path, "r", encoding="utf-8", errors="replace") as wf:
+        raw_lines = wf.readlines()
+
+    new_lines: list[str] = []
+    current_section = ""
+    seen_sections: set[str] = set()
+    basic_enabled_written = False
+    ctrl_active_written = False
+    ctrl_impl_seen = False
+
+    def _ensure_newline_before_append() -> None:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+
+    def _flush_section_defaults(section: str) -> None:
+        nonlocal basic_enabled_written, ctrl_active_written, ctrl_impl_seen
+        if section == "BASIC" and not basic_enabled_written:
+            new_lines.append("ENABLED=1\n")
+            basic_enabled_written = True
+        elif section == "CONTROLLER":
+            if not ctrl_active_written:
+                new_lines.append("ACTIVE=1\n")
+                ctrl_active_written = True
+            if not ctrl_impl_seen:
+                new_lines.append("IMPLEMENTATION=pure\n")
+                ctrl_impl_seen = True
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current_section:
+                trailing_blanks: list[str] = []
+                while new_lines and not new_lines[-1].strip():
+                    trailing_blanks.append(new_lines.pop())
+                _ensure_newline_before_append()
+                _flush_section_defaults(current_section)
+                new_lines.extend(reversed(trailing_blanks))
+            current_section = stripped[1:-1].strip().upper()
+            seen_sections.add(current_section)
+            new_lines.append(line)
+            continue
+
+        if "=" in stripped and not stripped.startswith((";", "#")):
+            key = stripped.split("=", 1)[0].strip().upper()
+            if current_section == "BASIC" and key == "ENABLED":
+                if not basic_enabled_written:
+                    new_lines.append("ENABLED=1\n")
+                    basic_enabled_written = True
+                continue
+            if current_section == "CONTROLLER" and key == "ACTIVE":
+                if not ctrl_active_written:
+                    new_lines.append("ACTIVE=1\n")
+                    ctrl_active_written = True
+                continue
+            if current_section == "CONTROLLER" and key == "IMPLEMENTATION":
+                ctrl_impl_seen = True
+
+        new_lines.append(line)
+
+    if current_section:
+        _ensure_newline_before_append()
+        _flush_section_defaults(current_section)
+
+    if "BASIC" not in seen_sections:
+        if new_lines:
+            _ensure_newline_before_append()
+            if new_lines[-1].strip():
+                new_lines.append("\n")
+        new_lines.extend(["[BASIC]\n", "ENABLED=1\n"])
+    if "CONTROLLER" not in seen_sections:
+        if new_lines:
+            _ensure_newline_before_append()
+            if new_lines[-1].strip():
+                new_lines.append("\n")
+        new_lines.extend(["[CONTROLLER]\n", "ACTIVE=1\n", "IMPLEMENTATION=pure\n"])
+
+    with open(weather_fx_path, "w", encoding="utf-8") as wf:
+        wf.writelines(new_lines)
+    return weather_fx_path
+
 # Content Manager weather type IDs — maps AC weather preset to CM's internal type.
 # Without the correct type, CM may override sun angle and weather settings.
 _CM_WEATHER_TYPES: dict[str, int] = {
@@ -280,7 +401,7 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         server_http_port = int(str(params.get("server_http_port", 8080) or 8080))
         server_name = str(params.get("server_name") or "").strip() or "Ridge-Link"
         use_csp_extended = bool(params.get("use_csp_extended", False))
-        lines.append(
+        remote_block = (
             f"\n[REMOTE]\n"
             f"ACTIVE={'1' if use_server else '0'}\n"
             f"SERVER_IP={server_ip}\n"
@@ -294,6 +415,10 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             f"SERVER_NAME={server_name}\n"
             f"__CM_EXTENDED={'1' if (use_server and use_csp_extended) else '0'}"
         )
+        if use_server and use_csp_extended:
+            csp_features = _normalize_csp_features(params.get("csp_features")) or list(_DEFAULT_CSP_FEATURES)
+            remote_block += f"\n__FEATURES={','.join(csp_features)}"
+        lines.append(remote_block)
 
         # [LIGHTING] — sun angle, time multiplier, and CM-specific weather fields
         try:
@@ -365,18 +490,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         with open(cfg_path, "w") as f:
             f.write(content)
 
-        # --- Write CSP weather_fx.ini sidecar ---
+        # --- Ensure CSP weather_fx.ini sidecar preserves existing Pure LCS config ---
         ext_dir = os.path.join(os.path.dirname(cfg_path), "extension")
-        os.makedirs(ext_dir, exist_ok=True)
-        weather_fx_path = os.path.join(ext_dir, "weather_fx.ini")
-        with open(weather_fx_path, "w") as wf:
-            wf.write(
-                "[BASIC]\n"
-                "ENABLED=1\n\n"
-                "[CONTROLLER]\n"
-                "ACTIVE=1\n"
-                "IMPLEMENTATION=pure\n"
-            )
+        weather_fx_path = _ensure_weather_fx_ini(ext_dir)
         logger.info("Wrote weather_fx.ini: %s", weather_fx_path)
 
         # --- Write CSP Extra Options (Wrong Way) ---

@@ -23,6 +23,14 @@ IS_WINDOWS = os.name == "nt"
 # Default car used for the spectator slot (any valid car that exists on disk)
 _SPECTATOR_CAR_FALLBACK = "ks_ferrari_488_gt3"
 
+# Default CSP feature flags matching Content Manager's AssettoServer [REMOTE] __FEATURES.
+_DEFAULT_CSP_FEATURES: tuple[str, ...] = (
+    "WEATHERFX_V1",
+    "SPECTATING_AWARE",
+    "LOWER_CLIENTS_SENDING_RATE",
+    "EMOJI",
+)
+
 # Monitor index (0 = primary, 1 = secondary)
 SPECTATOR_MONITOR_INDEX = 1
 
@@ -54,6 +62,7 @@ def _generate_spectator_race_ini(
     sun_angle: float,
     server_name: str = "",
     use_csp_extended: bool = False,
+    csp_features: list[str] | None = None,
 ) -> str:
     """Write a spectator_race.ini and return its path.
 
@@ -78,6 +87,11 @@ def _generate_spectator_race_ini(
         72: 48600, 88: 54000, 104: 59400, 120: 64800, 136: 70200, 163: 79200
     }
     time_seconds = time_map.get(int(sun_angle), 43200)
+
+    features_line = ""
+    if use_csp_extended:
+        feats = [str(f).strip() for f in (csp_features or []) if str(f).strip()] or list(_DEFAULT_CSP_FEATURES)
+        features_line = f"__FEATURES={','.join(feats)}\n"
 
     content = (
         "[RACE]\n"
@@ -120,6 +134,7 @@ def _generate_spectator_race_ini(
         "PASSWORD=\n"
         f"SERVER_NAME={server_name or 'Ridge-Link'}\n"
         f"__CM_EXTENDED={'1' if use_csp_extended else '0'}\n"
+        f"{features_line}"
         "\n[LIGHTING]\n"
         "SPECULAR_MULT=1.0\n"
         "CLOUD_SPEED=0.200\n"
@@ -452,6 +467,7 @@ class SpectatorService:
         monitor_index: int = SPECTATOR_MONITOR_INDEX,
         server_name: str = "",
         use_csp_extended: bool = False,
+        csp_features: list[str] | None = None,
     ) -> dict[str, object]:
         """Launch a spectator AC instance for the given group's server."""
         with self._lock:
@@ -470,6 +486,7 @@ class SpectatorService:
                     track, config_track, car, sun_angle,
                     server_name=server_name,
                     use_csp_extended=use_csp_extended,
+                    csp_features=csp_features,
                 )
             except Exception as e:
                 logger.error("Failed to generate spectator_race.ini: %s", e)
