@@ -52,6 +52,8 @@ def _generate_spectator_race_ini(
     config_track: str,
     car: str,
     sun_angle: float,
+    server_name: str = "",
+    use_csp_extended: bool = False,
 ) -> str:
     """Write a spectator_race.ini and return its path.
 
@@ -116,6 +118,8 @@ def _generate_spectator_race_ini(
         "TEAM=Spectator\n"
         "GUID=\n"
         "PASSWORD=\n"
+        f"SERVER_NAME={server_name or 'Ridge-Link'}\n"
+        f"__CM_EXTENDED={'1' if use_csp_extended else '0'}\n"
         "\n[LIGHTING]\n"
         "SPECULAR_MULT=1.0\n"
         "CLOUD_SPEED=0.200\n"
@@ -446,6 +450,8 @@ class SpectatorService:
         sun_angle: float,
         ac_path: str,
         monitor_index: int = SPECTATOR_MONITOR_INDEX,
+        server_name: str = "",
+        use_csp_extended: bool = False,
     ) -> dict[str, object]:
         """Launch a spectator AC instance for the given group's server."""
         with self._lock:
@@ -462,6 +468,8 @@ class SpectatorService:
                 ini_path = _generate_spectator_race_ini(
                     server_ip, server_port, server_http_port,
                     track, config_track, car, sun_angle,
+                    server_name=server_name,
+                    use_csp_extended=use_csp_extended,
                 )
             except Exception as e:
                 logger.error("Failed to generate spectator_race.ini: %s", e)

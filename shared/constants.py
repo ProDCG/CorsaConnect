@@ -34,6 +34,7 @@ DEFAULT_CONTENT_FOLDER: str = r"C:\Program Files (x86)\Steam\steamapps\common\as
 FIREWALL_PORTS: list[dict[str, str]] = [
     {"name": "Ridge AC UDP", "protocol": "UDP", "port": "9600"},
     {"name": "Ridge AC TCP", "protocol": "TCP", "port": "9600"},
+    {"name": "Ridge AC HTTP (8080)", "protocol": "TCP", "port": "8080"},
     {"name": "Ridge AC HTTP", "protocol": "TCP", "port": "8081"},
     {"name": "Ridge Link Heartbeat", "protocol": "UDP", "port": str(HEARTBEAT_PORT)},
     {"name": "Ridge Link Command", "protocol": "TCP", "port": str(COMMAND_PORT)},

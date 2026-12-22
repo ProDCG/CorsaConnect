@@ -278,6 +278,8 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         # [REMOTE]
         server_port = int(str(params.get("server_port", 9600) or 9600))
         server_http_port = int(str(params.get("server_http_port", 8080) or 8080))
+        server_name = str(params.get("server_name") or "").strip() or "Ridge-Link"
+        use_csp_extended = bool(params.get("use_csp_extended", False))
         lines.append(
             f"\n[REMOTE]\n"
             f"ACTIVE={'1' if use_server else '0'}\n"
@@ -288,7 +290,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             f"NAME={str(params.get('driver_name', '')).strip() or config.rig_id}\n"
             f"TEAM=Ridge-Link\n"
             f"GUID=\n"
-            f"PASSWORD="
+            f"PASSWORD=\n"
+            f"SERVER_NAME={server_name}\n"
+            f"__CM_EXTENDED={'1' if (use_server and use_csp_extended) else '0'}"
         )
 
         # [LIGHTING] — sun angle, time multiplier, and CM-specific weather fields

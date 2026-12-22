@@ -312,28 +312,45 @@ def create_router(state: AppState) -> APIRouter:
         responses: list[str] = []
         new_status = action_status_map.get(command.action, "idle")
 
-        # Resolve server IP + port for multiplayer groups
+        # Resolve server IP + port + CSP metadata for multiplayer groups
         server_ip: str | None = None
         server_port: int = 9600
         server_http_port: int = 8080
+        server_name: str = f"Ridge - {group.name}"
+        server_backend: str = ""
+        is_assettoserver: bool = False
         if command.action == "LAUNCH_RACE" and group.mode == "multiplayer":
             # Import the server manager to look up the running server's port
             from apps.orchestrator.routers.server import _manager as srv_mgr
             if srv_mgr:
-                srv_info = srv_mgr.get_server_ip_port(group_id)
-                if srv_info:
-                    server_ip = _get_orchestrator_ip()
-                    server_port = srv_info[1]
-                    server_http_port = srv_info[2]
+                get_conn = getattr(srv_mgr, "get_server_connection_info", None)
+                conn_info = get_conn(group_id) if callable(get_conn) else None
+                if isinstance(conn_info, dict):
+                    server_ip = str(conn_info.get("ip") or _get_orchestrator_ip())
+                    server_port = int(str(conn_info.get("port", 9600)))
+                    server_http_port = int(str(conn_info.get("http_port", 8080)))
+                    server_name = str(conn_info.get("server_name") or server_name)
+                    server_backend = str(conn_info.get("backend") or "")
+                    is_assettoserver = bool(conn_info.get("is_assettoserver", server_backend == "assettoserver"))
                     logger.info(
-                        "Multiplayer group '%s': server at %s:%d",
-                        group.name, server_ip, server_port,
+                        "Multiplayer group '%s': server at %s:%d (backend=%s)",
+                        group.name, server_ip, server_port, server_backend or "unknown",
                     )
                 else:
-                    logger.warning(
-                        "Multiplayer group '%s': no running server found! Rigs will launch offline.",
-                        group.name,
-                    )
+                    srv_info = srv_mgr.get_server_ip_port(group_id)
+                    if srv_info:
+                        server_ip = _get_orchestrator_ip()
+                        server_port = srv_info[1]
+                        server_http_port = srv_info[2]
+                        logger.info(
+                            "Multiplayer group '%s': server at %s:%d",
+                            group.name, server_ip, server_port,
+                        )
+                    else:
+                        logger.warning(
+                            "Multiplayer group '%s': no running server found! Rigs will launch offline.",
+                            group.name,
+                        )
 
         # For KILL_RACE, explicitly mark ALL rigs in this group as idle
         # (even ones that may have gone stale from _rigs dict)
@@ -435,6 +452,11 @@ def create_router(state: AppState) -> APIRouter:
                         payload["server_ip"] = server_ip
                         payload["server_port"] = server_port
                         payload["server_http_port"] = server_http_port
+                        payload["server_name"] = server_name
+                        payload["use_csp_extended"] = bool(
+                            is_assettoserver or getattr(state.settings, "enable_csp", False)
+                        )
+                        payload["server_backend"] = server_backend
                 background_tasks.add_task(dispatch_command, str(rig["ip"]), COMMAND_PORT, payload)
                 responses.append(f"Sled {rig_id}")
 

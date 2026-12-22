@@ -727,13 +727,13 @@ class ACServerManager:
             return {"status": "error", "message": f"Could not copy server exe: {e}"}
 
         # Sync car/track content from main AC install to this server's content dir
-        # Note: AssettoServer with TRACK=csp/1937/../<track> resolves to content/tracks/csp/<track>,
-        # so CSP track placement is required for both backends, while Kunos surfaces.ini patching is legacy-only.
+        # AssettoServer uses plain TRACK=<track> (MinimumCSPVersion in extra_cfg.yml handles CSP gating),
+        # so CSP track placement and surfaces.ini patching are legacy Kunos acServer.exe only.
         self._sync_server_content(
             config_dir,
             all_cars_list,
             track,
-            enable_csp=enable_csp,
+            enable_csp=use_csp_track_hack,
             patch_surfaces=use_csp_track_hack,
         )
 
@@ -971,6 +971,22 @@ class ACServerManager:
             return (lan_ip, server.port, server.http_port)
         return None
 
+    def get_server_connection_info(self, group_id: str) -> dict[str, object] | None:
+        """Get full connection metadata for a group's running server."""
+        server = self._servers.get(group_id)
+        if server and server.process and server.process.poll() is None:
+            from shared.utils import get_local_ip
+            lan_ip = get_local_ip()
+            return {
+                "ip": lan_ip,
+                "port": server.port,
+                "http_port": server.http_port,
+                "server_name": f"Ridge - {server.group_name}",
+                "backend": server.backend,
+                "is_assettoserver": server.backend == "assettoserver",
+            }
+        return None
+
     def set_live_weather(self, group_id: str, weather: str, transition_sec: int = 0) -> dict[str, object]:
         """Push live CSP WeatherFX change to a running server via the UDP bridge."""
         server = self._servers.get(group_id)
@@ -1183,6 +1199,38 @@ class ACServerManager:
                 except Exception as e:
                     logger.warning("Failed to sync track '%s': %s", track_base, e)
             else:
+                # Restore unmodified surfaces.ini if a previous run left stale Kunos patching
+                if not should_patch_surfaces:
+                    for rel_surfaces in [os.path.join("data", "surfaces.ini")]:
+                        src_s = os.path.join(src, rel_surfaces)
+                        dst_s = os.path.join(dst, rel_surfaces)
+                        if os.path.isfile(src_s):
+                            try:
+                                needs_restore = not os.path.isfile(dst_s)
+                                if not needs_restore:
+                                    with open(src_s, "rb") as sf, open(dst_s, "rb") as df:
+                                        needs_restore = sf.read() != df.read()
+                                if needs_restore:
+                                    os.makedirs(os.path.dirname(dst_s), exist_ok=True)
+                                    shutil.copy2(src_s, dst_s)
+                                    logger.info("Restored unmodified surfaces.ini for %s", track_base)
+                            except Exception:
+                                pass
+                    try:
+                        for child in os.listdir(src):
+                            src_ls = os.path.join(src, child, "data", "surfaces.ini")
+                            if os.path.isfile(src_ls):
+                                dst_ls = os.path.join(dst, child, "data", "surfaces.ini")
+                                needs_restore = not os.path.isfile(dst_ls)
+                                if not needs_restore:
+                                    with open(src_ls, "rb") as sf, open(dst_ls, "rb") as df:
+                                        needs_restore = sf.read() != df.read()
+                                if needs_restore:
+                                    os.makedirs(os.path.dirname(dst_ls), exist_ok=True)
+                                    shutil.copy2(src_ls, dst_ls)
+                                    logger.info("Restored unmodified surfaces.ini for %s/%s", track_base, child)
+                    except Exception:
+                        pass
                 # Ensure root and layout-level AI spline directories are synced if added later
                 src_ai = os.path.join(src, "ai")
                 dst_ai = os.path.join(dst, "ai")
@@ -1274,7 +1322,7 @@ class ACServerManager:
             ])
 
         lines.append(f"EnableWeatherFx: {'true' if weather_fx_enabled else 'false'}")
-        if weather_fx_enabled or enable_csp:
+        if weather_fx_enabled or enable_csp or enable_ai:
             lines.append("MinimumCSPVersion: 1937")
         lines.extend([
             "IgnoreConfigurationErrors:",
@@ -1356,9 +1404,7 @@ class ACServerManager:
         car_str = ";".join(cars)
 
         use_kunos_csp_plugin = enable_csp and not is_assettoserver
-        if enable_csp and is_assettoserver:
-            base_track = f"csp/1937/../{track}"
-        elif use_kunos_csp_plugin:
+        if use_kunos_csp_plugin:
             base_track = f"csp/2000/../D/../{track}"
         else:
             base_track = track
@@ -1521,6 +1567,29 @@ class ACServerManager:
         # Map weather ID string to integer
         w_id = self._parse_weather_id(weather)
 
+        if is_assettoserver:
+            weather_block = (
+                f"[WEATHER_0]\n"
+                f"GRAPHICS=sol_42_thunderstorm_type={w_id}\n"
+                f"__CM_GRAPHICS=sol_42_thunderstorm\n"
+                f"__CM_WFX_USE_CUSTOM_TIME=0\n"
+                f"__CM_WFX_TYPE={w_id}\n"
+                f"__CM_WFX_USE_CUSTOM_WEATHER=1\n"
+                f"__CM_WFX_USE_CUSTOM_DATE=0\n"
+            )
+        else:
+            weather_block = (
+                f"[WEATHER_0]\n"
+                f"GRAPHICS=sol_42_thunderstorm_type={w_id}_time={fx_time}\n"
+                f"__CM_GRAPHICS=sol_42_thunderstorm\n"
+                f"__CM_WFX_USE_CUSTOM_TIME=1\n"
+                f"__CM_WFX_TIME={fx_time}\n"
+                f"__CM_WFX_TIME_MULT={time_mult}\n"
+                f"__CM_WFX_TYPE={w_id}\n"
+                f"__CM_WFX_USE_CUSTOM_WEATHER=1\n"
+                f"__CM_WFX_USE_CUSTOM_DATE=0\n"
+            )
+
         cfg += (
             f"{dyn_track_header}\n"
             f"SESSION_START=95\n"
@@ -1528,15 +1597,7 @@ class ACServerManager:
             f"SESSION_TRANSFER=90\n"
             f"LAP_GAIN=10\n"
             f"\n"
-            f"[WEATHER_0]\n"
-            f"GRAPHICS=sol_42_thunderstorm_type={w_id}_time={fx_time}\n"
-            f"__CM_GRAPHICS=sol_42_thunderstorm\n"
-            f"__CM_WFX_USE_CUSTOM_TIME=1\n"
-            f"__CM_WFX_TIME={fx_time}\n"
-            f"__CM_WFX_TIME_MULT={time_mult}\n"
-            f"__CM_WFX_TYPE={w_id}\n"
-            f"__CM_WFX_USE_CUSTOM_WEATHER=1\n"
-            f"__CM_WFX_USE_CUSTOM_DATE=0\n"
+            f"{weather_block}"
             f"BASE_TEMPERATURE_AMBIENT=18\n"
             f"BASE_TEMPERATURE_ROAD=6\n"
             f"VARIATION_AMBIENT=1\n"

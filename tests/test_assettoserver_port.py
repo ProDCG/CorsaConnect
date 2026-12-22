@@ -206,13 +206,18 @@ class TestServerCfgAndEntryList(unittest.TestCase):
                 ai_count=10,
             )
             assert cfg is not None
-            self.assertIn("TRACK=csp/1937/../shuto_revival_project_beta\n", cfg)
+            self.assertIn("TRACK=shuto_revival_project_beta\n", cfg)
+            self.assertNotIn("TRACK=csp/", cfg)
             self.assertNotIn("REAL_CONDITIONS_PARAMS=", cfg)
             self.assertNotIn("[__CM_DYNAMIC_TRACK_OFF]", cfg)
             self.assertIn("UDP_PLUGIN_LOCAL_PORT=11000", cfg)
             self.assertIn("UDP_PLUGIN_ADDRESS=127.0.0.1:11001", cfg)
             self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=90\nIS_OPEN=1\nINFINITE=1", cfg)
             self.assertIn("[__CM_RACE_OFF]", cfg)
+            self.assertIn("GRAPHICS=sol_42_thunderstorm_type=7\n", cfg)
+            self.assertIn("__CM_WFX_USE_CUSTOM_TIME=0\n", cfg)
+            self.assertNotIn("__CM_WFX_TIME=", cfg)
+            self.assertNotIn("__CM_WFX_TIME_MULT=", cfg)
             self.assertIn("__CM_WFX_TYPE=7", cfg)
 
             # AssettoServer race-AI also auto-enables Practice
@@ -241,7 +246,7 @@ class TestServerCfgAndEntryList(unittest.TestCase):
             self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=90\nIS_OPEN=1\nINFINITE=1", as_race_cfg)
             self.assertIn("[RACE]\nNAME=Race", as_race_cfg)
 
-            # Legacy Kunos acServer preserves csp/2000/../D/../ path & REAL_CONDITIONS_PARAMS
+            # Legacy Kunos acServer preserves csp/2000/../D/../ path, _time=, & REAL_CONDITIONS_PARAMS
             kunos_cfg = self.manager._write_server_cfg(
                 config_dir=tmpdir,
                 name="Kunos",
@@ -261,6 +266,8 @@ class TestServerCfgAndEntryList(unittest.TestCase):
             )
             assert kunos_cfg is not None
             self.assertIn("TRACK=csp/2000/../D/../monza\n", kunos_cfg)
+            self.assertIn("_time=", kunos_cfg)
+            self.assertIn("__CM_WFX_USE_CUSTOM_TIME=1\n", kunos_cfg)
             self.assertIn("REAL_CONDITIONS_PARAMS=", kunos_cfg)
             self.assertIn("[__CM_DYNAMIC_TRACK_OFF]", kunos_cfg)
 
@@ -417,11 +424,20 @@ class TestTrackAiSupport(unittest.TestCase):
             manager = ACServerManager(state=state, ac_server_path="")
             manager._work_dir = str(work_dir)
 
-            # Pre-seed server CSP track dir without layout AI, then add layout AI in source
+            # Pre-seed AssettoServer track dir without layout AI (plain content/tracks/<track>), then add layout AI in source
             srv_dir = work_dir / "grp-1"
-            (srv_dir / "content" / "tracks" / "csp" / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True)
+            (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True)
             (tracks_dir / "ks_nordschleife" / "nordschleife" / "ai").mkdir(parents=True)
             (tracks_dir / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").write_bytes(b"aip")
+
+            # Also seed a layout surfaces.ini with stale [CSPFACE_0] to verify restoration
+            (tracks_dir / "ks_nordschleife" / "nordschleife" / "data").mkdir(parents=True, exist_ok=True)
+            (tracks_dir / "ks_nordschleife" / "nordschleife" / "data" / "surfaces.ini").write_text(
+                "[SURFACE_0]\nKEY=ROAD\n", encoding="utf-8"
+            )
+            (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "data" / "surfaces.ini").write_text(
+                "[CSPFACE_0]\nKEY=ROAD\n", encoding="utf-8"
+            )
 
             # Also seed an un-synced track with surfaces.ini to verify AssettoServer does NOT patch SURFACE_0
             (tracks_dir / "monza" / "data").mkdir(parents=True)
@@ -451,18 +467,26 @@ class TestTrackAiSupport(unittest.TestCase):
             self.assertIn("Practice session was auto-enabled", str(res["ai_warning"]))
             self.assertEqual(res["validated_cars"], ["valid_car"])
             self.assertTrue(
-                (srv_dir / "content" / "tracks" / "csp" / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").is_file()
+                (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "ai" / "fast_lane.aip").is_file()
+            )
+            self.assertEqual(
+                (srv_dir / "content" / "tracks" / "ks_nordschleife" / "nordschleife" / "data" / "surfaces.ini").read_text(encoding="utf-8"),
+                "[SURFACE_0]\nKEY=ROAD\n",
             )
             extra_opts = (srv_dir / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
             self.assertIn("DISABLE_RAIN_PHYSICS=1", extra_opts)
             self.assertEqual((srv_dir / "companion.json").read_text(encoding="utf-8"), "v1")
 
-            # Verify fresh CSP track sync for AssettoServer puts ai/ under content/tracks/csp/<track> without patching surfaces.ini
-            manager._sync_server_content(str(srv_dir), ["valid_car"], "monza", enable_csp=True, patch_surfaces=False)
-            self.assertTrue((srv_dir / "content" / "tracks" / "csp" / "monza" / "ai" / "fast_lane.ai").is_file())
+            # Verify stale [CSPFACE_0] in root data/surfaces.ini is restored from source for AssettoServer
+            (srv_dir / "content" / "tracks" / "monza" / "data").mkdir(parents=True, exist_ok=True)
+            (srv_dir / "content" / "tracks" / "monza" / "data" / "surfaces.ini").write_text(
+                "[CSPFACE_0]\nKEY=ROAD\n", encoding="utf-8"
+            )
+            manager._sync_server_content(str(srv_dir), ["valid_car"], "monza", enable_csp=False, patch_surfaces=False)
+            self.assertTrue((srv_dir / "content" / "tracks" / "monza" / "ai" / "fast_lane.ai").is_file())
             self.assertIn(
                 "[SURFACE_0]",
-                (srv_dir / "content" / "tracks" / "csp" / "monza" / "data" / "surfaces.ini").read_text(encoding="utf-8"),
+                (srv_dir / "content" / "tracks" / "monza" / "data" / "surfaces.ini").read_text(encoding="utf-8"),
             )
 
             # Seed AssettoServer logs/ folder and verify stop_server cleans up both logs/ and server_output.log
@@ -1112,6 +1136,141 @@ class TestDiscordDeduplication(unittest.TestCase):
                     mock_mgr.stop_all.assert_called_once()
                 finally:
                     server_router._manager = prev_mgr
+
+
+class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
+    def test_generate_race_ini_csp_remote_fields(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.sled.launcher import generate_race_ini
+
+            fake_cfg = MagicMock()
+            fake_cfg.rig_id = "SR1"
+            fake_cfg.default_car = "ks_ferrari_488_gt3"
+            fake_cfg.local_ac_folder = tmpdir
+            fake_cfg.orchestrator_ip = "192.168.108.10"
+
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                ini_ext = generate_race_ini(
+                    fake_cfg,
+                    {
+                        "car": "ks_abarth_595ss",
+                        "track": "monza",
+                        "use_server": True,
+                        "server_ip": "192.168.108.10",
+                        "server_port": 9600,
+                        "server_http_port": 8080,
+                        "server_name": "Ridge - Mason",
+                        "use_csp_extended": True,
+                    },
+                )
+                assert ini_ext is not None
+                ext_text = Path(ini_ext).read_text(encoding="utf-8")
+                self.assertIn("SERVER_NAME=Ridge - Mason\n", ext_text)
+                self.assertIn("__CM_EXTENDED=1", ext_text)
+
+                ini_off = generate_race_ini(
+                    fake_cfg,
+                    {
+                        "car": "ks_abarth_595ss",
+                        "track": "monza",
+                        "use_server": False,
+                        "use_csp_extended": True,
+                    },
+                )
+                assert ini_off is not None
+                off_text = Path(ini_off).read_text(encoding="utf-8")
+                self.assertIn("SERVER_NAME=Ridge-Link\n", off_text)
+                self.assertIn("__CM_EXTENDED=0", off_text)
+
+                ini_kunos = generate_race_ini(
+                    fake_cfg,
+                    {
+                        "car": "ks_abarth_595ss",
+                        "track": "monza",
+                        "use_server": True,
+                        "server_name": "Ridge - Legacy",
+                        "use_csp_extended": False,
+                    },
+                )
+                assert ini_kunos is not None
+                kunos_text = Path(ini_kunos).read_text(encoding="utf-8")
+                self.assertIn("SERVER_NAME=Ridge - Legacy\n", kunos_text)
+                self.assertIn("__CM_EXTENDED=0", kunos_text)
+
+    def test_command_handler_forwards_missing_launch_params(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.sled.command_handler import CommandHandler
+
+            agent = MagicMock()
+            agent.status = "idle"
+            agent.selected_car = None
+            cfg = MagicMock()
+            cfg.command_port = 5000
+            cfg.orchestrator_ip = "192.168.108.10"
+
+            handler = CommandHandler(agent, cfg)
+            handler._dispatch(
+                {
+                    "action": "LAUNCH_RACE",
+                    "car": "ks_abarth_595ss",
+                    "track": "ks_nordschleife",
+                    "track_layout": "nordschleife",
+                    "penalties_enabled": True,
+                    "allow_wrong_way": True,
+                    "use_server": True,
+                    "server_name": "Ridge - Mason",
+                    "use_csp_extended": True,
+                }
+            )
+            agent.launch_race.assert_called_once()
+            forwarded = agent.launch_race.call_args[0][0]
+            self.assertEqual(forwarded["track_layout"], "nordschleife")
+            self.assertTrue(forwarded["penalties_enabled"])
+            self.assertTrue(forwarded["allow_wrong_way"])
+            self.assertEqual(forwarded["server_name"], "Ridge - Mason")
+            self.assertTrue(forwarded["use_csp_extended"])
+
+    def test_spectator_race_ini_csp_remote_fields(self) -> None:
+        from unittest.mock import patch
+
+        from apps.orchestrator.services.spectator import _generate_spectator_race_ini
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+            ini_path = _generate_spectator_race_ini(
+                server_ip="127.0.0.1",
+                server_port=9600,
+                server_http_port=8080,
+                track="monza",
+                config_track="",
+                car="ks_ferrari_488_gt3",
+                sun_angle=48.0,
+                server_name="Ridge - Mason",
+                use_csp_extended=True,
+            )
+            text = Path(ini_path).read_text(encoding="utf-8")
+            self.assertIn("SERVER_NAME=Ridge - Mason\n", text)
+            self.assertIn("__CM_EXTENDED=1\n", text)
+
+            ini_default = _generate_spectator_race_ini(
+                server_ip="127.0.0.1",
+                server_port=9600,
+                server_http_port=8080,
+                track="monza",
+                config_track="",
+                car="ks_ferrari_488_gt3",
+                sun_angle=48.0,
+            )
+            default_text = Path(ini_default).read_text(encoding="utf-8")
+            self.assertIn("SERVER_NAME=Ridge-Link\n", default_text)
+            self.assertIn("__CM_EXTENDED=0\n", default_text)
 
 
 if __name__ == "__main__":

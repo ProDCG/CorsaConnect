@@ -314,6 +314,11 @@ def create_router(state: AppState) -> APIRouter:
             sun_angle=float(group.sun_angle),
             ac_path=ac_path,
             monitor_index=monitor,
+            server_name=f"Ridge - {server.group_name}",
+            use_csp_extended=(
+                server.backend == "assettoserver"
+                or bool(getattr(state.settings, "enable_csp", False))
+            ),
         )
         return result
 

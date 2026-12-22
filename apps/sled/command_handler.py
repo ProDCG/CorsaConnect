@@ -73,6 +73,7 @@ class CommandHandler:
             params = {
                 "car": resolved_car,
                 "track": payload.get("track", "monza"),
+                "track_layout": payload.get("track_layout") or "",
                 "weather": payload.get("weather", "3_clear"),
                 "practice_time": payload.get("practice_time", 0),
                 "qualy_time": payload.get("qualy_time", 10),
@@ -83,6 +84,8 @@ class CommandHandler:
                 "server_ip": payload.get("server_ip") or self.config.orchestrator_ip,
                 "server_port": payload.get("server_port", 9600),
                 "server_http_port": payload.get("server_http_port", 8080),
+                "server_name": payload.get("server_name", ""),
+                "use_csp_extended": payload.get("use_csp_extended", False),
                 "ai_count": payload.get("ai_count", 0),
                 "ai_difficulty": payload.get("ai_difficulty", 80),
                 "car_pool": payload.get("car_pool", []),
@@ -90,6 +93,8 @@ class CommandHandler:
                 "time_mult": payload.get("time_mult", 1),
                 "ambient_temp": payload.get("ambient_temp", 26),
                 "track_grip": payload.get("track_grip", 100),
+                "penalties_enabled": payload.get("penalties_enabled", False),
+                "allow_wrong_way": payload.get("allow_wrong_way", False),
                 "driver_name": payload.get("driver_name", ""),
             }
             self.agent.launch_race(params)
