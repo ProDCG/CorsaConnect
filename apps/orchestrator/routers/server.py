@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from apps.orchestrator.services.acserver import (
@@ -16,6 +17,7 @@ from apps.orchestrator.services.acserver import (
     get_assettoserver_status,
     install_assettoserver,
 )
+from apps.orchestrator.services.overtake_script import render_overtake_lua
 from apps.orchestrator.services.spectator import SpectatorService
 from apps.orchestrator.state import AppState
 
@@ -48,6 +50,7 @@ class StartServerRequest(BaseModel):
     traffic_aggression: float | None = None
     traffic_two_way: bool | None = None
     traffic_car_pool: list[str] | None = None
+    overtake_enabled: bool | None = None
     weather_fx_enabled: bool | None = None
     rain_grip_reduction: float | None = None
     dynamic_weather: bool | None = None
@@ -135,6 +138,7 @@ def create_router(state: AppState) -> APIRouter:
             traffic_aggression=req.traffic_aggression,
             traffic_two_way=req.traffic_two_way,
             traffic_car_pool=req.traffic_car_pool,
+            overtake_enabled=req.overtake_enabled,
             weather_fx_enabled=req.weather_fx_enabled,
             rain_grip_reduction=req.rain_grip_reduction,
             dynamic_weather=req.dynamic_weather,
@@ -218,7 +222,26 @@ def create_router(state: AppState) -> APIRouter:
             except Exception as e:
                 result["extra_cfg"] = f"Could not read: {e}"
 
+        # Read generated csp_extra_options.ini if present
+        csp_ext_path = os.path.join(config_dir, "cfg", "csp_extra_options.ini")
+        if os.path.isfile(csp_ext_path):
+            try:
+                with open(csp_ext_path, encoding="utf-8") as f:
+                    result["csp_extra_options"] = f.read()
+            except Exception as e:
+                result["csp_extra_options"] = f"Could not read: {e}"
+
         return result
+
+    @router.get("/scripts/overtake.lua")
+    async def get_overtake_script(min_speed: int = 80) -> PlainTextResponse:
+        """Serve self-hosted CSP online Lua script for No Hesi-style overtake scoring."""
+        clamped = max(30, min(200, int(min_speed)))
+        return PlainTextResponse(
+            content=render_overtake_lua(min_speed_kph=clamped),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @router.get("/preview-config/{group_id}")
     async def preview_config(group_id: str) -> dict[str, object]:

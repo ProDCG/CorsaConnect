@@ -123,6 +123,114 @@ class TestExtraCfgGeneration(unittest.TestCase):
             )
             self.assertFalse(rw_path.exists())
 
+    def test_race_ai_difficulty_scaling(self) -> None:
+        def _parse_ai_params(yml_text: str) -> dict[str, float]:
+            params: dict[str, float] = {}
+            in_block = False
+            for line in yml_text.splitlines():
+                if line.strip() == "AiParams:":
+                    in_block = True
+                    continue
+                if in_block:
+                    if not line.startswith("  "):
+                        break
+                    key, raw_val = line.strip().split(":", 1)
+                    raw_val = raw_val.strip()
+                    if raw_val not in ("true", "false"):
+                        params[key] = float(raw_val)
+            return params
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rookie_yml = self.manager._write_extra_cfg_yml(
+                tmpdir, ai_mode="race", ai_count=6, ai_difficulty=0, write_to_disk=False
+            )
+            medium_yml = self.manager._write_extra_cfg_yml(
+                tmpdir, ai_mode="race", ai_count=6, ai_difficulty=60, write_to_disk=False
+            )
+            pro_yml = self.manager._write_extra_cfg_yml(
+                tmpdir, ai_mode="race", ai_count=6, ai_difficulty=100, write_to_disk=False
+            )
+
+        for yml in (rookie_yml, medium_yml, pro_yml):
+            for forbidden in (
+                "RainTrackGripReductionPercent",
+                "Aggression",
+                "Consistency",
+                "MinRacingSkill",
+                "MaxRacingSkill",
+            ):
+                self.assertNotIn(forbidden, yml)
+
+        r = _parse_ai_params(rookie_yml)
+        m = _parse_ai_params(medium_yml)
+        p = _parse_ai_params(pro_yml)
+
+        self.assertEqual(r["MaxSpeedKph"], 110.0)
+        self.assertEqual(m["MaxSpeedKph"], 236.0)
+        self.assertEqual(p["MaxSpeedKph"], 320.0)
+        self.assertLess(r["DefaultAcceleration"], m["DefaultAcceleration"])
+        self.assertLess(m["DefaultAcceleration"], p["DefaultAcceleration"])
+        self.assertEqual(r["DefaultAcceleration"], 2.5)
+        self.assertEqual(m["DefaultAcceleration"], 7.0)
+        self.assertEqual(p["DefaultAcceleration"], 10.0)
+        self.assertEqual(r["DefaultDeceleration"], 6.0)
+        self.assertEqual(m["DefaultDeceleration"], 13.2)
+        self.assertEqual(p["DefaultDeceleration"], 18.0)
+        self.assertEqual(r["CorneringSpeedFactor"], 0.65)
+        self.assertEqual(m["CorneringSpeedFactor"], 1.07)
+        self.assertEqual(p["CorneringSpeedFactor"], 1.35)
+        self.assertEqual(r["CorneringBrakeDistanceFactor"], 3.0)
+        self.assertEqual(m["CorneringBrakeDistanceFactor"], 1.86)
+        self.assertEqual(p["CorneringBrakeDistanceFactor"], 1.1)
+        self.assertEqual(r["CorneringBrakeForceFactor"], 0.55)
+        self.assertEqual(m["CorneringBrakeForceFactor"], 0.82)
+        self.assertEqual(p["CorneringBrakeForceFactor"], 1.0)
+        self.assertGreater(r["MaxSpeedVariationPercent"], p["MaxSpeedVariationPercent"])
+        self.assertGreater(r["MinAiSafetyDistanceMeters"], p["MinAiSafetyDistanceMeters"])
+        self.assertGreater(r["MaxAiSafetyDistanceMeters"], p["MaxAiSafetyDistanceMeters"])
+
+    def test_traffic_aggression_scaling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            calm_yml = self.manager._write_extra_cfg_yml(
+                tmpdir,
+                ai_mode="traffic",
+                ai_count=15,
+                traffic_density=10,
+                traffic_max_speed_kph=120,
+                traffic_aggression=0.0,
+                write_to_disk=False,
+            )
+            wild_yml = self.manager._write_extra_cfg_yml(
+                tmpdir,
+                ai_mode="traffic",
+                ai_count=15,
+                traffic_density=10,
+                traffic_max_speed_kph=120,
+                traffic_aggression=1.0,
+                write_to_disk=False,
+            )
+
+        for yml in (calm_yml, wild_yml):
+            for forbidden in (
+                "RainTrackGripReductionPercent",
+                "Aggression",
+                "Consistency",
+                "MinRacingSkill",
+                "MaxRacingSkill",
+            ):
+                self.assertNotIn(forbidden, yml)
+
+        self.assertIn("RightLaneOffsetKph: 10", calm_yml)
+        self.assertIn("RightLaneOffsetKph: 25", wild_yml)
+        self.assertIn("DefaultAcceleration: 2.0", calm_yml)
+        self.assertIn("DefaultAcceleration: 5.0", wild_yml)
+        self.assertIn("CorneringSpeedFactor: 0.75", calm_yml)
+        self.assertIn("CorneringSpeedFactor: 1.05", wild_yml)
+        self.assertIn("MinAiSafetyDistanceMeters: 20", calm_yml)
+        self.assertIn("MinAiSafetyDistanceMeters: 8", wild_yml)
+        self.assertIn("MaxAiSafetyDistanceMeters: 55", calm_yml)
+        self.assertIn("MaxAiSafetyDistanceMeters: 25", wild_yml)
+
 
 class TestServerCfgAndEntryList(unittest.TestCase):
     def setUp(self) -> None:
@@ -767,7 +875,18 @@ class TestDiscordDeduplication(unittest.TestCase):
             fastapi_mod.APIRouter = _APIRouter  # type: ignore[attr-defined]
             fastapi_mod.BackgroundTasks = _BackgroundTasks  # type: ignore[attr-defined]
             fastapi_mod.Request = object  # type: ignore[attr-defined]
+            responses_mod = types.ModuleType("fastapi.responses")
+
+            class _PlainTextResponse:
+                def __init__(self, content: str = "", media_type: str = "text/plain", headers: object = None) -> None:
+                    self.body = content
+                    self.media_type = media_type
+                    self.headers = headers or {}
+
+            responses_mod.PlainTextResponse = _PlainTextResponse  # type: ignore[attr-defined]
+            fastapi_mod.responses = responses_mod  # type: ignore[attr-defined]
             stubs["fastapi"] = fastapi_mod
+            stubs["fastapi.responses"] = responses_mod
 
         return stubs
 
@@ -1434,6 +1553,217 @@ class TestSledAndSpectatorCspRaceIni(unittest.TestCase):
             info_off["csp_features"],
             ["SPECTATING_AWARE", "LOWER_CLIENTS_SENDING_RATE", "EMOJI"],
         )
+
+
+class TestOvertakeHudAndScript(unittest.TestCase):
+    def test_render_overtake_lua_contents_and_syntax(self) -> None:
+        import shutil
+        import subprocess
+        from apps.orchestrator.services.overtake_script import render_overtake_lua
+
+        lua = render_overtake_lua(min_speed_kph=95)
+        for token in (
+            "function script.update(dt)",
+            "function script.drawUI()",
+            "ac.getCar(0)",
+            "REQUIRED_SPEED = 95",
+            "NO HESI!",
+            "NEAR MISS!",
+            "CLOSE CALL!",
+            "ONCOMING",
+        ):
+            self.assertIn(token, lua)
+
+        if shutil.which("luac"):
+            proc = subprocess.run(
+                ["luac", "-p", "-"],
+                input=lua,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_render_csp_extra_options(self) -> None:
+        self.assertEqual(ACServerManager._render_csp_extra_options(), "")
+
+        both = ACServerManager._render_csp_extra_options(
+            allow_wrong_way=True,
+            disable_rain_physics=True,
+            overtake_script_url="http://192.168.1.10:8000/api/server/scripts/overtake.lua",
+        )
+        self.assertIn("[EXTRA_RULES]\nALLOW_WRONG_WAY=1\nDISABLE_RAIN_PHYSICS=1", both)
+        self.assertIn(
+            "[SCRIPT_1]\nSCRIPT = 'http://192.168.1.10:8000/api/server/scripts/overtake.lua'\nREQUIRED = 0",
+            both,
+        )
+
+    def test_start_server_writes_overtake_script_and_preview(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ac_root = root / "ac"
+            (ac_root / "content" / "cars" / "valid_car" / "data").mkdir(parents=True)
+            (ac_root / "content" / "tracks" / "monza" / "data").mkdir(parents=True)
+            (ac_root / "content" / "tracks" / "monza" / "data" / "surfaces.ini").write_text(
+                "[SURFACE_0]\nKEY=ROAD\n", encoding="utf-8"
+            )
+
+            as_dir = root / "as_bin"
+            as_dir.mkdir(parents=True)
+            exe_name = "AssettoServer.exe" if os.name == "nt" else "AssettoServer"
+            exe_path = as_dir / exe_name
+            exe_path.write_bytes(b"exe")
+
+            work_dir = root / "servers"
+            work_dir.mkdir(parents=True)
+
+            state = MagicMock()
+            state.settings.content_folder = str(ac_root)
+            state.settings.server_backend = "assettoserver"
+            state.settings.assettoserver_path = str(exe_path)
+            state.settings.enable_csp = False
+            state.settings.udp_plugin_base_port = 11000
+            group = MagicMock()
+            group.name = "Highway"
+            group.rig_ids = []
+            group.track = "monza"
+            group.track_layout = None
+            group.car_pool = ["valid_car"]
+            group.traffic_car_pool = []
+            group.ai_mode = "off"
+            group.ai_count = 0
+            group.ai_difficulty = 80
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 100
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.overtake_enabled = True
+            group.weather_fx_enabled = False
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = True
+            group.qualy_enabled = False
+            group.race_enabled = False
+            group.practice_time = 0
+            group.qualy_time = 0
+            group.race_laps = 10
+            group.weather = "15"
+            group.sun_angle = 48
+            group.time_mult = 1
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.penalties_enabled = False
+            group.allow_wrong_way = False
+            state.get_group.return_value = group
+
+            manager = ACServerManager(state=state, ac_server_path=str(exe_path))
+            manager._work_dir = str(work_dir)
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 5555
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False), patch(
+                "shared.utils.get_local_ip", return_value="192.168.108.100"
+            ):
+                res = manager.start_server(
+                    group_id="grp-ov",
+                    group_name="Highway",
+                    track="monza",
+                    cars=["valid_car"],
+                    overtake_enabled=True,
+                )
+                preview = manager.preview_group_configs("grp-ov")
+
+            self.assertEqual(res["status"], "success")
+            csp_opts = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
+            self.assertIn(
+                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake.lua'\nREQUIRED = 0",
+                csp_opts,
+            )
+            extra_yml = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
+            self.assertIn("MinimumCSPVersion: 1937", extra_yml)
+            self.assertIn("[SCRIPT_1]", str(preview["csp_extra_options"]))
+
+            # Disabling overtake_enabled removes [SCRIPT_1]
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res_off = manager.start_server(
+                    group_id="grp-ov",
+                    group_name="Highway",
+                    track="monza",
+                    cars=["valid_car"],
+                    overtake_enabled=False,
+                )
+            self.assertEqual(res_off["status"], "success")
+            self.assertFalse((work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").exists())
+
+
+class TestOfflineAiScaling(unittest.TestCase):
+    def test_scale_offline_ai_level_and_generate_race_ini(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.sled.launcher import _scale_offline_ai_level, generate_race_ini
+
+            self.assertEqual(_scale_offline_ai_level(0), 70)
+            self.assertEqual(_scale_offline_ai_level(60), 88)
+            self.assertEqual(_scale_offline_ai_level(100), 100)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg = MagicMock()
+                cfg.rig_id = "SR1"
+                cfg.default_car = "ks_abarth_595ss"
+                cfg.local_ac_folder = tmpdir
+                cfg.orchestrator_ip = "127.0.0.1"
+
+                with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                    rookie_path = generate_race_ini(
+                        cfg,
+                        {
+                            "use_server": False,
+                            "track": "monza",
+                            "car": "ks_abarth_595ss",
+                            "ai_count": 3,
+                            "ai_difficulty": 0,
+                        },
+                    )
+                    assert rookie_path is not None
+                    rookie_ini = Path(rookie_path).read_text(encoding="utf-8")
+
+                    pro_path = generate_race_ini(
+                        cfg,
+                        {
+                            "use_server": False,
+                            "track": "monza",
+                            "car": "ks_abarth_595ss",
+                            "ai_count": 3,
+                            "ai_difficulty": 100,
+                        },
+                    )
+                    assert pro_path is not None
+                    pro_ini = Path(pro_path).read_text(encoding="utf-8")
+
+                self.assertIn("\nAI_LEVEL=70\n", rookie_ini)
+                self.assertIn("\nAI_LEVEL=100\n", pro_ini)
+                for ini_text in (rookie_ini, pro_ini):
+                    levels = [
+                        int(line.split("=", 1)[1])
+                        for line in ini_text.splitlines()
+                        if line.startswith("AI_LEVEL=")
+                    ]
+                    self.assertTrue(levels)
+                    for lvl in levels:
+                        self.assertGreaterEqual(lvl, 70)
+                        self.assertLessEqual(lvl, 100)
 
 
 if __name__ == "__main__":

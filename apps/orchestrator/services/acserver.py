@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 from apps.orchestrator.services.content_scanner import check_track_ai_support
 from apps.orchestrator.services.udp_plugin import ACServerUDPBridge
-from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS
+from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS, UI_PORT
 
 if TYPE_CHECKING:
     from apps.orchestrator.state import AppState
@@ -405,6 +405,26 @@ class ACServerManager:
         except OSError:
             return ""
 
+    @staticmethod
+    def _render_csp_extra_options(
+        *,
+        allow_wrong_way: bool = False,
+        disable_rain_physics: bool = False,
+        overtake_script_url: str | None = None,
+    ) -> str:
+        """Render cfg/csp_extra_options.ini with optional rules and CSP online scripts."""
+        blocks: list[str] = []
+        extra_rules: list[str] = []
+        if allow_wrong_way:
+            extra_rules.append("ALLOW_WRONG_WAY=1")
+        if disable_rain_physics:
+            extra_rules.append("DISABLE_RAIN_PHYSICS=1")
+        if extra_rules:
+            blocks.append("[EXTRA_RULES]\n" + "\n".join(extra_rules))
+        if overtake_script_url:
+            blocks.append(f"[SCRIPT_1]\nSCRIPT = '{overtake_script_url}'\nREQUIRED = 0")
+        return ("\n\n".join(blocks) + "\n") if blocks else ""
+
     def start_server(
         self,
         group_id: str,
@@ -426,6 +446,7 @@ class ACServerManager:
         traffic_aggression: float | None = None,
         traffic_two_way: bool | None = None,
         traffic_car_pool: list[str] | None = None,
+        overtake_enabled: bool | None = None,
         weather_fx_enabled: bool | None = None,
         rain_grip_reduction: float | None = None,
         dynamic_weather: bool | None = None,
@@ -523,6 +544,12 @@ class ACServerManager:
             if traffic_car_pool is not None
             else list(getattr(group, "traffic_car_pool", []) if group else [])
         )
+        raw_overtake = (
+            overtake_enabled
+            if overtake_enabled is not None
+            else (getattr(group, "overtake_enabled", False) if group else False)
+        )
+        eff_overtake = bool(raw_overtake) if isinstance(raw_overtake, (bool, int)) else False
         eff_weather_fx = bool(
             weather_fx_enabled
             if weather_fx_enabled is not None
@@ -688,6 +715,7 @@ class ACServerManager:
                 weather_transition_sec=eff_weather_transition,
                 max_clients=total_slots,
                 enable_csp=enable_csp,
+                overtake_enabled=eff_overtake,
                 write_to_disk=True,
             )
         else:
@@ -700,14 +728,22 @@ class ACServerManager:
 
         csp_ext_path = os.path.join(config_dir, "cfg", "csp_extra_options.ini")
         try:
-            extra_rules: list[str] = []
-            if group and getattr(group, "allow_wrong_way", False):
-                extra_rules.append("ALLOW_WRONG_WAY=1")
-            if is_assettoserver and eff_weather_fx and eff_rain_grip <= 0:
-                extra_rules.append("DISABLE_RAIN_PHYSICS=1")
-            if extra_rules:
+            raw_ww = getattr(group, "allow_wrong_way", False) if group else False
+            allow_ww = bool(raw_ww) if isinstance(raw_ww, (bool, int)) else False
+            disable_rain = is_assettoserver and eff_weather_fx and eff_rain_grip <= 0
+            overtake_url = None
+            if is_assettoserver and eff_overtake:
+                from shared.utils import get_local_ip
+
+                overtake_url = f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/overtake.lua"
+            csp_ext_content = self._render_csp_extra_options(
+                allow_wrong_way=allow_ww,
+                disable_rain_physics=disable_rain,
+                overtake_script_url=overtake_url,
+            )
+            if csp_ext_content:
                 with open(csp_ext_path, "w", encoding="utf-8") as f:
-                    f.write("[EXTRA_RULES]\n" + "\n".join(extra_rules) + "\n")
+                    f.write(csp_ext_content)
             elif os.path.exists(csp_ext_path):
                 os.remove(csp_ext_path)
         except Exception as e:
@@ -1101,6 +1137,7 @@ class ACServerManager:
         server_cfg = self._read_text_optional(os.path.join(cfg_dir, "server_cfg.ini"))
         extra_cfg = self._read_text_optional(os.path.join(cfg_dir, "extra_cfg.yml"))
         entry_list = self._read_text_optional(os.path.join(cfg_dir, "entry_list.ini"))
+        csp_extra_options = self._read_text_optional(os.path.join(cfg_dir, "csp_extra_options.ini"))
 
         _, is_assettoserver = self._resolve_server_exe()
         cars = list(getattr(group, "car_pool", []) or []) or ["ks_ferrari_488_gt3"]
@@ -1154,6 +1191,9 @@ class ACServerManager:
                 ai_count=eff_ai_count,
             ) or ""
 
+        raw_overtake = getattr(group, "overtake_enabled", False)
+        eff_overtake = bool(raw_overtake) if isinstance(raw_overtake, (bool, int)) else False
+
         if not extra_cfg:
             extra_cfg = self._write_extra_cfg_yml(
                 config_dir,
@@ -1170,6 +1210,7 @@ class ACServerManager:
                 weather_transition_sec=int(getattr(group, "weather_transition_sec", 180)),
                 max_clients=total_slots,
                 enable_csp=enable_csp,
+                overtake_enabled=eff_overtake,
                 write_to_disk=False,
             )
 
@@ -1185,11 +1226,29 @@ class ACServerManager:
                 traffic_cars=traffic_pool or None,
             )
 
+        if not csp_extra_options:
+            raw_ww = getattr(group, "allow_wrong_way", False)
+            allow_ww = bool(raw_ww) if isinstance(raw_ww, (bool, int)) else False
+            eff_wfx = bool(getattr(group, "weather_fx_enabled", True))
+            eff_rain = float(getattr(group, "rain_grip_reduction", 0.15))
+            disable_rain = is_assettoserver and eff_wfx and eff_rain <= 0
+            overtake_url = None
+            if is_assettoserver and eff_overtake:
+                from shared.utils import get_local_ip
+
+                overtake_url = f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/overtake.lua"
+            csp_extra_options = self._render_csp_extra_options(
+                allow_wrong_way=allow_ww,
+                disable_rain_physics=disable_rain,
+                overtake_script_url=overtake_url,
+            )
+
         return {
             "status": "success",
             "config": server_cfg,
             "extra_cfg": extra_cfg,
             "entry_list": entry_list,
+            "csp_extra_options": csp_extra_options,
         }
 
     # ------------------------------------------------------------------
@@ -1330,12 +1389,12 @@ class ACServerManager:
         weather_transition_sec: int = 180,
         max_clients: int = 10,
         enable_csp: bool = False,
+        overtake_enabled: bool = False,
         write_to_disk: bool = True,
     ) -> str:
         """Generate AssettoServer extra_cfg.yml using pure Python (no PyYAML dependency)."""
         mode = (ai_mode or "race").lower()
         enable_ai = mode in ("race", "traffic") and (ai_count > 0 or mode == "traffic")
-        skill = max(0.1, min(1.0, ai_difficulty / 100.0))
 
         lines: list[str] = [
             "# Auto-generated by CorsaConnect Orchestrator for AssettoServer",
@@ -1347,6 +1406,7 @@ class ACServerManager:
         elif mode == "traffic":
             target_count = max(ai_count, traffic_density, 1)
             per_player = max(1, traffic_density)
+            aggr = max(0.0, min(1.0, float(traffic_aggression)))
             lines.extend([
                 "AiParams:",
                 f"  MaxAiTargetCount: {target_count}",
@@ -1357,15 +1417,21 @@ class ACServerManager:
                 "  MaxPlayerDistanceToAiSplineMeters: 20",
                 "  MinSpawnDistancePoints: 120",
                 "  MaxSpawnDistancePoints: 400",
-                "  MinAiSafetyDistanceMeters: 15",
-                "  MaxAiSafetyDistanceMeters: 50",
+                f"  MinAiSafetyDistanceMeters: {round(20 - 12 * aggr)}",
+                f"  MaxAiSafetyDistanceMeters: {round(55 - 30 * aggr)}",
                 f"  MaxSpeedKph: {max(30, int(traffic_max_speed_kph))}",
-                "  CorneringSpeedFactor: 0.85",
+                f"  RightLaneOffsetKph: {round(10 + 15 * aggr)}",
+                f"  MaxSpeedVariationPercent: {round(0.10 + 0.15 * aggr, 2)}",
+                f"  DefaultAcceleration: {round(2.0 + 3.0 * aggr, 2)}",
+                f"  DefaultDeceleration: {round(7.5 + 4.5 * aggr, 2)}",
+                f"  CorneringSpeedFactor: {round(0.75 + 0.30 * aggr, 2)}",
+                f"  CorneringBrakeDistanceFactor: {round(2.8 - 1.2 * aggr, 2)}",
+                f"  CorneringBrakeForceFactor: {round(0.55 + 0.35 * aggr, 2)}",
                 f"  TwoWayTraffic: {'true' if traffic_two_way else 'false'}",
             ])
         else:
             race_ai_count = max(0, ai_count)
-            corner_factor = round(0.85 + 0.3 * skill, 2)
+            t = max(0.0, min(1.0, float(ai_difficulty) / 100.0))
             lines.extend([
                 "AiParams:",
                 f"  MaxAiTargetCount: {race_ai_count}",
@@ -1374,14 +1440,20 @@ class ACServerManager:
                 "  MaxPlayerDistanceToAiSplineMeters: 50",
                 "  MinSpawnDistancePoints: 50",
                 "  MaxSpawnDistancePoints: 200",
-                "  MinAiSafetyDistanceMeters: 5",
-                "  MaxAiSafetyDistanceMeters: 20",
-                f"  CorneringSpeedFactor: {corner_factor}",
+                f"  MinAiSafetyDistanceMeters: {round(12 - 8 * t)}",
+                f"  MaxAiSafetyDistanceMeters: {round(35 - 23 * t)}",
+                f"  MaxSpeedKph: {round(110 + 210 * t)}",
+                f"  MaxSpeedVariationPercent: {round(0.15 - 0.10 * t, 2)}",
+                f"  DefaultAcceleration: {round(2.5 + 7.5 * t, 2)}",
+                f"  DefaultDeceleration: {round(6.0 + 12.0 * t, 2)}",
+                f"  CorneringSpeedFactor: {round(0.65 + 0.70 * t, 2)}",
+                f"  CorneringBrakeDistanceFactor: {round(3.0 - 1.9 * t, 2)}",
+                f"  CorneringBrakeForceFactor: {round(0.55 + 0.45 * t, 2)}",
                 "  TwoWayTraffic: false",
             ])
 
         lines.append(f"EnableWeatherFx: {'true' if weather_fx_enabled else 'false'}")
-        if weather_fx_enabled or enable_csp or enable_ai:
+        if weather_fx_enabled or enable_csp or enable_ai or overtake_enabled:
             lines.append("MinimumCSPVersion: 1937")
         lines.extend([
             "IgnoreConfigurationErrors:",

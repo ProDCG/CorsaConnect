@@ -49,6 +49,7 @@ interface RigGroup {
     traffic_aggression?: number
     traffic_two_way?: boolean
     traffic_car_pool?: string[]
+    overtake_enabled?: boolean
     weather_fx_enabled?: boolean
     rain_grip_reduction?: number
     dynamic_weather?: boolean
@@ -85,6 +86,7 @@ interface PreviewConfigs {
     config: string
     extra_cfg: string
     entry_list: string
+    csp_extra_options?: string
 }
 
 interface Rig {
@@ -460,7 +462,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
 
     // Preview Config modal state
     const [previewConfig, setPreviewConfig] = useState<PreviewConfigs | null>(null)
-    const [previewTab, setPreviewTab] = useState<'server_cfg' | 'extra_cfg' | 'entry_list'>('server_cfg')
+    const [previewTab, setPreviewTab] = useState<'server_cfg' | 'extra_cfg' | 'entry_list' | 'csp_extra_options'>('server_cfg')
 
     // Track AI spline availability & live server control state
     const [trackAiSupported, setTrackAiSupported] = useState<boolean | null>(null)
@@ -793,6 +795,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 traffic_aggression: group.traffic_aggression ?? 0.5,
                 traffic_two_way: group.traffic_two_way ?? false,
                 traffic_car_pool: group.traffic_car_pool ?? [],
+                overtake_enabled: group.overtake_enabled ?? false,
                 weather_fx_enabled: group.weather_fx_enabled ?? true,
                 rain_grip_reduction: group.rain_grip_reduction ?? 0.15,
                 dynamic_weather: group.dynamic_weather ?? false,
@@ -1227,6 +1230,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                     config: data.config || '',
                                                     extra_cfg: data.extra_cfg || '',
                                                     entry_list: data.entry_list || '',
+                                                    csp_extra_options: data.csp_extra_options || '',
                                                 })
                                             } else {
                                                 alert(data.message)
@@ -1862,6 +1866,30 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                         </div>
                                     </div>
                                 )}
+
+                                {selectedGroup.mode === 'multiplayer' && (
+                                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5">
+                                        <div className="min-w-0">
+                                            <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-white/80">
+                                                <Trophy size={11} className={selectedGroup.overtake_enabled ? 'text-emerald-400' : 'text-white/40'} />
+                                                <span>No Hesi / Overtake Points HUD</span>
+                                            </div>
+                                            <p className="text-[10px] text-white/40 mt-0.5">
+                                                Live near-miss, close-call &amp; combo points overlay pushed automatically via AssettoServer
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => updateGroup(selectedGroup.id, { overtake_enabled: !(selectedGroup.overtake_enabled ?? false) })}
+                                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.overtake_enabled
+                                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-lg shadow-emerald-500/10'
+                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
+                                                }`}
+                                        >
+                                            <Zap size={10} /> Overtake HUD: {selectedGroup.overtake_enabled ? 'ON' : 'OFF'}
+                                        </button>
+                                    </div>
+                                )}
                             </div>
 
                             {/* Session Timer + Freeplay */}
@@ -1917,10 +1945,11 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
 
             {/* Preview Config Modal */}
             {previewConfig && (() => {
-                const tabContent: Record<'server_cfg' | 'extra_cfg' | 'entry_list', { label: string; filename: string; text: string }> = {
+                const tabContent: Record<'server_cfg' | 'extra_cfg' | 'entry_list' | 'csp_extra_options', { label: string; filename: string; text: string }> = {
                     server_cfg: { label: 'server_cfg.ini', filename: 'server_cfg.ini', text: previewConfig.config },
                     extra_cfg: { label: 'extra_cfg.yml', filename: 'extra_cfg.yml', text: previewConfig.extra_cfg },
                     entry_list: { label: 'entry_list.ini', filename: 'entry_list.ini', text: previewConfig.entry_list },
+                    csp_extra_options: { label: 'csp_extra_options.ini', filename: 'csp_extra_options.ini', text: previewConfig.csp_extra_options || '' },
                 }
                 const active = tabContent[previewTab]
                 return (
@@ -1935,7 +1964,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                 </button>
                             </div>
                             <div className="flex items-center gap-2 mb-3 border-b border-white/10 pb-2">
-                                {(Object.keys(tabContent) as Array<'server_cfg' | 'extra_cfg' | 'entry_list'>).map(key => (
+                                {(Object.keys(tabContent) as Array<'server_cfg' | 'extra_cfg' | 'entry_list' | 'csp_extra_options'>).map(key => (
                                     <button
                                         key={key}
                                         type="button"

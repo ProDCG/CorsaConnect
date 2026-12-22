@@ -179,6 +179,18 @@ def _sun_angle_to_seconds(angle: float) -> int:
     return max(0, min(86399, seconds))
 
 
+def _scale_offline_ai_level(ai_difficulty: int) -> int:
+    """Map UI 0..100 AI difficulty steps onto Assetto Corsa's usable 70..100 AI_LEVEL range."""
+    clamped = max(0, min(100, int(ai_difficulty)))
+    return 70 + round(0.30 * clamped)
+
+
+def _scale_offline_ai_aggression(ai_difficulty: int) -> int:
+    """Map UI 0..100 AI difficulty steps onto offline AI_AGGRESSION (20..95)."""
+    clamped = max(0, min(100, int(ai_difficulty)))
+    return 20 + round(0.75 * clamped)
+
+
 def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | None:
     """Generate a race.ini for direct acs.exe launch.
 
@@ -224,7 +236,8 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
 
         # ── AI settings ──
         ai_count = int(str(params.get("ai_count", 0) or 0))
-        ai_difficulty = int(str(params.get("ai_difficulty", 100) or 100))
+        raw_ai_difficulty = params.get("ai_difficulty")
+        ai_difficulty = 100 if raw_ai_difficulty in (None, "") else int(str(raw_ai_difficulty))
         if not car_pool:
             car_pool = [car]
 
@@ -267,6 +280,8 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         lines: list[str] = []
 
         penalties_val = 1 if params.get("penalties_enabled", False) else 0
+        offline_ai_level = _scale_offline_ai_level(ai_difficulty)
+        offline_ai_aggr = _scale_offline_ai_aggression(ai_difficulty)
 
         # [RACE] — main section
         lines.append(
@@ -276,7 +291,7 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             f"TRACK={track}\n"
             f"CONFIG_TRACK={track_layout}\n"
             f"CARS={total_cars}\n"
-            f"AI_LEVEL={ai_difficulty if client_ai_count > 0 else 100}\n"
+            f"AI_LEVEL={offline_ai_level if client_ai_count > 0 else 100}\n"
             f"FIXED_SETUP=0\n"
             f"PENALTIES={penalties_val}\n"
             f"JUMP_START_PENALTY={penalties_val}\n"
@@ -307,9 +322,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         # AI opponent entries — only for OFFLINE mode (server handles AI in multiplayer)
         for i in range(client_ai_count):
             ai_car = car_pool[i % len(car_pool)] if car_pool else car
-            # Randomize aggression and skill around the base difficulty (±15%)
-            aggression = max(0, min(100, ai_difficulty + random.randint(-15, 15)))
-            level = max(0, min(100, ai_difficulty + random.randint(-10, 10)))
+            # Randomize aggression and skill tightly around the scaled offline difficulty
+            aggression = max(10, min(100, offline_ai_aggr + random.randint(-10, 10)))
+            level = max(70, min(100, offline_ai_level + random.randint(-3, 3)))
             lines.append(
                 f"\n[CAR_{i + 1}]\n"
                 f"MODEL={ai_car}\n"

@@ -76,6 +76,7 @@ export interface RigGroup {
     traffic_aggression?: number
     traffic_two_way?: boolean
     traffic_car_pool?: string[]
+    overtake_enabled?: boolean
     weather_fx_enabled?: boolean
     rain_grip_reduction?: number
     dynamic_weather?: boolean

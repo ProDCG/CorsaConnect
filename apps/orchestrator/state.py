@@ -347,6 +347,7 @@ class AppState:
                           "ai_count", "ai_difficulty",
                           "ai_mode", "traffic_density", "traffic_max_speed_kph",
                           "traffic_aggression", "traffic_two_way", "traffic_car_pool",
+                          "overtake_enabled",
                           "weather_fx_enabled", "rain_grip_reduction",
                           "dynamic_weather", "weather_transition_sec",
                           "practice_enabled", "practice_time",
