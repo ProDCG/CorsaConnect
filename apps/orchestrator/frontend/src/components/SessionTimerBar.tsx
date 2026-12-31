@@ -201,7 +201,7 @@ export default function SessionTimerBar() {
     return (
         <div
             ref={timerRef}
-            className="fixed top-3 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 bg-black/90 border border-emerald-500/30 rounded-full px-4 py-1.5 shadow-2xl backdrop-blur-md transition-all animate-in fade-in"
+            className="fixed top-2.5 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 max-w-[calc(100vw-2rem)] overflow-x-auto whitespace-nowrap bg-black/90 border border-emerald-500/30 rounded-full px-3.5 py-1 shadow-2xl backdrop-blur-md transition-all animate-in fade-in"
         >
             <div className="flex items-center gap-1.5 text-[10px] text-emerald-400 font-black uppercase tracking-wider">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />

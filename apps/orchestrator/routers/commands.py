@@ -28,6 +28,13 @@ def create_router(state: AppState) -> APIRouter:
         from shared.utils import get_local_ip
         return get_local_ip()
 
+    def _dispatch_command_delayed(
+        ip: str, port: int, payload: dict[str, object], delay_sec: float
+    ) -> None:
+        if delay_sec > 0:
+            time.sleep(delay_sec)
+        dispatch_command(ip, port, payload)
+
     def _format_rigs_with_drivers(rig_ids: list[str]) -> str:
         """Format a list of rig IDs as a vertical bulleted list with each racer's username in parentheses."""
         if not rig_ids:
@@ -410,6 +417,7 @@ def create_router(state: AppState) -> APIRouter:
             logger.info("LAUNCH_RACE: cleared kill guard, started session, and reset lap counts for %d rigs in group '%s'", len(group.rig_ids), group.name)
 
 
+        mp_rig_idx = 0
         for rig in state.get_group_rigs(group_id):
             rig_id = str(rig["rig_id"])
 
@@ -462,7 +470,18 @@ def create_router(state: AppState) -> APIRouter:
                         )
                         payload["server_backend"] = server_backend
                         payload["csp_features"] = csp_features
-                background_tasks.add_task(dispatch_command, str(rig["ip"]), COMMAND_PORT, payload)
+                if command.action == "LAUNCH_RACE" and group.mode == "multiplayer" and mp_rig_idx > 0:
+                    background_tasks.add_task(
+                        _dispatch_command_delayed,
+                        str(rig["ip"]),
+                        COMMAND_PORT,
+                        payload,
+                        round(mp_rig_idx * 0.35, 2),
+                    )
+                else:
+                    background_tasks.add_task(dispatch_command, str(rig["ip"]), COMMAND_PORT, payload)
+                if command.action == "LAUNCH_RACE" and group.mode == "multiplayer":
+                    mp_rig_idx += 1
                 responses.append(f"Sled {rig_id}")
 
         return {"status": "success", "group": group.name, "rigs_notified": responses}

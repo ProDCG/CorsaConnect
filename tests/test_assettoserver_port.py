@@ -1920,5 +1920,295 @@ class TestGitAutoSyncAndCspSync(unittest.TestCase):
             self.assertFalse(dispatched_payload["sync_tracks"])
 
 
+class TestSlotAllocationAndRainFx(unittest.TestCase):
+    @staticmethod
+    def _parse_entry_list(text: str) -> list[dict[str, str]]:
+        blocks: list[dict[str, str]] = []
+        current: dict[str, str] | None = None
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("[CAR_") and s.endswith("]"):
+                current = {}
+                blocks.append(current)
+            elif current is not None and "=" in s:
+                k, v = s.split("=", 1)
+                current[k.strip()] = v.strip()
+        return blocks
+
+    def _make_start_env(self, root: Path, cars: list[str]) -> tuple[MagicMock, ACServerManager, Path]:
+        ac_root = root / "ac"
+        for car in cars:
+            (ac_root / "content" / "cars" / car / "data").mkdir(parents=True, exist_ok=True)
+        (ac_root / "content" / "tracks" / "monza" / "data").mkdir(parents=True, exist_ok=True)
+        (ac_root / "content" / "tracks" / "monza" / "data" / "surfaces.ini").write_text(
+            "[SURFACE_0]\nKEY=ROAD\n", encoding="utf-8"
+        )
+        (ac_root / "content" / "tracks" / "monza" / "ai").mkdir(parents=True, exist_ok=True)
+        (ac_root / "content" / "tracks" / "monza" / "ai" / "fast_lane.ai").write_bytes(b"ai")
+
+        as_dir = root / "as_bin"
+        as_dir.mkdir(parents=True, exist_ok=True)
+        exe_name = "AssettoServer.exe" if os.name == "nt" else "AssettoServer"
+        exe_path = as_dir / exe_name
+        exe_path.write_bytes(b"exe")
+
+        work_dir = root / "servers"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        state = MagicMock()
+        state.settings.content_folder = str(ac_root)
+        state.settings.server_backend = "assettoserver"
+        state.settings.assettoserver_path = str(exe_path)
+        state.settings.enable_csp = True
+        state.settings.udp_plugin_base_port = 11000
+        state.get_rig.return_value = {"selected_car": "", "driver_name": ""}
+
+        manager = ACServerManager(state=state, ac_server_path=str(exe_path))
+        manager._work_dir = str(work_dir)
+        return state, manager, work_dir
+
+    def test_six_rig_mixed_cars_entry_list_has_spare_human_slots(self) -> None:
+        from unittest.mock import patch
+
+        pool_cars = ["car_a", "car_b"] + [f"unused_{i}" for i in range(10)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state, manager, work_dir = self._make_start_env(root, pool_cars)
+
+            group = MagicMock()
+            group.name = "SixRigRace"
+            group.rig_ids = [f"SR{i}" for i in range(1, 7)]
+            group.track_layout = None
+            group.ai_mode = "race"
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 100
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.traffic_car_pool = []
+            group.overtake_enabled = False
+            group.weather_fx_enabled = True
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = True
+            group.qualy_enabled = False
+            group.race_enabled = True
+            group.allow_wrong_way = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.penalties_enabled = False
+            state.get_group.return_value = group
+
+            rig_cars = {
+                "SR1": "car_a",
+                "SR2": "car_a",
+                "SR3": "car_a",
+                "SR4": "car_a",
+                "SR5": "car_b",
+                "SR6": "car_b",
+            }
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 7777
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res = manager.start_server(
+                    group_id="grp-6",
+                    group_name="SixRigRace",
+                    track="monza",
+                    cars=pool_cars,
+                    ai_count=5,
+                    max_clients=11,
+                    rig_cars=rig_cars,
+                )
+
+            self.assertEqual(res["status"], "success")
+            server_cfg = (work_dir / "grp-6" / "cfg" / "server_cfg.ini").read_text(encoding="utf-8")
+            entry_text = (work_dir / "grp-6" / "cfg" / "entry_list.ini").read_text(encoding="utf-8")
+            entries = self._parse_entry_list(entry_text)
+            max_clients_val = int(
+                next(line.split("=", 1)[1] for line in server_cfg.splitlines() if line.startswith("MAX_CLIENTS="))
+            )
+            self.assertGreaterEqual(max_clients_val, 17)  # 6 rigs + 6 spare + 5 AI
+            self.assertEqual(max_clients_val, len(entries))
+
+            human_entries = [e for e in entries if e.get("AI") == "none"]
+            ai_entries = [e for e in entries if e.get("AI") == "fixed"]
+            self.assertEqual(len(ai_entries), 5)
+            self.assertEqual(len(human_entries), max_clients_val - 5)
+
+            car_a_humans = [e for e in human_entries if e.get("MODEL") == "car_a"]
+            car_b_humans = [e for e in human_entries if e.get("MODEL") == "car_b"]
+            self.assertGreater(len(car_a_humans), 4)
+            self.assertGreater(len(car_b_humans), 2)
+            # Every spare slot uses an actual rig car rather than unused catalog cars
+            self.assertTrue(all(e.get("MODEL") in ("car_a", "car_b") for e in human_entries))
+            self.assertTrue(all(e.get("GUID", "") == "" for e in human_entries))
+
+    def test_six_rig_traffic_mode_retains_spare_human_slots(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state, manager, work_dir = self._make_start_env(root, ["player_car", "traffic_car"])
+
+            group = MagicMock()
+            group.name = "SixRigTraffic"
+            group.rig_ids = [f"SR{i}" for i in range(1, 7)]
+            group.track_layout = None
+            group.ai_mode = "traffic"
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 110
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.traffic_car_pool = ["traffic_car"]
+            group.overtake_enabled = False
+            group.weather_fx_enabled = True
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = False
+            group.qualy_enabled = False
+            group.race_enabled = False
+            group.allow_wrong_way = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.penalties_enabled = False
+            state.get_group.return_value = group
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 8888
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res = manager.start_server(
+                    group_id="grp-tr",
+                    group_name="SixRigTraffic",
+                    track="monza",
+                    cars=["player_car"],
+                    ai_count=0,
+                    max_clients=8,
+                )
+
+            self.assertEqual(res["status"], "success")
+            entries = self._parse_entry_list(
+                (work_dir / "grp-tr" / "cfg" / "entry_list.ini").read_text(encoding="utf-8")
+            )
+            human_entries = [e for e in entries if e.get("AI") == "none"]
+            ai_entries = [e for e in entries if e.get("AI") == "fixed"]
+            self.assertEqual(len(ai_entries), 10)
+            self.assertGreaterEqual(len(human_entries), 12)  # 6 rigs + 6 spare
+
+    def test_multiplayer_launch_race_staggers_rig_dispatch(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.orchestrator.routers.commands import create_router
+            from apps.orchestrator.state import AppState
+            from shared.models import Command
+
+            state = AppState(data_dir=tmpdir)
+            group = state.create_group(name="StaggerTest", mode="multiplayer")
+            for idx in range(1, 4):
+                rid = f"SR{idx}"
+                state.upsert_rig(rid, {"ip": f"192.168.108.{100 + idx}", "status": "idle"})
+                state.add_rig_to_group(group.id, rid)
+
+            router = create_router(state)
+            send_group_cmd = router.routes["/command/group/{group_id}"]
+            bg_launch = stubs["fastapi"].BackgroundTasks()  # type: ignore[attr-defined]
+            bg_kill = stubs["fastapi"].BackgroundTasks()  # type: ignore[attr-defined]
+
+            with patch("apps.orchestrator.routers.commands.dispatch_command") as mock_disp:
+                asyncio.run(
+                    send_group_cmd(
+                        group.id,
+                        Command(rig_id="GROUP", action="LAUNCH_RACE", track="monza"),
+                        bg_launch,
+                    )
+                )
+                asyncio.run(
+                    send_group_cmd(
+                        group.id,
+                        Command(rig_id="GROUP", action="KILL_RACE", track="monza"),
+                        bg_kill,
+                    )
+                )
+                launch_dispatch_tasks = [
+                    t for t in bg_launch.tasks
+                    if t[0] is mock_disp or getattr(t[0], "__name__", "") == "_dispatch_command_delayed"
+                ]
+                kill_dispatch_tasks = [
+                    t for t in bg_kill.tasks
+                    if t[0] is mock_disp or getattr(t[0], "__name__", "") == "_dispatch_command_delayed"
+                ]
+                self.assertEqual(len(launch_dispatch_tasks), 3)
+                # First rig dispatches immediately; rigs 2 and 3 use delayed helper (0.35s, 0.70s)
+                self.assertIs(launch_dispatch_tasks[0][0], mock_disp)
+                self.assertEqual(launch_dispatch_tasks[1][0].__name__, "_dispatch_command_delayed")
+                self.assertEqual(launch_dispatch_tasks[1][1][3], 0.35)
+                self.assertEqual(launch_dispatch_tasks[2][0].__name__, "_dispatch_command_delayed")
+                self.assertEqual(launch_dispatch_tasks[2][1][3], 0.7)
+                # KILL_RACE dispatches directly with zero delay for every rig
+                self.assertEqual(len(kill_dispatch_tasks), 3)
+                for fn, _args, _kwargs in kill_dispatch_tasks:
+                    self.assertIs(fn, mock_disp)
+
+    def test_ensure_rain_fx_ini_and_offline_weather_type(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.sled.launcher import _ensure_rain_fx_ini, generate_race_ini
+
+            ext_dir = Path(tmpdir) / "ext"
+            # 1) Creates [BASIC] ENABLED=1 when missing
+            p = Path(_ensure_rain_fx_ini(str(ext_dir)))
+            self.assertEqual(p.read_text(encoding="utf-8"), "[BASIC]\nENABLED=1\n")
+
+            # 2) Flips ENABLED=0 -> ENABLED=1 and preserves custom sections
+            p.write_text(
+                "[BASIC]\nENABLED=0\nCUSTOM_FLAG=1\n\n[RAIN]\nDROP_DENSITY=2.0\n",
+                encoding="utf-8",
+            )
+            _ensure_rain_fx_ini(str(ext_dir))
+            updated = p.read_text(encoding="utf-8")
+            self.assertIn("ENABLED=1\n", updated)
+            self.assertNotIn("ENABLED=0", updated)
+            self.assertIn("CUSTOM_FLAG=1", updated)
+            self.assertIn("[RAIN]\nDROP_DENSITY=2.0", updated)
+
+            # 3) generate_race_ini writes TYPE=7 for rain and generates rain_fx.ini
+            cfg = MagicMock()
+            cfg.rig_id = "SR1"
+            cfg.default_car = "ks_abarth_595ss"
+            cfg.local_ac_folder = tmpdir
+            cfg.orchestrator_ip = "127.0.0.1"
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                ini_path = generate_race_ini(
+                    cfg,
+                    {
+                        "use_server": False,
+                        "track": "monza",
+                        "car": "ks_abarth_595ss",
+                        "weather": "7",
+                    },
+                )
+            assert ini_path is not None
+            ini_text = Path(ini_path).read_text(encoding="utf-8")
+            self.assertIn("[WEATHER]\nNAME=sol_42_thunderstorm\nGRAPHICS=sol_42_thunderstorm\nCONTROLLER=pure\nTYPE=7", ini_text)
+            generated_rain_fx = Path(ini_path).parent / "extension" / "rain_fx.ini"
+            self.assertTrue(generated_rain_fx.is_file())
+            self.assertIn("[BASIC]\nENABLED=1", generated_rain_fx.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

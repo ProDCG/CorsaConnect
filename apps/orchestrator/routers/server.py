@@ -51,6 +51,7 @@ class StartServerRequest(BaseModel):
     traffic_two_way: bool | None = None
     traffic_car_pool: list[str] | None = None
     overtake_enabled: bool | None = None
+    rig_cars: dict[str, str] | None = None
     weather_fx_enabled: bool | None = None
     rain_grip_reduction: float | None = None
     dynamic_weather: bool | None = None
@@ -139,6 +140,7 @@ def create_router(state: AppState) -> APIRouter:
             traffic_two_way=req.traffic_two_way,
             traffic_car_pool=req.traffic_car_pool,
             overtake_enabled=req.overtake_enabled,
+            rig_cars=req.rig_cars,
             weather_fx_enabled=req.weather_fx_enabled,
             rain_grip_reduction=req.rain_grip_reduction,
             dynamic_weather=req.dynamic_weather,
