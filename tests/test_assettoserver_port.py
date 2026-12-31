@@ -4912,5 +4912,338 @@ class TestPurePPFilterSelection(unittest.TestCase):
             self.assertIn("FILTER=pureHDR\n", video_ini.read_text(encoding="utf-8"))
 
 
+class TestLobbyLiveLockAndServerLifecycle(unittest.TestCase):
+    """Tests ensuring /lobby only locks onto hosted dedicated server sessions."""
+
+    def test_lobby_ignores_local_rigs_and_reconciles_orphaned_sessions(self) -> None:
+        import asyncio
+        import sys
+        import types
+        from unittest import mock
+
+        import shared.utils  # noqa: F401
+        import shared.visual_preset  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers import server as server_router
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.routers.leaderboard import create_router as create_lb_router
+            from apps.orchestrator.state import AppState
+            from shared.models import Command
+
+            BackgroundTasks = stubs["fastapi"].BackgroundTasks
+            state = AppState(data_dir=tmpdir)
+            grp = state.create_group("Hosted Race", mode="racing")
+            state.upsert_rig("SR1", {"ip": "10.0.0.11", "status": "racing", "driver_name": "Alex", "selected_car": "bmw_m4"})
+            state.add_rig_to_group(grp.id, "SR1")
+
+            # Orphaned group session + unhosted local session while NO servers are running
+            orphaned_sid = state.start_race_session(track="monza", group_name=grp.name, group_id=grp.id, rig_ids=["SR1"], session_id="orphaned-1")
+            local_sid = state.start_race_session(track="monza", group_name="Solo (SR1)", group_id=None, rig_ids=["SR1"], session_id="local-1")
+            state.server_status = "online"
+
+            class _FakeServerMgr:
+                def __init__(self) -> None:
+                    self._servers: dict[str, object] = {}
+                    self.stop_calls: list[str] = []
+                    self.stop_all_calls = 0
+
+                def get_servers(self) -> list[dict[str, object]]:
+                    out: list[dict[str, object]] = []
+                    for gid, srv in self._servers.items():
+                        proc = getattr(srv, "process", None)
+                        alive = proc is not None and proc.poll() is None
+                        out.append({"group_id": gid, "status": "running" if alive else "stopped"})
+                    return out
+
+                def stop_server(self, gid: str) -> dict[str, str]:
+                    self.stop_calls.append(gid)
+                    self._servers.pop(gid, None)
+                    return {"status": "success"}
+
+                def stop_all(self) -> None:
+                    self.stop_all_calls += 1
+                    self._servers.clear()
+
+            fake_mgr = _FakeServerMgr()
+            prev_mgr = server_router._manager
+            try:
+                state.ac_server_manager = fake_mgr
+                server_router._manager = fake_mgr
+                lb_router = create_lb_router(state)
+                get_lobby = lb_router.method_routes[("GET", "/lobby")]
+
+                # 1) Local racing rig + orphaned sessions + 0 running servers => NOT live locked
+                lobby = asyncio.run(get_lobby())
+                self.assertFalse(lobby["has_live_session"])
+                self.assertEqual(lobby["server_status"], "offline")
+                self.assertEqual(lobby["active_servers"], [])
+                sessions_by_id = {s["session_id"]: s for s in lobby["sessions"]}  # type: ignore[union-attr]
+                self.assertEqual(sessions_by_id[orphaned_sid]["status"], "finished")
+                self.assertEqual(sessions_by_id[local_sid]["status"], "finished")
+
+                # 2) Active hosted server => live locked = True
+                fake_proc = mock.MagicMock()
+                fake_proc.poll.return_value = None
+                fake_srv = types.SimpleNamespace(
+                    group_id=grp.id,
+                    group_name=grp.name,
+                    track="monza",
+                    track_layout="",
+                    ai_mode="race",
+                    port=9600,
+                    http_port=8080,
+                    process=fake_proc,
+                    udp_bridge=None,
+                )
+                fake_mgr._servers[grp.id] = fake_srv
+                state.start_race_session(track="monza", group_name=grp.name, group_id=grp.id, rig_ids=["SR1"], session_id="live-1")
+                lobby_live = asyncio.run(get_lobby())
+                self.assertTrue(lobby_live["has_live_session"])
+                self.assertEqual(lobby_live["server_status"], "online")
+                self.assertEqual(len(lobby_live["active_servers"]), 1)  # type: ignore[arg-type]
+
+                # 3) POST /server/stop/{group_id} stops server and finishes session
+                srv_router = server_router.create_router(state)
+                state.ac_server_manager = fake_mgr
+                server_router._manager = fake_mgr
+                stop_server_fn = srv_router.method_routes[("POST", "/stop/{group_id}")]
+                asyncio.run(stop_server_fn(grp.id))
+                self.assertIn(grp.id, fake_mgr.stop_calls)
+                lobby_after_stop = asyncio.run(get_lobby())
+                self.assertFalse(lobby_after_stop["has_live_session"])
+                self.assertEqual(lobby_after_stop["server_status"], "offline")
+
+                # 4) Group KILL_RACE stops running group server and clears live lock
+                fake_mgr._servers[grp.id] = fake_srv
+                state.start_race_session(track="monza", group_name=grp.name, group_id=grp.id, rig_ids=["SR1"], session_id="live-2")
+                cmd_router = create_commands_router(state)
+                send_group_cmd = cmd_router.method_routes[("POST", "/command/group/{group_id}")]
+                with mock.patch("apps.orchestrator.routers.commands.dispatch_command"):
+                    bg = BackgroundTasks()
+                    asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="KILL_RACE"), bg))
+                    bg.run_all()
+                self.assertNotIn(grp.id, fake_mgr._servers)
+                lobby_after_kill = asyncio.run(get_lobby())
+                self.assertFalse(lobby_after_kill["has_live_session"])
+
+                # 5) Panic kill_all invokes stop_all and clears live lock
+                fake_mgr._servers[grp.id] = fake_srv
+                state.start_race_session(track="monza", group_name=grp.name, group_id=grp.id, rig_ids=["SR1"], session_id="live-3")
+                kill_all_fn = cmd_router.method_routes[("POST", "/command/kill_all")]
+                with mock.patch("apps.orchestrator.routers.commands.dispatch_command"):
+                    bg2 = BackgroundTasks()
+                    asyncio.run(kill_all_fn(bg2))
+                    bg2.run_all()
+                self.assertEqual(fake_mgr.stop_all_calls, 1)
+                lobby_after_panic = asyncio.run(get_lobby())
+                self.assertFalse(lobby_after_panic["has_live_session"])
+            finally:
+                server_router._manager = prev_mgr
+
+    def test_lobby_tsx_uses_has_live_session_not_active_rigs(self) -> None:
+        lobby_path = Path(__file__).resolve().parent.parent / "apps" / "orchestrator" / "frontend" / "src" / "Lobby.tsx"
+        src = lobby_path.read_text(encoding="utf-8")
+        self.assertIn("data?.has_live_session", src)
+        block_start = src.index("const hasLiveActivity = useMemo")
+        block_end = src.index("}, [", block_start) + 80
+        live_block = src[block_start:block_end]
+        self.assertNotIn("active_rigs", live_block)
+        self.assertIn(".filter(s => s.status === 'racing')", src)
+
+
+class TestVisualPresetDistribution(unittest.TestCase):
+    """Tests for bundling, merging, applying, and transmitting Imagined_Visuals_(Ultra).cmpreset."""
+
+    def test_bundled_preset_loads_and_applies_with_display_preservation(self) -> None:
+        from shared.visual_preset import apply_visual_preset, load_visual_preset
+
+        preset = load_visual_preset()
+        self.assertIn("VideoData", preset)
+        self.assertIn("GraphicsData", preset)
+        self.assertIn("OculusData", preset)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ac_dir = Path(tmpdir) / "ac"
+            pp_dir = ac_dir / "system" / "cfg" / "ppfilters"
+            pp_dir.mkdir(parents=True)
+            (pp_dir / "CDimagined.ini").write_text("", encoding="utf-8")
+            (pp_dir / "pureHDR.ini").write_text("", encoding="utf-8")
+            graphics_ini = ac_dir / "system" / "cfg" / "graphics.ini"
+            graphics_ini.write_text("[HEADER]\nVERSION=1\n", encoding="utf-8")
+
+            docs_cfg = Path(tmpdir) / "Documents" / "Assetto Corsa" / "cfg"
+            docs_cfg.mkdir(parents=True)
+            video_ini = docs_cfg / "video.ini"
+            video_ini.write_text(
+                "[CAMERA]\n"
+                "MODE=TRIPLE\n"
+                "\n"
+                "[REFRESH]\n"
+                "VALUE=165\n"
+                "\n"
+                "[VIDEO]\n"
+                "WIDTH=3440\n"
+                "HEIGHT=1440\n"
+                "REFRESH=165\n"
+                "INDEX=1\n"
+                "FULLSCREEN=1\n"
+                "ANISOTROPIC=4\n"
+                "SHADOW_MAP_SIZE=1024\n"
+                "VSYNC=1\n"
+                "\n"
+                "[POST_PROCESS]\n"
+                "FILTER=pureHDR\n",
+                encoding="utf-8",
+            )
+            oculus_ini = docs_cfg / "oculus.ini"
+            oculus_ini.write_text("[SETTINGS]\nPIXEL_PER_DISPLAY=1.5\n", encoding="utf-8")
+
+            res = apply_visual_preset(ac_dir=str(ac_dir), documents_dir=str(Path(tmpdir) / "Documents"))
+            self.assertTrue(res["applied"])
+            self.assertEqual(res["filter"], "CDimagined")
+            self.assertTrue(res["video_ini"])
+            self.assertTrue(res["graphics_ini"])
+            self.assertTrue(res["oculus_ini"])
+
+            video_txt = video_ini.read_text(encoding="utf-8")
+            # Ultra quality keys enforced
+            for expected in (
+                "WORLD_DETAIL=5\n",
+                "SIZE=2048\n",
+                "FARPLANE=2500\n",
+                "HQ=1\n",
+                "AASAMPLES=4\n",
+                "ANISOTROPIC=16\n",
+                "SHADOW_MAP_SIZE=4096\n",
+                "VSYNC=0\n",
+                "FPS_CAP_MS=0\n",
+                "DISABLE_LEGACY_HDR=1\n",
+                "FILTER=CDimagined\n",
+            ):
+                self.assertIn(expected, video_txt)
+
+            # Per-rig display layout keys preserved
+            for preserved in (
+                "WIDTH=3440\n",
+                "HEIGHT=1440\n",
+                "REFRESH=165\n",
+                "INDEX=1\n",
+                "FULLSCREEN=1\n",
+                "VALUE=165\n",
+                "MODE=TRIPLE\n",
+            ):
+                self.assertIn(preserved, video_txt)
+
+            # DX11 graphics.ini updated without losing existing sections
+            gfx_txt = graphics_ini.read_text(encoding="utf-8")
+            self.assertIn("[HEADER]\nVERSION=1\n", gfx_txt)
+            for expected_dx11 in (
+                "MAXIMUM_FRAME_LATENCY=0\n",
+                "MIP_LOD_BIAS=0\n",
+                "SHADOW_MAP_BIAS_0=0.000002\n",
+                "SHADOW_MAP_BIAS_1=0.000015\n",
+                "SHADOW_MAP_BIAS_2=0.0003\n",
+                "ALLOW_UNSUPPORTED_DX10=0\n",
+                "SKYBOX_REFLECTION_GAIN=1\n",
+            ):
+                self.assertIn(expected_dx11, gfx_txt)
+
+            # OculusData merged cleanly
+            oc_txt = oculus_ini.read_text(encoding="utf-8")
+            self.assertIn("PIXEL_PER_DISPLAY=1\n", oc_txt)
+            self.assertIn("AUTOSELECT_RIFT_AUDIO_DEVICE=0\n", oc_txt)
+
+            # Fallback to pureHDR when CDimagined.ini is absent
+            (pp_dir / "CDimagined.ini").unlink()
+            res_fb = apply_visual_preset(ac_dir=str(ac_dir), documents_dir=str(Path(tmpdir) / "Documents"))
+            self.assertEqual(res_fb["filter"], "pureHDR")
+            self.assertIn("FILTER=pureHDR\n", video_ini.read_text(encoding="utf-8"))
+
+    def test_sync_visual_preset_route_launch_payload_and_command_handler(self) -> None:
+        import asyncio
+        import sys
+        from unittest import mock
+
+        import shared.utils  # noqa: F401
+        import shared.visual_preset  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.routers.settings import create_router as create_settings_router
+            from apps.orchestrator.state import AppState
+            from apps.sled.command_handler import CommandHandler
+            from shared.models import Command
+            from shared.visual_preset import load_visual_preset
+
+            BackgroundTasks = stubs["fastapi"].BackgroundTasks
+            state = AppState(data_dir=tmpdir)
+            state.upsert_rig("SR1", {"ip": "10.0.0.11", "status": "idle", "selected_car": "bmw_m4"})
+            state.upsert_rig("SR2", {"ip": "10.0.0.12", "status": "idle", "selected_car": "bmw_m4"})
+
+            # 1) POST /sync/visual-preset dispatches APPLY_VISUAL_PRESET with preset payload
+            settings_router = create_settings_router(state)
+            push_fn = settings_router.method_routes[("POST", "/sync/visual-preset")]
+            dispatched: list[dict[str, object]] = []
+            with mock.patch(
+                "apps.orchestrator.routers.settings.dispatch_command",
+                side_effect=lambda _ip, _port, p: dispatched.append(p),
+            ):
+                bg = BackgroundTasks()
+                res = asyncio.run(push_fn(bg, {"rig_ids": ["SR1"], "sync_target_path": tmpdir}))
+                bg.run_all()
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["rigs_notified"], ["SR1"])
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0]["action"], "APPLY_VISUAL_PRESET")
+            self.assertIn("VideoData", dispatched[0]["visual_preset"])  # type: ignore[operator]
+
+            # 2) CommandHandler._dispatch APPLY_VISUAL_PRESET applies preset to disk
+            ac_dir = Path(tmpdir) / "ac"
+            (ac_dir / "system" / "cfg" / "ppfilters").mkdir(parents=True)
+            (ac_dir / "system" / "cfg" / "ppfilters" / "CDimagined.ini").write_text("", encoding="utf-8")
+            docs_cfg = Path(tmpdir) / "Documents" / "Assetto Corsa" / "cfg"
+            docs_cfg.mkdir(parents=True)
+            (docs_cfg / "video.ini").write_text("[VIDEO]\nWIDTH=1920\nHEIGHT=1080\n", encoding="utf-8")
+
+            agent = mock.MagicMock()
+            agent.status = "idle"
+            agent.selected_car = "bmw_m4"
+            cfg = mock.MagicMock()
+            cfg.command_port = 5000
+            cfg.local_ac_folder = str(ac_dir)
+            cfg.orchestrator_ip = "10.0.0.1"
+            handler = CommandHandler(agent, cfg)
+            with mock.patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                handler._dispatch({
+                    "action": "APPLY_VISUAL_PRESET",
+                    "sync_target_path": str(ac_dir),
+                    "visual_preset": load_visual_preset(),
+                })
+            self.assertIn("FILTER=CDimagined\n", (docs_cfg / "video.ini").read_text(encoding="utf-8"))
+            self.assertIn("SHADOW_MAP_BIAS_0=0.000002\n", (ac_dir / "system" / "cfg" / "graphics.ini").read_text(encoding="utf-8"))
+
+            # 3) LAUNCH_RACE includes visual_preset and CommandHandler forwards it to launch_race
+            cmd_router = create_commands_router(state)
+            send_cmd = cmd_router.method_routes[("POST", "/command")]
+            launch_dispatched: list[dict[str, object]] = []
+            with mock.patch(
+                "apps.orchestrator.routers.commands.dispatch_command",
+                side_effect=lambda _ip, _port, p: launch_dispatched.append(p),
+            ):
+                bg_launch = BackgroundTasks()
+                asyncio.run(send_cmd(Command(rig_id="SR1", action="LAUNCH_RACE", track="monza"), bg_launch))
+                bg_launch.run_all()
+            self.assertEqual(len(launch_dispatched), 1)
+            self.assertIn("visual_preset", launch_dispatched[0])
+            handler._dispatch(launch_dispatched[0])
+            forwarded = agent.launch_race.call_args[0][0]
+            self.assertIn("VideoData", forwarded["visual_preset"])
+
+
 if __name__ == "__main__":
     unittest.main()

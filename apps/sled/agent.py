@@ -71,6 +71,13 @@ class RigAgent:
                 cleanup_rig_storage(repo_root)
             except Exception as exc:
                 logger.debug("Rig startup cleanup skipped: %s", exc)
+            try:
+                from shared.visual_preset import apply_visual_preset
+
+                ac_dir = os.path.dirname(config.ac_path) or config.local_ac_folder
+                apply_visual_preset(ac_dir=ac_dir)
+            except Exception as exc:
+                logger.debug("Rig startup visual preset apply skipped: %s", exc)
 
         threading.Thread(target=_startup_cleanup, name="rig-cleanup", daemon=True).start()
 

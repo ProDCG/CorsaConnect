@@ -174,10 +174,15 @@ def create_router(state: AppState) -> APIRouter:
         """Stop the AC server for a specific group."""
         assert _manager is not None
         result = await asyncio.to_thread(_manager.stop_server, group_id)
-        # Update global status
+        # Update global status and finish group session
         servers = _manager.get_servers()
         any_running = any(s["status"] == "running" for s in servers)
         state.server_status = "online" if any_running else "offline"
+        group = state.get_group(group_id)
+        state.finish_race_session(
+            rig_ids=list(group.rig_ids) if group else None,
+            group_id=group_id,
+        )
         return result
 
     @router.post("/stop-all")
@@ -186,6 +191,7 @@ def create_router(state: AppState) -> APIRouter:
         assert _manager is not None
         await asyncio.to_thread(_manager.stop_all)
         state.server_status = "offline"
+        state.finish_race_session()
         return {"status": "success", "message": "All servers stopped"}
 
     @router.get("/logs/{group_id}")

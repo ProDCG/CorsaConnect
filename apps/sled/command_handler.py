@@ -97,6 +97,7 @@ class CommandHandler:
                 "penalties_enabled": payload.get("penalties_enabled", False),
                 "allow_wrong_way": payload.get("allow_wrong_way", False),
                 "driver_name": payload.get("driver_name", ""),
+                "visual_preset": payload.get("visual_preset"),
             }
             self.agent.launch_race(params)
 
@@ -137,11 +138,34 @@ class CommandHandler:
                     sync_csp=sync_csp,
                     sync_weather=sync_weather,
                 )
+                sync_visual_preset = bool(payload.get("sync_visual_preset", sync_weather))
+                if sync_visual_preset:
+                    from shared.visual_preset import apply_visual_preset
+
+                    raw_preset = payload.get("visual_preset")
+                    apply_visual_preset(
+                        ac_dir=target_folder,
+                        preset_data=raw_preset if isinstance(raw_preset, dict) else None,
+                    )
                 self.agent.status = "idle"
                 logger.info("Mod sync complete")
             except Exception as e:
                 logger.error("Sync failed: %s", e)
                 self.agent.status = "idle"
+
+        elif action == "APPLY_VISUAL_PRESET":
+            try:
+                from shared.visual_preset import apply_visual_preset
+
+                target_folder = str(payload.get("sync_target_path") or self.config.local_ac_folder)
+                raw_preset = payload.get("visual_preset")
+                res = apply_visual_preset(
+                    ac_dir=target_folder,
+                    preset_data=raw_preset if isinstance(raw_preset, dict) else None,
+                )
+                logger.info("Visual preset applied: %s", res)
+            except Exception as e:
+                logger.error("Applying visual preset failed: %s", e)
 
         elif action == "UPDATE":
             logger.info("Full update requested — stopping all, pulling, restarting...")

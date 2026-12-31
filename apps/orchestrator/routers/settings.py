@@ -161,6 +161,11 @@ def create_router(state: AppState) -> APIRouter:
         sync_tracks = bool(payload_data.get("sync_tracks", True)) if payload_data and "sync_tracks" in payload_data else True
         sync_csp = bool(payload_data.get("sync_csp", False)) if payload_data and "sync_csp" in payload_data else False
         sync_weather = bool(payload_data.get("sync_weather", False)) if payload_data and "sync_weather" in payload_data else False
+        sync_visual_preset = (
+            bool(payload_data.get("sync_visual_preset", sync_weather))
+            if payload_data
+            else sync_weather
+        )
         raw_rig_ids = payload_data.get("rig_ids") if payload_data else None
         target_rig_ids = (
             {str(r) for r in raw_rig_ids}
@@ -168,13 +173,19 @@ def create_router(state: AppState) -> APIRouter:
             else None
         )
 
+        preset_data: dict[str, str] = {}
+        if sync_visual_preset:
+            from shared.visual_preset import load_visual_preset
+
+            preset_data = load_visual_preset()
+
         for rig in state.get_rigs():
             rig_id = str(rig["rig_id"])
             if target_rig_ids is not None and rig_id not in target_rig_ids:
                 continue
             ip = str(rig.get("ip", ""))
             if ip and ip != "web-kiosk":
-                payload = {
+                payload: dict[str, object] = {
                     "rig_id": rig_id,
                     "action": "SYNC_MODS",
                     "sync_source_path": sync_source,
@@ -183,7 +194,10 @@ def create_router(state: AppState) -> APIRouter:
                     "sync_tracks": sync_tracks,
                     "sync_csp": sync_csp,
                     "sync_weather": sync_weather,
+                    "sync_visual_preset": sync_visual_preset,
                 }
+                if sync_visual_preset and preset_data:
+                    payload["visual_preset"] = preset_data
                 background_tasks.add_task(dispatch_command, ip, COMMAND_PORT, payload)
                 responses.append(rig_id)
         return {
@@ -195,6 +209,53 @@ def create_router(state: AppState) -> APIRouter:
             "sync_tracks": sync_tracks,
             "sync_csp": sync_csp,
             "sync_weather": sync_weather,
+            "sync_visual_preset": sync_visual_preset,
+        }
+
+    @router.post("/sync/visual-preset")
+    async def push_visual_preset(
+        background_tasks: BackgroundTasks,
+        payload_data: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        """Transmit and apply the bundled visual preset (.cmpreset) to selected rigs."""
+        from shared.visual_preset import DEFAULT_VISUAL_PRESET_NAME, load_visual_preset
+
+        preset_data = load_visual_preset()
+        if not preset_data:
+            return {"status": "error", "message": "Visual preset file not found"}
+
+        sync_target = (
+            (str(payload_data.get("sync_target_path")) if payload_data and payload_data.get("sync_target_path") else None)
+            or getattr(state.settings, "sync_target_path", None)
+            or r"C:\Program Files (x86)\Steam\steamapps\common\assettocorsa"
+        )
+        raw_rig_ids = payload_data.get("rig_ids") if payload_data else None
+        target_rig_ids = (
+            {str(r) for r in raw_rig_ids}
+            if isinstance(raw_rig_ids, list) and len(raw_rig_ids) > 0
+            else None
+        )
+
+        responses: list[str] = []
+        for rig in state.get_rigs():
+            rig_id = str(rig["rig_id"])
+            if target_rig_ids is not None and rig_id not in target_rig_ids:
+                continue
+            ip = str(rig.get("ip", ""))
+            if ip and ip != "web-kiosk":
+                payload: dict[str, object] = {
+                    "rig_id": rig_id,
+                    "action": "APPLY_VISUAL_PRESET",
+                    "preset_name": DEFAULT_VISUAL_PRESET_NAME,
+                    "visual_preset": preset_data,
+                    "sync_target_path": sync_target,
+                }
+                background_tasks.add_task(dispatch_command, ip, COMMAND_PORT, payload)
+                responses.append(rig_id)
+        return {
+            "status": "success",
+            "preset_name": DEFAULT_VISUAL_PRESET_NAME,
+            "rigs_notified": responses,
         }
 
     @router.get("/catalogs")

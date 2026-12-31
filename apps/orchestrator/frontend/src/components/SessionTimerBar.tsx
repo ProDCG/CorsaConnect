@@ -165,13 +165,16 @@ export default function SessionTimerBar() {
                         (badge as HTMLElement).style.display = remaining <= 0 ? 'inline-block' : 'none'
                     }
 
-                    // Auto-kill: session expired → send KILL_RACE to the group
+                    // Auto-kill: session expired → send KILL_RACE to the group and stop its server
                     if (remaining <= 0 && timerId && !killedGroupsRef.current.has(timerId)) {
                         killedGroupsRef.current.add(timerId)
                         fetch(`/api/command/group/${timerId}`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ action: 'KILL_RACE', rig_id: '__group__' })
+                        }).catch(() => { /* best effort */ })
+                        fetch(`/api/server/stop/${timerId}`, {
+                            method: 'POST'
                         }).catch(() => { /* best effort */ })
                     }
                 }

@@ -101,6 +101,7 @@ interface LobbyData {
     }>
     total_rigs: number
     server_status: string
+    has_live_session?: boolean
     sessions?: RaceSession[]
     current_session?: RaceSession | null
 }
@@ -177,14 +178,14 @@ export default function Lobby() {
 
     const ROTATION_INTERVAL = 18
     const hasLiveActivity = useMemo(() => {
-        const hasRacingSession = Boolean(data?.sessions?.some(s => s.status === 'racing'))
-        const hasActiveServer = Boolean(
+        if (typeof data?.has_live_session === 'boolean') {
+            return data.has_live_session
+        }
+        return Boolean(
             (data?.active_servers && data.active_servers.length > 0) ||
             data?.server_status === 'online'
         )
-        const hasActiveRigs = Boolean(data?.active_rigs && data.active_rigs.length > 0)
-        return hasRacingSession || hasActiveServer || hasActiveRigs
-    }, [data?.sessions, data?.active_servers, data?.server_status, data?.active_rigs])
+    }, [data?.has_live_session, data?.active_servers, data?.server_status])
 
     useEffect(() => {
         let es: EventSource | null = null
@@ -225,7 +226,10 @@ export default function Lobby() {
         }
     }, [hasLiveActivity])
 
-    const sessions = data?.sessions || []
+    const sessions = useMemo(
+        () => (data?.sessions || []).filter(s => s.status === 'racing'),
+        [data?.sessions]
+    )
     const safeSessionIdx = sessions.length > 0 ? Math.min(focusedSessionIdx, sessions.length - 1) : 0
     const activeSession = sessions[safeSessionIdx] || null
 

@@ -435,7 +435,8 @@ def create_router(state: AppState) -> APIRouter:
         running_servers: list[object] = []
         active_servers_payload: list[dict[str, object]] = []
         ac_mgr = getattr(state, "ac_server_manager", None)
-        if ac_mgr is not None and hasattr(ac_mgr, "_servers"):
+        has_server_mgr = ac_mgr is not None and hasattr(ac_mgr, "_servers")
+        if has_server_mgr:
             for gid, srv in getattr(ac_mgr, "_servers", {}).items():
                 proc = getattr(srv, "process", None)
                 if proc is not None and proc.poll() is None:
@@ -455,6 +456,13 @@ def create_router(state: AppState) -> APIRouter:
                         udp_positions_by_group[str(gid)] = list(bridge.get_human_positions())
                     except Exception:
                         pass
+        running_server_gids: set[str] = {
+            str(getattr(srv, "group_id", "") or "")
+            for srv in running_servers
+            if getattr(srv, "group_id", None)
+        }
+        if has_server_mgr:
+            state.server_status = "online" if running_servers else "offline"
 
         # Multi-session standings builder
         all_state_sessions = state.get_all_sessions()
@@ -688,6 +696,19 @@ def create_router(state: AppState) -> APIRouter:
                         break
 
             s_status = str(s_info.get("status", "finished")) if s_info else "finished"
+            if has_server_mgr and s_status == "racing":
+                if group_id and group_id not in running_server_gids:
+                    state.finish_race_session(session_id=sid)
+                    s_status = "finished"
+                elif not group_id:
+                    s_status = "finished"
+                    s_rids = s_info.get("rig_ids", []) if s_info else []
+                    any_rig_racing = isinstance(s_rids, (list, tuple, set)) and any(
+                        str((state.get_rig(str(rid)) or {}).get("status") or "") == "racing"
+                        for rid in s_rids
+                    )
+                    if not any_rig_racing:
+                        state.finish_race_session(session_id=sid)
             s_started_at = s_info.get("started_at") if s_info else None
             s_started_f = float(s_started_at) if isinstance(s_started_at, (int, float)) else None
             db_ot_rows = state.leaderboard_db.get_overtake_session(session_id=sid, limit=50)
@@ -919,6 +940,12 @@ def create_router(state: AppState) -> APIRouter:
                 for e in entries
             ]
 
+        has_live_session = (
+            bool(running_servers)
+            if has_server_mgr
+            else any(s.get("status") == "racing" for s in sessions_data)
+        )
+
         return {
             "top_10_all_time": format_entries(top_10_all_time),
             "top_10_today": format_entries(top_10_today),
@@ -934,6 +961,7 @@ def create_router(state: AppState) -> APIRouter:
             "active_servers": active_servers_payload,
             "total_rigs": len(state.get_rigs()),
             "server_status": "online" if running_servers else "offline",
+            "has_live_session": has_live_session,
             "sessions": sessions_data,
             "current_session": sessions_data[0] if sessions_data else None,
         }

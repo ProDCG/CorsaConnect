@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { FolderSync, Server, CheckCircle2, AlertTriangle, RefreshCw, HardDrive, Check, ShieldCheck, Zap } from 'lucide-react'
+import { FolderSync, Server, CheckCircle2, AlertTriangle, RefreshCw, HardDrive, Check, ShieldCheck, Zap, Sparkles } from 'lucide-react'
 import { useLiveStream } from '../../context/LiveStreamContext'
 import { GlobalSettings } from '../../types'
 
@@ -32,6 +32,7 @@ export const ContentSyncModule: React.FC = () => {
     
     // Sync execution state
     const [isSyncing, setIsSyncing] = useState(false)
+    const [isPushingPreset, setIsPushingPreset] = useState(false)
     const [syncStatusMsg, setSyncStatusMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null)
     const [syncedRigsList, setSyncedRigsList] = useState<string[]>([])
 
@@ -126,6 +127,7 @@ export const ContentSyncModule: React.FC = () => {
                 sync_tracks: syncTracks,
                 sync_csp: syncCsp,
                 sync_weather: syncWeather,
+                sync_visual_preset: syncWeather,
                 rig_ids: selectedRigIds,
             }
 
@@ -165,6 +167,41 @@ export const ContentSyncModule: React.FC = () => {
         }
     }
 
+    const handlePushVisualPreset = async () => {
+        setIsPushingPreset(true)
+        setSyncStatusMsg({ type: 'info', text: 'Pushing Imagined Visuals (Ultra) preset to selected rigs...' })
+        try {
+            const res = await fetch('/sync/visual-preset', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sync_target_path: targetPath,
+                    rig_ids: selectedRigIds,
+                }),
+            })
+            const data = await res.json()
+            if (res.ok && data.status === 'success') {
+                const notified = data.rigs_notified || []
+                setSyncStatusMsg({
+                    type: 'success',
+                    text: `Sent Imagined Visuals (Ultra) preset to ${notified.length} rig(s).`,
+                })
+            } else {
+                setSyncStatusMsg({
+                    type: 'error',
+                    text: data.message || 'Failed to push visual preset.',
+                })
+            }
+        } catch (e: any) {
+            setSyncStatusMsg({
+                type: 'error',
+                text: `Failed to push visual preset: ${e.message}`,
+            })
+        } finally {
+            setIsPushingPreset(false)
+        }
+    }
+
     return (
         <div className="space-y-6">
             {/* Header Header */}
@@ -186,6 +223,27 @@ export const ContentSyncModule: React.FC = () => {
                     >
                         <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSettings ? 'animate-spin' : ''}`} />
                         Refresh
+                    </button>
+                    <button
+                        onClick={handlePushVisualPreset}
+                        disabled={isPushingPreset || selectedRigIds.length === 0}
+                        className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 border transition-all ${
+                            isPushingPreset || selectedRigIds.length === 0
+                                ? 'bg-white/5 border-white/10 text-white/30 cursor-not-allowed'
+                                : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/40 text-amber-200'
+                        }`}
+                    >
+                        {isPushingPreset ? (
+                            <>
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                Pushing...
+                            </>
+                        ) : (
+                            <>
+                                <Sparkles className="w-3.5 h-3.5" />
+                                Push Visual Preset
+                            </>
+                        )}
                     </button>
                     <button
                         onClick={handleTriggerSync}
@@ -371,6 +429,12 @@ export const ContentSyncModule: React.FC = () => {
                                     : settings?.enable_csp
                                     ? 'CSP Enabled (Not Detected)'
                                     : 'Not Detected'}
+                            </span>
+                        </div>
+                        <div className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between">
+                            <span className="text-xs text-white/60 font-medium">Visual Preset</span>
+                            <span className="text-xs font-bold px-2 py-0.5 rounded bg-amber-500/20 text-amber-200">
+                                Imagined Visuals (Ultra)
                             </span>
                         </div>
                     </div>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
 import time
@@ -12,6 +13,7 @@ from apps.orchestrator.services.discord import send_debug_notification
 from apps.orchestrator.services.dispatcher import dispatch_command
 from apps.orchestrator.state import AppState
 from shared.models import Command
+from shared.visual_preset import load_visual_preset
 
 logger = logging.getLogger("ridge.commands")
 
@@ -22,6 +24,24 @@ def create_router(state: AppState) -> APIRouter:
     """Create the commands router bound to the given application state."""
 
     from shared.constants import COMMAND_PORT
+
+    _cached_visual_preset: dict[str, str] | None = None
+
+    def _get_default_visual_preset() -> dict[str, str]:
+        nonlocal _cached_visual_preset
+        if _cached_visual_preset is None:
+            _cached_visual_preset = load_visual_preset()
+        return dict(_cached_visual_preset)
+
+    def _get_server_manager() -> object | None:
+        mgr = getattr(state, "ac_server_manager", None)
+        if mgr is not None:
+            return mgr
+        try:
+            from apps.orchestrator.routers import server as server_router
+            return getattr(server_router, "_manager", None)
+        except Exception:
+            return None
 
     def _get_orchestrator_ip() -> str:
         """Best-effort LAN IP discovery for the orchestrator machine."""
@@ -71,7 +91,13 @@ def create_router(state: AppState) -> APIRouter:
         # Sled agent Pure weather fallback: if "None", force Clear (15) to prevent rain
         if payload.get("weather") == "None":
             payload["weather"] = "15"
-            
+
+        # Transmit bundled visual preset with every LAUNCH_RACE so rigs always stay in sync
+        if command.action == "LAUNCH_RACE":
+            preset = _get_default_visual_preset()
+            if preset:
+                payload["visual_preset"] = preset
+
         return payload
 
     def _check_and_notify_podiums(finished_sids: list[str], bg_tasks: BackgroundTasks) -> None:
@@ -351,6 +377,10 @@ def create_router(state: AppState) -> APIRouter:
                 for r in all_rigs
             )
             finished_sids = state.finish_race_session()
+            srv_mgr = _get_server_manager()
+            if srv_mgr is not None and hasattr(srv_mgr, "stop_all"):
+                await asyncio.to_thread(srv_mgr.stop_all)
+                state.server_status = "offline"
             _check_and_notify_podiums(finished_sids, background_tasks)
             if finished_sids or was_any_active:
                 background_tasks.add_task(
@@ -473,6 +503,19 @@ def create_router(state: AppState) -> APIRouter:
                 state.update_rig_field(rid, "last_lap_count", 0)
                 state.update_rig_field(rid, "race_armed", False)
             finished_sids = state.finish_race_session(rig_ids=list(group.rig_ids), group_id=group.id)
+            srv_mgr = _get_server_manager()
+            if (
+                srv_mgr is not None
+                and hasattr(srv_mgr, "stop_server")
+                and group_id in getattr(srv_mgr, "_servers", {})
+            ):
+                await asyncio.to_thread(srv_mgr.stop_server, group_id)
+                if hasattr(srv_mgr, "get_servers"):
+                    remaining = srv_mgr.get_servers()
+                    any_running = any(s.get("status") == "running" for s in remaining)
+                    state.server_status = "online" if any_running else "offline"
+                else:
+                    state.server_status = "offline"
             _check_and_notify_podiums(finished_sids, background_tasks)
             if finished_sids or was_any_active:
                 background_tasks.add_task(
