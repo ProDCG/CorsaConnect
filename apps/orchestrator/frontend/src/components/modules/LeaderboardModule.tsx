@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { Trophy, Palette, Eye, Filter, Trash, Search, Zap } from 'lucide-react'
+import { Trophy, Eye, Filter, Trash, Search, Zap } from 'lucide-react'
 import { useLiveStream } from '../../context/LiveStreamContext'
 import { LeaderboardEntry } from '../../types'
 
@@ -20,10 +20,9 @@ export const LeaderboardModule: React.FC<{
     leaderboard?: LeaderboardEntry[]
     onDeleteLap?: (id: number) => void
 }> = ({ onDeleteLap }) => {
-    const { top10Today, top10AllTime } = useLiveStream()
+    const { top10Today, top10AllTime, refresh } = useLiveStream()
     const [selectedView, setSelectedView] = useState<'today' | 'all' | 'nohesi_today' | 'nohesi_all'>('today')
     const [searchQuery, setSearchQuery] = useState<string>('')
-    const [selectedTheme, setSelectedTheme] = useState<'dark' | 'neon' | 'clean'>('dark')
     const [selectedTrack, setSelectedTrack] = useState<string>('all')
     const [overtakeRows, setOvertakeRows] = useState<OvertakeRow[]>([])
 
@@ -54,6 +53,19 @@ export const LeaderboardModule: React.FC<{
         try {
             const res = await fetch(`/api/leaderboard/overtake/${id}`, { method: 'DELETE' })
             if (res.ok) fetchOvertake()
+        } catch {
+            // Ignore transient error
+        }
+    }
+
+    const deleteLapRow = async (id: number) => {
+        if (onDeleteLap) {
+            onDeleteLap(id)
+            return
+        }
+        try {
+            const res = await fetch(`/api/leaderboard/${id}`, { method: 'DELETE' })
+            if (res.ok) refresh()
         } catch {
             // Ignore transient error
         }
@@ -124,25 +136,6 @@ export const LeaderboardModule: React.FC<{
                     >
                         <Zap size={12} /> No Hesi All-Time
                     </button>
-                </div>
-
-                {/* Theme Selector for Preview */}
-                <div className="flex items-center gap-2 bg-white/5 border border-white/10 rounded-xl p-1 text-xs">
-                    <Palette size={14} className="text-white/40 ml-2" />
-                    <span className="text-white/40 text-[11px] font-bold uppercase">Theme:</span>
-                    {(['dark', 'neon', 'clean'] as const).map(theme => (
-                        <button
-                            key={theme}
-                            onClick={() => setSelectedTheme(theme)}
-                            className={`px-2.5 py-1 rounded-lg font-bold text-[11px] uppercase tracking-wider transition-all ${
-                                selectedTheme === theme
-                                    ? 'bg-ridge-brand text-white'
-                                    : 'text-white/60 hover:text-white'
-                            }`}
-                        >
-                            {theme}
-                        </button>
-                    ))}
                 </div>
             </div>
 
@@ -311,9 +304,9 @@ export const LeaderboardModule: React.FC<{
                                                         {formattedTime}
                                                     </td>
                                                     <td className="py-3 px-4 text-center">
-                                                        {lap.id && onDeleteLap && (
+                                                        {lap.id && (
                                                             <button
-                                                                onClick={() => onDeleteLap(lap.id!)}
+                                                                onClick={() => deleteLapRow(lap.id!)}
                                                                 className="text-red-400/60 hover:text-red-400 p-1 rounded transition-colors"
                                                                 title="Delete Lap"
                                                             >
@@ -339,18 +332,10 @@ export const LeaderboardModule: React.FC<{
                             <h4 className="text-xs font-black text-white uppercase tracking-wider">Lobby TV Live Preview</h4>
                         </div>
                         <p className="text-[11px] text-white/50 mb-4">
-                            Preview of the lounge TV display in <strong>{selectedTheme.toUpperCase()}</strong> style.
+                            Quick snapshot of the lounge TV board.
                         </p>
 
-                        <div
-                            className={`rounded-xl border p-4 space-y-3 font-mono text-xs ${
-                                selectedTheme === 'neon'
-                                    ? 'bg-indigo-950/80 border-cyan-500/50 text-cyan-300'
-                                    : selectedTheme === 'clean'
-                                    ? 'bg-slate-900 border-white/20 text-white'
-                                    : 'bg-black/90 border-white/10 text-white'
-                            }`}
-                        >
+                        <div className="rounded-xl border p-4 space-y-3 font-mono text-xs bg-black/90 border-white/10 text-white">
                             <div className="flex items-center justify-between border-b border-white/10 pb-2 text-[10px] uppercase font-black">
                                 <span>{isNoHesi ? 'NO HESI BOARD' : 'THE RIDGE RACING'}</span>
                                 <span className="text-emerald-400">● LIVE</span>

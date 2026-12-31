@@ -4395,5 +4395,153 @@ class TestAdminMumbleComms(unittest.TestCase):
                 self.assertEqual(leave_data["status"], "disconnected")
 
 
+class TestSessionModesAndMapCategories(unittest.TestCase):
+    """Tests for Racing/No Hesi modes, legacy migration, map categories, presets, and /lobby status."""
+
+    def test_create_update_invariants_and_legacy_migration(self) -> None:
+        import json
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            # Seed legacy groups.json before creating AppState
+            legacy_groups = [
+                {"id": "g_mp_tr", "name": "Old SRP", "mode": "multiplayer", "ai_mode": "traffic"},
+                {"id": "g_mp_rc", "name": "Old GT3", "mode": "multiplayer", "ai_mode": "race"},
+                {"id": "g_solo", "name": "Old Solo", "mode": "solo", "ai_mode": "traffic"},
+            ]
+            with open(os.path.join(tmpdir, "groups.json"), "w", encoding="utf-8") as f:
+                json.dump(legacy_groups, f)
+
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            self.assertEqual(state.get_group("g_mp_tr").mode, "nohesi")
+            self.assertEqual(state.get_group("g_mp_tr").ai_mode, "traffic")
+            self.assertEqual(state.get_group("g_mp_rc").mode, "racing")
+            self.assertEqual(state.get_group("g_mp_rc").ai_mode, "race")
+            self.assertEqual(state.get_group("g_solo").mode, "racing")
+            self.assertEqual(state.get_group("g_solo").ai_mode, "off")
+
+            # Categorized default track selection
+            state.map_categories = {
+                "racing": ["spa", "monza", "spa"],
+                "nohesi": ["shuto_revival_project_beta", "shuto_revival_project_beta"],
+            }
+            self.assertEqual(state.map_categories["racing"], ["spa", "monza"])
+            self.assertEqual(state.map_categories["nohesi"], ["shuto_revival_project_beta"])
+
+            nh = state.create_group("Highway", mode="nohesi")
+            self.assertEqual(nh.mode, "nohesi")
+            self.assertEqual(nh.ai_mode, "traffic")
+            self.assertTrue(nh.overtake_enabled)
+            self.assertTrue(nh.freeplay)
+            self.assertEqual(nh.track, "shuto_revival_project_beta")
+
+            rc = state.create_group("GT3 Cup", mode="racing")
+            self.assertEqual(rc.mode, "racing")
+            self.assertEqual(rc.ai_mode, "off")
+            self.assertFalse(rc.overtake_enabled)
+            self.assertEqual(rc.track, "spa")
+
+            # Mode invariants on update_group
+            state.update_group(nh.id, ai_mode="off")
+            self.assertEqual(state.get_group(nh.id).ai_mode, "traffic")
+            state.update_group(nh.id, ai_mode="race")
+            self.assertEqual(state.get_group(nh.id).ai_mode, "traffic")
+            state.update_group(rc.id, ai_mode="traffic")
+            self.assertEqual(state.get_group(rc.id).ai_mode, "off")
+
+    def test_map_categories_presets_and_server_dispatch(self) -> None:
+        import asyncio
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+            from apps.orchestrator.routers import server as server_router
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.routers.leaderboard import create_router as create_leaderboard_router
+            from apps.orchestrator.routers.settings import create_router as create_settings_router
+            from apps.orchestrator.state import AppState
+            from shared.models import Command, MapCategoriesUpdate, Preset
+
+            state = AppState(data_dir=tmpdir)
+            s_router = create_settings_router(state)
+            s_routes = s_router.method_routes
+
+            res = asyncio.run(
+                s_routes[("POST", "/map_categories")](
+                    MapCategoriesUpdate(racing=["monza", "spa", "monza"], nohesi=["srp"])
+                )
+            )
+            self.assertEqual(res["status"], "success")
+            fetched = asyncio.run(s_routes[("GET", "/map_categories")]())
+            self.assertEqual(fetched, {"racing": ["monza", "spa"], "nohesi": ["srp"]})
+
+            # Extended Preset fields round-trip cleanly
+            p = Preset(
+                id="p1",
+                name="SRP Heavy",
+                mode="nohesi",
+                track="srp",
+                weather="15",
+                practice_time=10,
+                qualy_time=0,
+                race_laps=10,
+                race_time=30,
+                allow_drs=True,
+                car_pool=["car_a"],
+                ai_mode="traffic",
+                ai_count=36,
+                traffic_density=14,
+                traffic_max_speed_kph=110,
+                traffic_aggression=0.6,
+                overtake_enabled=True,
+                freeplay=True,
+            )
+            asyncio.run(s_routes[("POST", "/presets")]([p]))
+            saved = asyncio.run(s_routes[("GET", "/presets")]())
+            self.assertEqual(saved[0].mode, "nohesi")
+            self.assertEqual(saved[0].traffic_density, 14)
+            self.assertTrue(saved[0].overtake_enabled)
+
+            # Both racing and nohesi dispatch with use_server=True
+            state.upsert_rig("SR1", {"ip": "10.0.0.10", "status": "idle", "selected_car": "abarth500"})
+            cmd_router = create_commands_router(state)
+            send_group_cmd = cmd_router.method_routes[("POST", "/command/group/{group_id}")]
+
+            for mode in ("racing", "nohesi"):
+                grp = state.create_group(f"Test {mode}", mode=mode)
+                state.add_rig_to_group(grp.id, "SR1")
+                bg = BackgroundTasks()
+                with mock.patch("apps.orchestrator.routers.commands.dispatch_command") as mock_dispatch:
+                    asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="LAUNCH_RACE"), bg))
+                    bg.run_all()
+                    payload = mock_dispatch.call_args[0][2]
+                    self.assertTrue(payload["use_server"], msg=f"{mode} must use dedicated server")
+
+            # GET /lobby reflects offline when no server processes are running (even if stale state says online)
+            state.server_status = "online"
+            prev_mgr = server_router._manager
+            try:
+                fake_mgr = mock.MagicMock()
+                fake_mgr._servers = {}
+                state.ac_server_manager = fake_mgr
+                lb_router = create_leaderboard_router(state)
+                lobby_data = asyncio.run(lb_router.method_routes[("GET", "/lobby")]())
+                self.assertEqual(lobby_data["server_status"], "offline")
+            finally:
+                server_router._manager = prev_mgr
+
+
 if __name__ == "__main__":
     unittest.main()

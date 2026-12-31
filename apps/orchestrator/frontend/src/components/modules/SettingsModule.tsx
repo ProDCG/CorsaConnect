@@ -188,7 +188,7 @@ export const SettingsModule: React.FC = () => {
             if (setRes.ok && brandRes.ok) {
                 setSettings(updatedSettings)
                 setBranding(updatedBranding)
-                setStatusMsg({ type: 'success', text: 'All global configuration and branding settings saved atomically!' })
+                setStatusMsg({ type: 'success', text: 'Settings saved.' })
                 setTimeout(() => setStatusMsg(null), 4000)
             } else {
                 setStatusMsg({ type: 'error', text: 'Failed to update settings.' })
@@ -442,7 +442,7 @@ export const SettingsModule: React.FC = () => {
                     <div className="flex flex-wrap items-center justify-between gap-3">
                         <h3 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
                             <Globe className="w-4 h-4 text-indigo-400" />
-                            Ridge Sim Racing — VPS API Integration (`theridge.fun/racing-api`)
+                            Ridge Cloud Sync
                         </h3>
                         <button
                             type="button"
@@ -462,12 +462,12 @@ export const SettingsModule: React.FC = () => {
                                     if (data.status === 'success') {
                                         setStatusMsg({
                                             type: 'success',
-                                            text: `Ridge VPS Connection Verified! Public HTTP ${data.public_endpoint?.http_status}, Auth HTTP ${data.authenticated_endpoint?.http_status || 'N/A'}.`,
+                                            text: `Ridge Cloud connected.`,
                                         })
                                     } else {
                                         setStatusMsg({
                                             type: 'error',
-                                            text: `Ridge VPS Test Warning: Public=${data.public_endpoint?.http_status}, Auth=${JSON.stringify(data.authenticated_endpoint)}`,
+                                            text: `Ridge Cloud test failed.`,
                                         })
                                     }
                                 } catch (err: any) {
@@ -496,13 +496,13 @@ export const SettingsModule: React.FC = () => {
                                 className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-white/20 focus:outline-none focus:border-indigo-500 font-mono"
                             />
                             <p className="text-[10px] text-white/40 mt-1">
-                                Uses standalone PHP query routing (`index.php?r=api/...`).
+                                Cloud check-in and lap sync service address.
                             </p>
                         </div>
 
                         <div>
                             <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                Machine API Key (`X-API-Key`)
+                                API Key
                             </label>
                             <div className="relative">
                                 <input
@@ -615,7 +615,7 @@ export const SettingsModule: React.FC = () => {
                     <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl flex items-center justify-between">
                         <div>
                             <div className="text-xs font-bold text-white">Clear All Leaderboard Laps</div>
-                            <div className="text-[10px] text-white/40">Permanently erases all laps and session records from SQLite</div>
+                            <div className="text-[10px] text-white/40">Permanently erases all saved laps and records</div>
                         </div>
                         <button
                             onClick={() => setShowClearConfirm(true)}
@@ -660,9 +660,9 @@ export const SettingsModule: React.FC = () => {
                                 onChange={e => setServerBackend(e.target.value as 'auto' | 'assettoserver' | 'acserver')}
                                 className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
                             >
-                                <option value="auto">Auto (Prefer AssettoServer, fallback acServer)</option>
+                                <option value="auto">Auto (AssettoServer)</option>
                                 <option value="assettoserver">AssettoServer Only</option>
-                                <option value="acserver">Stock Kunos acServer.exe Only</option>
+                                <option value="acserver">Legacy AC Server Only</option>
                             </select>
                         </div>
 

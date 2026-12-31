@@ -45,7 +45,7 @@ export interface Rig {
 export interface RigGroup {
     id: string
     name: string
-    mode: 'multiplayer' | 'solo'
+    mode: 'racing' | 'nohesi' | 'multiplayer' | 'solo'
     rig_ids: string[]
     track: string
     track_layout?: string | null
@@ -163,10 +163,17 @@ export interface Branding {
     video_url: string
 }
 
+export interface MapCategories {
+    racing: string[]
+    nohesi: string[]
+}
+
 export interface Preset {
     id: string
     name: string
+    mode?: 'racing' | 'nohesi' | 'multiplayer' | 'solo'
     track: string
+    track_layout?: string | null
     weather: string
     practice_time: number
     qualy_time: number
@@ -175,6 +182,18 @@ export interface Preset {
     allow_drs: boolean
     selected_car?: string | null
     car_pool: string[]
+    ai_mode?: 'off' | 'race' | 'traffic' | null
+    ai_count?: number | null
+    ai_difficulty?: number | null
+    traffic_density?: number | null
+    traffic_max_speed_kph?: number | null
+    traffic_aggression?: number | null
+    traffic_two_way?: boolean | null
+    overtake_enabled?: boolean | null
+    freeplay?: boolean | null
+    practice_enabled?: boolean | null
+    qualy_enabled?: boolean | null
+    race_enabled?: boolean | null
 }
 
 export interface AdminCommsStatus {

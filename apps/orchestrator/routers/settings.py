@@ -9,7 +9,15 @@ from fastapi import APIRouter, BackgroundTasks
 from apps.orchestrator.services.dispatcher import dispatch_command
 from apps.orchestrator.state import AppState
 from shared.constants import COMMAND_PORT
-from shared.models import Branding, CarPoolUpdate, GlobalSettings, MapPoolUpdate, Preset, TelemetryConfig
+from shared.models import (
+    Branding,
+    CarPoolUpdate,
+    GlobalSettings,
+    MapCategoriesUpdate,
+    MapPoolUpdate,
+    Preset,
+    TelemetryConfig,
+)
 
 router = APIRouter(tags=["settings"])
 logger = logging.getLogger("ridge.settings")
@@ -86,6 +94,15 @@ def create_router(state: AppState) -> APIRouter:
     async def update_mappool(update: MapPoolUpdate) -> dict[str, object]:
         state.map_pool = update.maps
         return {"status": "success", "map_pool": update.maps}
+
+    @router.get("/map_categories")
+    async def get_map_categories() -> dict[str, list[str]]:
+        return state.map_categories
+
+    @router.post("/map_categories")
+    async def update_map_categories(update: MapCategoriesUpdate) -> dict[str, object]:
+        state.map_categories = {"racing": update.racing, "nohesi": update.nohesi}
+        return {"status": "success", "map_categories": state.map_categories}
 
     @router.get("/branding")
     async def get_branding() -> Branding:

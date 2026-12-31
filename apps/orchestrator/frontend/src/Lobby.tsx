@@ -157,7 +157,7 @@ const formatPoints = (pts?: number | null) => {
 
 export default function Lobby() {
     const [data, setData] = useState<LobbyData | null>(null)
-    const [activeScreen, setActiveScreen] = useState<'sessions' | 'nohesi' | 'records'>('sessions')
+    const [activeScreen, setActiveScreen] = useState<'sessions' | 'nohesi' | 'records'>('nohesi')
     const [focusedSessionIdx, setFocusedSessionIdx] = useState(0)
     const [autoRotate, setAutoRotate] = useState<boolean>(true)
     const [manualScreenOverride, setManualScreenOverride] = useState<boolean>(false)
@@ -256,9 +256,14 @@ export default function Lobby() {
             return
         }
 
-        if (!hasLiveActivity && wasLive) {
-            setManualScreenOverride(false)
-            setCountdown(ROTATION_INTERVAL)
+        if (!hasLiveActivity) {
+            if (wasLive) {
+                setManualScreenOverride(false)
+                setCountdown(ROTATION_INTERVAL)
+            }
+            if (activeScreen === 'sessions') {
+                setActiveScreen('nohesi')
+            }
         }
     }, [hasLiveActivity, manualScreenOverride, activeScreen, sessions, safeSessionIdx])
 
@@ -415,15 +420,13 @@ export default function Lobby() {
         }
     }, [rawMapAsset, activeMapImgUrl, mapBoxSize, orientationMode])
 
-    // Auto-rotation across Live Session -> No Hesi -> Records (paused while live activity is open)
+    // Auto-rotation across No Hesi <-> Records when idle (never lands on empty Live Session)
     useEffect(() => {
         if (!autoRotate || hasLiveActivity) return
         const timer = setInterval(() => {
             setCountdown(prev => {
                 if (prev <= 1) {
-                    setActiveScreen(curr =>
-                        curr === 'sessions' ? 'nohesi' : curr === 'nohesi' ? 'records' : 'sessions'
-                    )
+                    setActiveScreen(curr => (curr === 'nohesi' ? 'records' : 'nohesi'))
                     return ROTATION_INTERVAL
                 }
                 return prev - 1
@@ -435,7 +438,7 @@ export default function Lobby() {
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
-            if (e.key === '1') {
+            if (e.key === '1' && hasLiveActivity) {
                 setManualScreenOverride(false)
                 setActiveScreen('sessions')
                 setCountdown(ROTATION_INTERVAL)
@@ -454,7 +457,7 @@ export default function Lobby() {
         }
         window.addEventListener('keydown', handleKeyDown)
         return () => window.removeEventListener('keydown', handleKeyDown)
-    }, [])
+    }, [hasLiveActivity])
 
     if (!data) {
         return (
@@ -916,22 +919,24 @@ export default function Lobby() {
                     </p>
                 </div>
 
-                {/* 3-View Switcher */}
+                {/* View Switcher (shows Live Session only when a session is active) */}
                 <div className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-2xl border border-white/10">
-                    <button
-                        onClick={() => {
-                            setManualScreenOverride(false)
-                            setActiveScreen('sessions')
-                            setCountdown(ROTATION_INTERVAL)
-                        }}
-                        className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all ${
-                            activeScreen === 'sessions'
-                                ? 'bg-ridge-brand text-white shadow-lg shadow-ridge-brand/25'
-                                : 'text-white/55 hover:text-white hover:bg-white/5'
-                        }`}
-                    >
-                        <Flag size={14} /> Live Session
-                    </button>
+                    {hasLiveActivity && (
+                        <button
+                            onClick={() => {
+                                setManualScreenOverride(false)
+                                setActiveScreen('sessions')
+                                setCountdown(ROTATION_INTERVAL)
+                            }}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all ${
+                                activeScreen === 'sessions'
+                                    ? 'bg-ridge-brand text-white shadow-lg shadow-ridge-brand/25'
+                                    : 'text-white/55 hover:text-white hover:bg-white/5'
+                            }`}
+                        >
+                            <Flag size={14} /> Live Session
+                        </button>
+                    )}
                     <button
                         onClick={() => {
                             setManualScreenOverride(true)

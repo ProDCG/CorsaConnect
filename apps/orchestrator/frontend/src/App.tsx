@@ -12,6 +12,7 @@ import { DashboardModule } from './components/modules/DashboardModule'
 import { LauncherModule } from './components/modules/LauncherModule'
 import { GroupsModule } from './components/modules/GroupsModule'
 import { CarsModule } from './components/modules/CarsModule'
+import { MapsModule } from './components/modules/MapsModule'
 import { MonitorModule } from './components/modules/MonitorModule'
 import { LeaderboardModule } from './components/modules/LeaderboardModule'
 import { DriversModule } from './components/modules/DriversModule'
@@ -35,13 +36,16 @@ const AdminLayout: React.FC = () => {
             case '/launcher':
                 return 'Sim Rig Launcher & Fleet Control'
             case '/groups':
-                return 'Race Groups & Lineup Manager'
+            case '/sessions':
+                return 'Session Management'
             case '/cars':
-                return 'Fleet Authorization & Car Subtype Presets'
+                return 'Fleet & Cars'
+            case '/maps':
+                return 'Maps'
             case '/monitor':
-                return 'Live Telemetry Feed & Monitoring'
+                return 'Telemetry Monitor'
             case '/leaderboard':
-                return 'Live Leaderboard & Display Appearance'
+                return 'Leaderboard'
             case '/drivers':
                 return 'Driver Registry & Check-in'
             case '/sync':
@@ -53,7 +57,7 @@ const AdminLayout: React.FC = () => {
             case '/discord':
                 return 'Discord Webhook Integration'
             case '/settings':
-                return 'Settings & Physical Infrastructure'
+                return 'Settings'
             default:
                 return 'CorsaConnect Fleet Manager'
         }
@@ -90,10 +94,10 @@ const AdminLayout: React.FC = () => {
                             </span>
                         </div>
 
-                        {/* Stream Heartbeat */}
+                        {/* Connection Status */}
                         <div className="hidden sm:flex items-center gap-2 bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0">
                             <span className={`w-2 h-2 rounded-full shrink-0 ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
-                            <span className="text-white/50 text-[11px] font-mono">SSE Stream</span>
+                            <span className="text-white/60 text-[11px]">{isConnected ? 'Connected' : 'Offline'}</span>
                         </div>
                     </div>
                 </header>
@@ -105,10 +109,12 @@ const AdminLayout: React.FC = () => {
                             <DashboardModule onNavigateTab={(tab) => navigate('/' + tab)} />
                         ) : pathname === '/launcher' ? (
                             <LauncherModule />
-                        ) : pathname === '/groups' ? (
-                            <GroupsModule />
+                        ) : pathname === '/groups' || pathname === '/sessions' ? (
+                            <GroupsModule onNavigateMaps={() => navigate('/maps')} />
                         ) : pathname === '/cars' ? (
                             <CarsModule />
+                        ) : pathname === '/maps' ? (
+                            <MapsModule />
                         ) : pathname === '/monitor' ? (
                             <MonitorModule />
                         ) : pathname === '/leaderboard' ? (

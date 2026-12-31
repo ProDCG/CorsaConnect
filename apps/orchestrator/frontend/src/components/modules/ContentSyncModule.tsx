@@ -115,7 +115,7 @@ export const ContentSyncModule: React.FC = () => {
         }
 
         setIsSyncing(true)
-        setSyncStatusMsg({ type: 'info', text: 'Dispatched network Robocopy sync command to rigs...' })
+        setSyncStatusMsg({ type: 'info', text: 'Sending sync command to rigs...' })
         setSyncedRigsList([])
 
         try {
@@ -147,7 +147,7 @@ export const ContentSyncModule: React.FC = () => {
                 ].filter(Boolean)
                 setSyncStatusMsg({
                     type: 'success',
-                    text: `Safe sync (${cats.join(', ') || 'none'}) dispatched to ${synced.length} rig(s) using robocopy /E!`,
+                    text: `Sync started (${cats.join(', ') || 'none'}) on ${synced.length} rig(s).`,
                 })
             } else {
                 setSyncStatusMsg({
@@ -175,7 +175,7 @@ export const ContentSyncModule: React.FC = () => {
                         Assetto Corsa Content & Mod Synchronization
                     </h2>
                     <p className="text-xs text-white/50">
-                        Distribute master cars, tracks, and CSP configs across all connected sim rigs via multi-threaded LAN sync.
+                        Push cars, tracks, CSP, and weather to connected rigs.
                     </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -239,7 +239,7 @@ export const ContentSyncModule: React.FC = () => {
                 <div className="lg:col-span-2 bg-ridge-panel/80 border border-white/10 rounded-2xl p-5 space-y-4 backdrop-blur-md">
                     <h3 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
                         <HardDrive className="w-4 h-4 text-indigo-400" />
-                        Master File Paths & Robocopy Settings
+                        Sync Folders
                     </h3>
 
                     <div className="space-y-3">
@@ -255,7 +255,7 @@ export const ContentSyncModule: React.FC = () => {
                                 className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-white/20 focus:outline-none focus:border-indigo-500 font-mono"
                             />
                             <p className="text-[10px] text-white/40 mt-1">
-                                Safe validation is enabled: Robocopy uses <code className="text-indigo-400">/E</code> instead of <code className="text-rose-400">/MIR</code> to prevent local asset deletion.
+                                Copies new and updated files without deleting existing rig content.
                             </p>
                         </div>
 

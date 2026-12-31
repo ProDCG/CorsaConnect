@@ -930,7 +930,7 @@ def create_router(state: AppState) -> APIRouter:
             "active_rigs": active_rigs,
             "active_servers": active_servers_payload,
             "total_rigs": len(state.get_rigs()),
-            "server_status": state.server_status,
+            "server_status": "online" if running_servers else "offline",
             "sessions": sessions_data,
             "current_session": sessions_data[0] if sessions_data else None,
         }

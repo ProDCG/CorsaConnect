@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Play, Square, Wrench, ShieldAlert, Tv, RotateCcw, Monitor, CheckCircle, AlertCircle, Fuel, Gauge, Thermometer, UserCheck, User, Search, X, UserMinus } from 'lucide-react'
+import { Play, Square, Wrench, ShieldAlert, Monitor, User, Search, X, UserMinus } from 'lucide-react'
 import { useLiveStream } from '../../context/LiveStreamContext'
 import { Rig, Driver } from '../../types'
 
@@ -10,7 +10,6 @@ export const LauncherModule: React.FC<{
     const [selectedCategory, setSelectedCategory] = useState<'all' | 'idle' | 'racing' | 'setup' | 'offline'>('all')
     const [showPanicModal, setShowPanicModal] = useState<boolean>(false)
     const [isKilling, setIsKilling] = useState<boolean>(false)
-    const [spectatorStatus, setSpectatorStatus] = useState<'idle' | 'auto' | 'rig'>('idle')
 
     // Account Search & Binding State
     const [selectedRigForDriver, setSelectedRigForDriver] = useState<Rig | null>(null)
@@ -151,25 +150,7 @@ export const LauncherModule: React.FC<{
         }
     }
 
-    // Spectator Controls
-    const handleSpectatorToggle = async (mode: 'auto' | 'kill') => {
-        try {
-            if (mode === 'auto') {
-                await fetch('/server/spectator/launch', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ mode: 'auto' }),
-                })
-                setSpectatorStatus('auto')
-            } else {
-                await fetch('/server/spectator/kill', { method: 'POST' })
-                setSpectatorStatus('idle')
-            }
-        } catch (e) {
-            console.error('Spectator action failed:', e)
-        }
-    }
-
+    // Rig Grid
     return (
         <div className="space-y-6">
             {/* Top Toolbar: Categories & Panic Switch */}
@@ -199,38 +180,6 @@ export const LauncherModule: React.FC<{
                     >
                         <ShieldAlert size={16} />
                         <span>Panic: End All Sessions</span>
-                    </button>
-                </div>
-            </div>
-
-            {/* Broadcast TV Management Section */}
-            <div className="bg-ridge-panel/60 border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-                <div className="flex items-center gap-3">
-                    <div className="p-3 bg-indigo-500/10 border border-indigo-500/20 rounded-xl text-indigo-400">
-                        <Tv size={24} />
-                    </div>
-                    <div>
-                        <h4 className="text-sm font-black text-white uppercase tracking-wider">Broadcast TV Director (Monitor 2)</h4>
-                        <p className="text-xs text-white/50">Autonomous broadcast director cycling cameras and leaderboards on venue displays.</p>
-                    </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                    <button
-                        onClick={() => handleSpectatorToggle('auto')}
-                        className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-all ${
-                            spectatorStatus === 'auto'
-                                ? 'bg-emerald-500 text-white shadow-lg shadow-emerald-500/20'
-                                : 'bg-white/10 hover:bg-white/20 text-white'
-                        }`}
-                    >
-                        <Play size={14} /> Auto Director
-                    </button>
-                    <button
-                        onClick={() => handleSpectatorToggle('kill')}
-                        className="px-4 py-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/60 hover:text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-all"
-                    >
-                        <Square size={14} /> Stop Spectator
                     </button>
                 </div>
             </div>

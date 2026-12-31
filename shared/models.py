@@ -50,7 +50,7 @@ class RigGroup(BaseModel):
 
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
     name: str
-    mode: str = "multiplayer"  # multiplayer | solo
+    mode: str = "racing"  # racing | nohesi (legacy: multiplayer | solo)
     rig_ids: list[str] = Field(default_factory=list)
     # Per-group race settings
     track: str = "monza"
@@ -95,7 +95,7 @@ class RigGroupCreate(BaseModel):
     """Payload for creating a new rig group."""
 
     name: str
-    mode: str = "multiplayer"
+    mode: str = "racing"
     voice_channel: str | None = None
 
 
@@ -245,6 +245,13 @@ class MapPoolUpdate(BaseModel):
     maps: list[str]
 
 
+class MapCategoriesUpdate(BaseModel):
+    """Categorized map lists for Racing and No Hesi sessions."""
+
+    racing: list[str] = Field(default_factory=list)
+    nohesi: list[str] = Field(default_factory=list)
+
+
 class TelemetryConfig(BaseModel):
     """Configuration for which telemetry fields are active."""
 
@@ -261,7 +268,9 @@ class Preset(BaseModel):
 
     id: str
     name: str
+    mode: str = "racing"
     track: str
+    track_layout: str | None = None
     weather: str
     practice_time: int
     qualy_time: int
@@ -270,6 +279,18 @@ class Preset(BaseModel):
     allow_drs: bool
     selected_car: str | None = None
     car_pool: list[str] = Field(default_factory=list)
+    ai_mode: str | None = None
+    ai_count: int | None = None
+    ai_difficulty: int | None = None
+    traffic_density: int | None = None
+    traffic_max_speed_kph: int | None = None
+    traffic_aggression: float | None = None
+    traffic_two_way: bool | None = None
+    overtake_enabled: bool | None = None
+    freeplay: bool | None = None
+    practice_enabled: bool | None = None
+    qualy_enabled: bool | None = None
+    race_enabled: bool | None = None
 
 
 # --- Leaderboard Models ---

@@ -54,7 +54,7 @@ export const DashboardModule: React.FC<{
                     <div className="flex items-center gap-2">
                         <span className={`inline-block w-2.5 h-2.5 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
                         <span className="text-xs font-bold text-white">
-                            {isConnected ? 'Real-time Live Stream Active' : 'Connecting to Server...'}
+                            {isConnected ? 'System Online' : 'Connecting...'}
                         </span>
                     </div>
                 </div>
@@ -73,7 +73,7 @@ export const DashboardModule: React.FC<{
                     {/* Sleds health pill */}
                     <div className="px-3 py-1.5 rounded-xl border border-white/10 bg-white/5 flex items-center gap-2 text-xs font-semibold text-white/80">
                         <Monitor size={14} className="text-ridge-brand" />
-                        <span>Sleds: {activeRigs.length + idleRigs.length} / {rigs.length} Online</span>
+                        <span>Rigs: {activeRigs.length + idleRigs.length} / {rigs.length} Online</span>
                     </div>
 
                     {/* Telemetry status pill */}
@@ -106,12 +106,12 @@ export const DashboardModule: React.FC<{
 
                 <div className="bg-ridge-panel/60 border border-white/10 rounded-2xl p-5 hover:border-white/20 transition-all">
                     <div className="flex items-center justify-between text-white/50 mb-3">
-                        <span className="text-xs font-black uppercase tracking-wider">Active Groups</span>
+                        <span className="text-xs font-black uppercase tracking-wider">Active Sessions</span>
                         <Flag size={18} className="text-indigo-400" />
                     </div>
                     <div className="flex items-baseline gap-2">
                         <span className="text-3xl font-black text-white">{groups.length}</span>
-                        <span className="text-xs font-medium text-white/40">rig groups assigned</span>
+                        <span className="text-xs font-medium text-white/40">configured sessions</span>
                     </div>
                     <div className="mt-3 text-xs text-white/50">
                         {activeSession ? `Active Track: ${activeSession.track || 'Monza'}` : 'No active session'}

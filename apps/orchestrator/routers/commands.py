@@ -319,7 +319,8 @@ def create_router(state: AppState) -> APIRouter:
         responses: list[str] = []
         new_status = action_status_map.get(command.action, "idle")
 
-        # Resolve server IP + port + CSP metadata for multiplayer groups
+        # Resolve server IP + port + CSP metadata for server-backed sessions (racing & nohesi)
+        uses_server = group.mode != "solo"
         server_ip: str | None = None
         server_port: int = 9600
         server_http_port: int = 8080
@@ -328,7 +329,7 @@ def create_router(state: AppState) -> APIRouter:
         is_assettoserver: bool = False
         csp_features: list[str] = []
         server_track_layout: str | None = None
-        if command.action == "LAUNCH_RACE" and group.mode == "multiplayer":
+        if command.action == "LAUNCH_RACE" and uses_server:
             # Import the server manager to look up the running server's port
             from apps.orchestrator.routers.server import _manager as srv_mgr
             if srv_mgr:
@@ -448,7 +449,11 @@ def create_router(state: AppState) -> APIRouter:
                     payload["race_laps"] = payload.get("race_laps") or group.race_laps
                     payload["practice_time"] = payload.get("practice_time") or group.practice_time
                     payload["qualy_time"] = payload.get("qualy_time") or group.qualy_time
-                    eff_ai_mode = (getattr(group, "ai_mode", "race") or "race").lower()
+                    eff_ai_mode = (getattr(group, "ai_mode", "off") or "off").lower()
+                    if group.mode == "nohesi":
+                        eff_ai_mode = "traffic"
+                    elif group.mode == "racing" and eff_ai_mode == "traffic":
+                        eff_ai_mode = "off"
                     payload["ai_count"] = 0 if eff_ai_mode == "off" else group.ai_count
                     payload["ai_difficulty"] = group.ai_difficulty
                     payload["car_pool"] = group.car_pool
@@ -461,9 +466,9 @@ def create_router(state: AppState) -> APIRouter:
                     payload["unlimited_fuel"] = group.unlimited_fuel
                     payload["damage_enabled"] = group.damage_enabled
                     payload["allow_wrong_way"] = group.allow_wrong_way
-                    # Solo groups always run offline; multiplayer uses AC server
-                    payload["use_server"] = group.mode == "multiplayer"
-                    if server_ip and group.mode == "multiplayer":
+                    # Legacy solo groups run offline; racing and nohesi use dedicated server
+                    payload["use_server"] = uses_server
+                    if server_ip and uses_server:
                         payload["server_ip"] = server_ip
                         payload["server_port"] = server_port
                         payload["server_http_port"] = server_http_port
@@ -485,7 +490,7 @@ def create_router(state: AppState) -> APIRouter:
                         )
                         if resolved_solo != (payload.get("track_layout") or None):
                             payload["track_layout"] = resolved_solo or ""
-                if command.action == "LAUNCH_RACE" and group.mode == "multiplayer" and mp_rig_idx > 0:
+                if command.action == "LAUNCH_RACE" and uses_server and mp_rig_idx > 0:
                     background_tasks.add_task(
                         _dispatch_command_delayed,
                         str(rig["ip"]),
@@ -495,7 +500,7 @@ def create_router(state: AppState) -> APIRouter:
                     )
                 else:
                     background_tasks.add_task(dispatch_command, str(rig["ip"]), COMMAND_PORT, payload)
-                if command.action == "LAUNCH_RACE" and group.mode == "multiplayer":
+                if command.action == "LAUNCH_RACE" and uses_server:
                     mp_rig_idx += 1
                 responses.append(f"Sled {rig_id}")
 
