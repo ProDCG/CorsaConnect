@@ -51,6 +51,7 @@ class AppState:
         self._finalized_sessions: set[str] = set()
         self._notified_start_sessions: set[str] = set()
         self.live_overtake_scores: dict[str, dict[str, object]] = {}
+        self.live_positions: dict[str, dict[str, object]] = {}
         self.ac_server_manager: object | None = None
 
         # Persistence
@@ -546,6 +547,45 @@ class AppState:
                 for rid in [k for k, v in self.live_overtake_scores.items() if v.get("group_id") == group_id]:
                     self.live_overtake_scores.pop(rid, None)
 
+    def update_live_position(
+        self,
+        rig_id: str,
+        *,
+        driver_name: str | None = None,
+        group_id: str | None = None,
+        world_pos: list[float] | None = None,
+        speed_kph: float | None = None,
+        normalized_pos: float | None = None,
+        source: str = "lua",
+    ) -> dict[str, object]:
+        now = time.time()
+        with self._lock:
+            existing = self.live_positions.get(rig_id, {})
+            entry: dict[str, object] = {
+                "rig_id": rig_id,
+                "driver_name": driver_name or existing.get("driver_name"),
+                "group_id": group_id or existing.get("group_id"),
+                "world_pos": world_pos if world_pos is not None else existing.get("world_pos"),
+                "speed_kph": speed_kph if speed_kph is not None else existing.get("speed_kph"),
+                "normalized_pos": normalized_pos if normalized_pos is not None else existing.get("normalized_pos"),
+                "updated_at": now,
+                "source": source,
+            }
+            self.live_positions[rig_id] = entry
+            return dict(entry)
+
+    def get_all_live_positions(self) -> dict[str, dict[str, object]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self.live_positions.items()}
+
+    def clear_live_positions(self, group_id: str | None = None) -> None:
+        with self._lock:
+            if group_id is None:
+                self.live_positions.clear()
+            else:
+                for rid in [k for k, v in self.live_positions.items() if v.get("group_id") == group_id]:
+                    self.live_positions.pop(rid, None)
+
     def upsert_session_best(self, entry: LeaderboardEntry) -> None:
         """Insert or update the session-best table (keeps only fastest lap per driver per session)."""
         self._leaderboard_db.upsert_session_best(entry)
@@ -744,9 +784,12 @@ class AppState:
                 if group_id:
                     for rid in [k for k, v in self.live_overtake_scores.items() if v.get("group_id") == group_id]:
                         self.live_overtake_scores.pop(rid, None)
+                    for rid in [k for k, v in self.live_positions.items() if v.get("group_id") == group_id]:
+                        self.live_positions.pop(rid, None)
                 if rig_ids:
                     for rid in rig_ids:
                         self.live_overtake_scores.pop(rid, None)
+                        self.live_positions.pop(rid, None)
             self._latest_session_id = session_id
             session_obj = {
                 "session_id": session_id,

@@ -934,6 +934,8 @@ class ACServerManager:
 
         if hasattr(self.state, "clear_live_overtakes"):
             self.state.clear_live_overtakes(group_id=group_id)
+        if hasattr(self.state, "clear_live_positions"):
+            self.state.clear_live_positions(group_id=group_id)
 
         # Start bidirectional ACSP UDP bridge before server boot so startup handshakes are captured
         udp_bridge = ACServerUDPBridge(
@@ -1040,6 +1042,8 @@ class ACServerManager:
                 weather_fx_enabled=eff_weather_fx,
             )
             self._servers[group_id] = server
+            if udp_bridge is not None:
+                udp_bridge.request_realtime_pos(200)
             logger.info(
                 "%s started for '%s' on port %d (PID: %d, AI: %s/%d)",
                 backend_label, group_name, udp_port, proc.pid, eff_ai_mode, eff_ai_count,

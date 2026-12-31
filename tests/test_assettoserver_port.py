@@ -3676,12 +3676,17 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
             self.assertNotIn("abarth500", ini_text)
             self.assertIn("DRIVER_NAME=Spectator", ini_text)
 
-        lua_code = render_director_lua(director_mode="auto", camera_mode="mix", switch_interval_sec=5)
+        lua_code = render_director_lua(
+            director_mode="auto",
+            camera_mode="mix",
+            switch_interval_sec=5,
+            position_report_url="http://192.168.108.100:8000/api/leaderboard/position",
+        )
         luac_bin = shutil.which("luac")
         if luac_bin:
             proc = subprocess.run([luac_bin, "-l", "-p", "-"], input=lua_code, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            allowed = {"ac", "ipairs", "math", "pcall", "rgbm", "script", "string", "table", "tonumber", "tostring", "type", "ui", "vec2"}
+            allowed = {"ac", "ipairs", "math", "pcall", "rgbm", "script", "string", "table", "tonumber", "tostring", "type", "ui", "vec2", "web"}
             used = set(_re.findall(r"(?:GETTABUP|SETTABUP)[^\n]*;\s*_ENV\s+\"([^\"]+)\"", proc.stdout))
             self.assertEqual(used - allowed, set(), msg=f"Unexpected globals in director lua: {sorted(used - allowed)}")
 
@@ -3694,6 +3699,7 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
 local focused = {{}}
 local cams = {{}}
 local logs = {{}}
+local posts = {{}}
 function vec2(x, y) return {{ x = x or 0, y = y or 0 }} end
 function rgbm(r, g, b, mult) return {{ r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 }} end
 local function strict(t, label)
@@ -3709,7 +3715,7 @@ local teams = {{
     [6] = "Traffic",
 }}
 local cars = {{
-    [0] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 120, isInPit = false, racePosition = 1, position = {{ x = 0, y = 0, z = 0 }}, gear = 3, driverName = "{self_driver}" }}, "car0"),
+    [0] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 120, isInPit = false, racePosition = 1, position = {{ x = 120.5, y = 1.2, z = -340.8 }}, splinePosition = 0.42, gear = 3, driverName = "{self_driver}" }}, "car0"),
     [1] = strict({{ isConnected = true, isAIControlled = true, speedKmh = 95, isInPit = false, racePosition = 2, position = {{ x = 5, y = 0, z = 5 }}, gear = 3, driverName = "Traffic Car 1" }}, "car1"),
     [2] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 210, isInPit = false, racePosition = 1, position = {{ x = 10, y = 0, z = 10 }}, gear = 5, driverName = "Mason" }}, "car2"),
     [3] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 195, isInPit = false, racePosition = 2, position = {{ x = 14, y = 0, z = 14 }}, gear = 4, driverName = "Alex" }}, "car3"),
@@ -3719,7 +3725,7 @@ local cars = {{
 }}
 ac = {{
     CameraMode = {{ Track = 1, Drivable = 2, OnBoardFree = 3 }},
-    getSim = function() return strict({{ carsCount = 7, isInMainMenu = false }}, "sim") end,
+    getSim = function() return strict({{ carsCount = 7, isInMainMenu = false, isReplayActive = false }}, "sim") end,
     getCar = function(i) return cars[i] end,
     getDriverName = function(i) return cars[i] and cars[i].driverName or "" end,
     getDriverTeam = function(i) return teams[i] or "" end,
@@ -3727,6 +3733,9 @@ ac = {{
     focusCar = function(i) table.insert(focused, i) end,
     setCurrentCamera = function(m) table.insert(cams, m) end,
     log = function(msg) table.insert(logs, tostring(msg)) end,
+}}
+web = {{
+    post = function(url, headers, body, cb) table.insert(posts, url .. "|" .. tostring(body)) end,
 }}
 ui = {{
     beginTransparentWindow = function() end,
@@ -3747,21 +3756,25 @@ script.drawUI()
 assert(#logs == 0, "Unexpected log errors: " .. table.concat(logs, "; "))
 local fStr = {}
 for _, v in ipairs(focused) do table.insert(fStr, tostring(v)) end
-print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
+print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams) .. " POSTS=" .. tostring(#posts) .. " LAST=" .. (posts[#posts] or ""))
 """
             p = subprocess.run([lua_bin, "-"], input=harness + "\n" + lua_code + "\n" + runner, text=True, capture_output=True, check=False)
             self.assertEqual(p.returncode, 0, msg=f"Lua error ({self_driver}):\n{p.stdout}\n{p.stderr}")
             return p.stdout.strip()
 
-        # Regular rig must never switch focus or cameras
+        # Regular rig must never switch focus or cameras, and DOES post live map coordinates
         out_rig = _run_case("Mason")
-        self.assertEqual(out_rig, "FOCUSED= CAMS=0")
+        self.assertTrue(out_rig.startswith("FOCUSED= CAMS=0 POSTS="), msg=out_rig)
+        self.assertIn('"world_pos":[120.50,1.20,-340.80]', out_rig)
+        self.assertIn('"normalized_pos":0.4200', out_rig)
+        self.assertNotIn("POSTS=0", out_rig)
 
-        # Spectator focuses human cars (2 and 3) only, never AI/traffic cars 1, 4, 5, or 6
+        # Spectator focuses human cars (2 and 3) only, never AI/traffic cars 1, 4, 5, or 6, and never posts its own pos
         out_spec = _run_case("Spectator")
         focused_part = out_spec.split("CAMS=")[0]
         self.assertIn("2", focused_part)
         self.assertIn("3", focused_part)
+        self.assertIn("POSTS=0", out_spec)
         for bot_idx in ("1", "4", "5", "6"):
             self.assertNotIn(bot_idx, focused_part)
 
@@ -3891,6 +3904,174 @@ print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
                 self.assertEqual(cur2["drivers"][0]["driver_name"], "Alex")
                 self.assertEqual(cur2["drivers"][0]["overtake_score"], 11_200)
                 self.assertEqual(cur2["drivers"][0]["overtake_best"], 15_600)
+
+    def test_live_map_dots_bom_map_ini_and_lua_position_pipeline(self) -> None:
+        import asyncio
+        import shutil
+        import struct
+        import subprocess
+        import sys
+        import types
+        from unittest.mock import patch
+        from apps.orchestrator.services.overtake_script import render_overtake_lua
+        from apps.orchestrator.services.udp_plugin import (
+            ACSP_CLIENT_LOADED,
+            ACSP_NEW_CONNECTION,
+            ACServerUDPBridge,
+            encode_realtimepos_interval,
+            encode_utf32_string,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stubs = TestDiscordDeduplication._ensure_framework_modules()
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+            with patch.dict(sys.modules, stubs):
+                from apps.orchestrator.routers.leaderboard import create_router as create_lb_router
+                from apps.orchestrator.routers.settings import create_router as create_settings_router
+                from apps.orchestrator.state import AppState
+
+                state = AppState(data_dir=tmpdir)
+                # 1) map-info parses UTF-8 BOM map.ini with inline comments, PNG IHDR fallback, and default scale=1.0
+                ac_root = Path(tmpdir) / "ac"
+                tdir = ac_root / "content" / "tracks" / "bom_track"
+                (tdir / "data").mkdir(parents=True)
+                ihdr_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 1024, 512)
+                (tdir / "map.png").write_bytes(ihdr_png)
+                (tdir / "data" / "map.ini").write_bytes(
+                    "\ufeff[PARAMETERS]\nX_OFFSET = 512.0 ; center x\nZ_OFFSET = -256.5 # center z\nMARGIN=20 // pad\n".encode("utf-8")
+                )
+                state.settings.content_folder = str(ac_root)
+                s_router = create_settings_router(state)
+                info = asyncio.run(s_router.routes["/tracks/{track_id}/map-info"]("bom_track"))
+                self.assertTrue(info["has_map"])
+                self.assertTrue(info["has_map_ini"])
+                self.assertEqual(info["width"], 1024.0)
+                self.assertEqual(info["height"], 512.0)
+                self.assertEqual(info["x_offset"], 512.0)
+                self.assertEqual(info["z_offset"], -256.5)
+                self.assertEqual(info["scale_factor"], 1.0)
+                self.assertEqual(info["margin"], 20.0)
+
+                # 2) POST /leaderboard/position (LAN IP match) & POST /leaderboard/overtake (score=0 + world_pos) feed /lobby
+                grp = state.create_group(name="LiveDots", mode="multiplayer")
+                grp.track = "bom_track"
+                grp.overtake_enabled = True
+                state.upsert_rig("SR1", {"ip": "192.168.108.101", "driver_name": None, "status": "racing"})
+                state.upsert_rig("SR2", {"ip": "192.168.108.102", "driver_name": "Alex", "status": "racing"})
+                state.add_rig_to_group(grp.id, "SR1")
+                state.add_rig_to_group(grp.id, "SR2")
+                state.start_race_session(track="bom_track", group_name=grp.name, group_id=grp.id, rig_ids=["SR1", "SR2"], session_id="dots-1")
+
+                lb_router = create_lb_router(state)
+                post_pos = lb_router.method_routes[("POST", "/leaderboard/position")]
+                post_ot = lb_router.method_routes[("POST", "/leaderboard/overtake")]
+                get_lobby = lb_router.method_routes[("GET", "/lobby")]
+
+                res_pos = asyncio.run(
+                    post_pos(
+                        {"driver_name": "DriverOne", "world_pos": [10.5, 2.0, -44.2], "speed_kph": 165.4, "normalized_pos": 0.31},
+                        types.SimpleNamespace(client=types.SimpleNamespace(host="192.168.108.101")),
+                    )
+                )
+                self.assertEqual(res_pos["status"], "success")
+                self.assertEqual(res_pos["rig_id"], "SR1")
+
+                asyncio.run(
+                    post_ot(
+                        {
+                            "driver_name": "Alex",
+                            "score": 0,
+                            "best_score": 0,
+                            "world_pos": [125.5, 1.2, -310.4],
+                            "speed_kph": 140.0,
+                            "normalized_pos": 0.55,
+                        },
+                        None,
+                    )
+                )
+                lobby = asyncio.run(get_lobby())
+                drivers = {d["rig_id"]: d for d in lobby["current_session"]["drivers"]}  # type: ignore[index]
+                self.assertEqual(drivers["SR1"]["world_pos"], [10.5, 2.0, -44.2])
+                self.assertEqual(drivers["SR1"]["speed_kph"], 165.4)
+                self.assertEqual(drivers["SR2"]["world_pos"], [125.5, 1.2, -310.4])
+                self.assertEqual(drivers["SR2"]["normalized_pos"], 0.55)
+
+                # 3) UDP bridge requests ACSP_REALTIMEPOS_INTERVAL(200) on connect, client loaded, and explicit request
+                sent_packets: list[bytes] = []
+                bridge = ACServerUDPBridge(
+                    group_id=grp.id,
+                    group_name="LiveDots",
+                    track="bom_track",
+                    track_layout=None,
+                    weather="15",
+                    server_plugin_port=13000,
+                    listen_port=13001,
+                    state=state,
+                )
+                with patch.object(bridge, "_send_packet", side_effect=lambda pkt: (sent_packets.append(pkt), True)[1]):
+                    conn_pkt = (
+                        bytes([ACSP_NEW_CONNECTION])
+                        + encode_utf32_string("Alex")
+                        + encode_utf32_string("guid-0")
+                        + bytes([0, 2])
+                        + b"m4"
+                        + bytes([7])
+                        + b"default"
+                    )
+                    bridge.handle_packet(conn_pkt)
+                    bridge.handle_packet(bytes([ACSP_CLIENT_LOADED, 0]))
+                    bridge.request_realtime_pos(200)
+                expected = encode_realtimepos_interval(200)
+                self.assertEqual(sent_packets, [expected, expected, expected])
+
+        # 4) overtake_script.py reports world_pos even when score == 0
+        lua_bin = shutil.which("lua")
+        if lua_bin:
+            ot_lua = render_overtake_lua(
+                min_speed_kph=80,
+                show_leaderboard=True,
+                style="nohesi",
+                penalties_enabled=False,
+                session_id="abcd1234",
+                report_url="http://192.168.108.100:8000/api/leaderboard/overtake",
+            )
+            harness = r"""
+local posts = {}
+local logs = {}
+function vec2(x, y) return { x = x or 0, y = y or 0 } end
+function rgbm(r, g, b, mult) return { r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 } end
+local player = {
+    isInPit = false, isInPitlane = false, speedKmh = 90.0,
+    collidedWith = -1, collisionDepth = 0.0, wheelsOutside = 0,
+    position = { x = 88.25, y = 3.5, z = -199.75 },
+    look = { x = 0.0, y = 0.0, z = 1.0 },
+    aabbSize = { x = 1.85 }, splinePosition = 0.67, driverName = "Alex",
+}
+ac = {
+    getSim = function() return { carsCount = 1, isInMainMenu = false, isPaused = false, isReplayActive = false, currentSessionIndex = 0, raceSessionType = 1, windowWidth = 1920 } end,
+    getCar = function(i) return i == 0 and player or nil end,
+    getDriverName = function() return "Alex" end,
+    getDriverTeam = function() return "" end,
+    log = function(m) table.insert(logs, tostring(m)) end,
+    StructItem = { key = function(k) return k end, int32 = function() return "i32" end, int16 = function() return "i16" end },
+    OnlineEvent = function() return function() end end,
+}
+web = { post = function(_, _, body) table.insert(posts, tostring(body)) end }
+ui = {}
+script = {}
+"""
+            runner = r"""
+script.update(0.3)
+script.update(0.3)
+assert(#logs == 0, table.concat(logs, "; "))
+assert(#posts > 0, "Expected world_pos post even at score 0")
+assert(string.find(posts[#posts], '"world_pos":[88.25,3.50,-199.75]', 1, true), "Missing world_pos: " .. posts[#posts])
+assert(string.find(posts[#posts], '"normalized_pos":0.6700', 1, true), "Missing normalized_pos: " .. posts[#posts])
+print("OVERTAKE_POS_OK")
+"""
+            proc = subprocess.run([lua_bin, "-"], input=harness + "\n" + ot_lua + "\n" + runner, text=True, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
+            self.assertIn("OVERTAKE_POS_OK", proc.stdout)
 
 
 if __name__ == "__main__":
