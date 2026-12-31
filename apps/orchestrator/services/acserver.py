@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import random
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -828,9 +829,10 @@ class ACServerManager:
 
                 raw_pen = getattr(group, "penalties_enabled", False) if group else False
                 eff_penalties = bool(raw_pen) if isinstance(raw_pen, (bool, int)) else False
+                overtake_session_id = secrets.token_hex(4)
                 overtake_url = (
                     f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
-                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}_p{1 if eff_penalties else 0}.lua"
+                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}_p{1 if eff_penalties else 0}_s{overtake_session_id}.lua"
                 )
             csp_ext_content = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,

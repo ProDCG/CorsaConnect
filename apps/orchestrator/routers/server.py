@@ -243,6 +243,35 @@ def create_router(state: AppState) -> APIRouter:
 
         return result
 
+    @router.get("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}_s{session_id}.lua")
+    async def get_overtake_script_variant_session(
+        style: str,
+        lb: int,
+        pen: int,
+        session_id: str,
+        min_speed: int = 80,
+    ) -> PlainTextResponse:
+        """Serve a per-launch cache-busted overtake Lua HUD script with clean session leaderboard."""
+        clamped = max(30, min(200, int(min_speed)))
+        norm_style = normalize_hud_style(style)
+        show_lb = int(lb) != 0
+        pen_on = int(pen) != 0
+        logger.info(
+            "Serving overtake HUD script (style=%s, lb=%s, penalties=%s, session=%s)",
+            norm_style, show_lb, pen_on, session_id,
+        )
+        return PlainTextResponse(
+            content=render_overtake_lua(
+                min_speed_kph=clamped,
+                show_leaderboard=show_lb,
+                style=norm_style,
+                penalties_enabled=pen_on,
+                session_id=session_id,
+            ),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @router.get("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua")
     async def get_overtake_script_variant_penalties(
         style: str,

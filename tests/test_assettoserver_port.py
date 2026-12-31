@@ -1757,7 +1757,9 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         show_leaderboard=show_lb,
                         style=style,
                         penalties_enabled=penalties_on,
+                        session_id="a1b2c3d4",
                     )
+                    self.assertNotIn("ac.storage", lua)
                     for token in (
                         "function script.update(dt)",
                         "function script.drawUI()",
@@ -1771,6 +1773,9 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         "Weight=",
                         "Black",
                         "ac.OnlineEvent",
+                        'SESSION_ID = "a1b2c3d4"',
+                        "corsaOvertakeV3_",
+                        "sim.sessionIndex",
                         "CORNER CUT! SCORE RESET",
                         "wheelsOutside",
                         "pcall(drawHudContents,",
@@ -1796,6 +1801,9 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         )
                         self.assertEqual(proc.returncode, 0, msg=f"style={style} lb={show_lb} pen={penalties_on}: {proc.stderr}")
 
+        default_lua = render_overtake_lua()
+        self.assertIn('SESSION_ID = ""', default_lua)
+        self.assertNotIn("ac.storage", default_lua)
         self.assertEqual(len(distinct_mults), 3)
 
     def test_overtake_script_route_order_and_matching(self) -> None:
@@ -1806,6 +1814,7 @@ class TestOvertakeHudAndScript(unittest.TestCase):
         self.assertEqual(
             routes,
             [
+                "/scripts/overtake_{style}_lb{lb:int}_p{pen:int}_s{session_id}.lua",
                 "/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua",
                 "/scripts/overtake_{style}_lb{lb:int}.lua",
                 "/scripts/overtake.lua",
@@ -1828,6 +1837,13 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                     return tpl, m.groupdict()
             raise AssertionError(f"No route matched {path}")
 
+        self.assertEqual(
+            _match("/scripts/overtake_nohesi_lb1_p0_sa1b2c3d4.lua"),
+            (
+                "/scripts/overtake_{style}_lb{lb:int}_p{pen:int}_s{session_id}.lua",
+                {"style": "nohesi", "lb": "1", "pen": "0", "session_id": "a1b2c3d4"},
+            ),
+        )
         self.assertEqual(
             _match("/scripts/overtake_nohesi_lb1_p0.lua"),
             ("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua", {"style": "nohesi", "lb": "1", "pen": "0"}),
@@ -1941,18 +1957,21 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                 )
                 preview = manager.preview_group_configs("grp-ov")
 
+            import re as _re
+
             self.assertEqual(res["status"], "success")
             csp_opts = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
-            self.assertIn(
-                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_nohesi_lb1_p0.lua'\nREQUIRED = 0",
+            m1 = _re.search(
+                r"\[SCRIPT_1\]\nSCRIPT = 'http://192\.168\.108\.100:8000/api/server/scripts/overtake_nohesi_lb1_p0_s([0-9a-f]{8})\.lua'\nREQUIRED = 0",
                 csp_opts,
             )
+            self.assertIsNotNone(m1, msg=f"Unexpected csp_extra_options.ini:\n{csp_opts}")
             extra_yml = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
             self.assertIn("MinimumCSPVersion: 1937", extra_yml)
             self.assertIn("EnableClientMessages: true", extra_yml)
             self.assertIn("[SCRIPT_1]", str(preview["csp_extra_options"]))
 
-            # Custom style + leaderboard disabled + penalties enabled emits variant URL
+            # Custom style + leaderboard disabled + penalties enabled emits variant URL with new session ID
             group.penalties_enabled = True
             with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
                 "apps.orchestrator.services.acserver.time.sleep"
@@ -1970,10 +1989,13 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                 )
             self.assertEqual(res_ridge["status"], "success")
             csp_ridge = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
-            self.assertIn(
-                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_ridge_lb0_p1.lua'\nREQUIRED = 0",
+            m2 = _re.search(
+                r"\[SCRIPT_1\]\nSCRIPT = 'http://192\.168\.108\.100:8000/api/server/scripts/overtake_ridge_lb0_p1_s([0-9a-f]{8})\.lua'\nREQUIRED = 0",
                 csp_ridge,
             )
+            self.assertIsNotNone(m2, msg=f"Unexpected csp_extra_options.ini:\n{csp_ridge}")
+            assert m1 is not None and m2 is not None
+            self.assertNotEqual(m1.group(1), m2.group(1))
             group.penalties_enabled = False
 
             # Disabling overtake_enabled removes [SCRIPT_1] and EnableClientMessages

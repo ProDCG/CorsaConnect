@@ -62,6 +62,7 @@ local HUD_TITLE = "__HUD_TITLE__"
 local HUD_STYLE = "__HUD_STYLE__"
 local SHOW_LEADERBOARD = __SHOW_LEADERBOARD__
 local PENALTIES_ENABLED = __PENALTIES_ENABLED__
+local SESSION_ID = "__SESSION_ID__"
 local COMBO_DURATION = 8.0
 local SLOW_GRACE_TIME = 3.0
 local PASS_COOLDOWN = 2.5
@@ -85,23 +86,8 @@ local THEME = {
     pbCol = __THEME_PB_COL__,
 }
 
-local storage = nil
+-- Session-scoped best score (resets to 0 on every fresh server launch / AC session switch)
 local pb = 0
-local pbDirty = false
-local pbSaveTimer = 0.0
-
-do
-    if ac and ac.storage then
-        local ok, res = pcall(ac.storage, { pb = 0 })
-        if ok and res ~= nil then
-            storage = res
-            local okVal, val = pcall(function() return storage.pb end)
-            if okVal and type(val) == "number" and val > 0 then
-                pb = math.floor(val)
-            end
-        end
-    end
-end
 
 local score = 0.0
 local combo = 1.0
@@ -123,8 +109,11 @@ local cutTimer = 0.0
 local carStates = {}
 local popups = {}
 local drawErrLogged = false
+local lastSessionIndex = nil
+local lastSessionType = nil
 
--- Live multiplayer leaderboard sync via CSP ac.OnlineEvent
+-- Live multiplayer leaderboard sync via CSP ac.OnlineEvent (scoped per server launch)
+local LB_EVENT_KEY = (SESSION_ID ~= "" and ("corsaOvertakeV3_" .. SESSION_ID) or "corsaOvertakeV3")
 local lbPeers = {}
 local lbEvent = nil
 local lbBroadcastTimer = 0.0
@@ -136,7 +125,7 @@ do
     if ac and ac.OnlineEvent and ac.StructItem then
         local okEvt, evt = pcall(function()
             return ac.OnlineEvent({
-                ac.StructItem.key("corsaOvertakeV2"),
+                ac.StructItem.key(LB_EVENT_KEY),
                 score = ac.StructItem.int32(),
                 pb = ac.StructItem.int32(),
                 combo10 = ac.StructItem.int16(),
@@ -149,10 +138,18 @@ do
                     local sVal = tonumber(data.score) or 0
                     local pbVal = tonumber(data.pb) or 0
                     local cVal = tonumber(data.combo10) or 10
+                    local senderName = nil
+                    if ac and ac.getDriverName then
+                        local okN, resN = pcall(ac.getDriverName, idx)
+                        if okN and type(resN) == "string" and resN ~= "" then
+                            senderName = resN
+                        end
+                    end
                     lbPeers[idx] = {
                         score = math.max(0, math.floor(sVal)),
                         pb = math.max(0, math.floor(pbVal)),
                         combo = math.max(1.0, cVal / 10.0),
+                        driverName = senderName,
                         lastSeen = simTime,
                     }
                 end
@@ -183,13 +180,6 @@ local function formatTimer(seconds)
     local mins = math.floor(total / 60)
     local secs = total - mins * 60
     return string.format("%02d:%02d", mins, secs)
-end
-
-local function flushPB()
-    if pbDirty and storage ~= nil then
-        pcall(function() storage.pb = math.floor(pb) end)
-        pbDirty = false
-    end
 end
 
 local function broadcastScore(force)
@@ -230,9 +220,7 @@ local function bankScoreAndReset(endReasonText, endColor)
     local isNewPB = false
     if finalScore > pb then
         pb = finalScore
-        pbDirty = true
         isNewPB = true
-        flushPB()
     end
     if finalScore > 0 then
         if endReasonText and endReasonText ~= "" then
@@ -418,14 +406,6 @@ local function updateInner(dt)
         end
     end
 
-    if pbDirty then
-        pbSaveTimer = pbSaveTimer + dt
-        if pbSaveTimer >= 1.5 then
-            pbSaveTimer = 0.0
-            flushPB()
-        end
-    end
-
     if not ac or not ac.getSim or not ac.getCar then
         return
     end
@@ -434,6 +414,29 @@ local function updateInner(dt)
     if not sim or not player then
         return
     end
+    local curSessIdx = sim.sessionIndex
+    local curSessType = sim.raceSessionType
+    if (lastSessionIndex ~= nil and curSessIdx ~= nil and curSessIdx ~= lastSessionIndex)
+        or (lastSessionType ~= nil and curSessType ~= nil and curSessType ~= lastSessionType) then
+        pb = 0
+        score = 0.0
+        combo = 1.0
+        comboTimer = 0.0
+        slowTimer = 0.0
+        runTimer = 0.0
+        cutTimer = 0.0
+        overtakeCount = 0
+        nearMissCount = 0
+        lbPeers = {}
+        carStates = {}
+        popups = {}
+        lbLastSentScore = -1
+        lbLastSentPB = -1
+        lbLastSentCombo10 = -1
+        broadcastScore(true)
+    end
+    lastSessionIndex = curSessIdx
+    lastSessionType = curSessType
     if sim.isReplayActive or sim.isInMainMenu or sim.isPaused then
         return
     end
@@ -716,7 +719,7 @@ local function buildLeaderboardRows(sim, player)
             if not isAiOrTrafficName(name) then
                 local peer = lbPeers[i]
                 local peerScore = 0
-                if peer then
+                if peer and (not peer.driverName or peer.driverName == name) then
                     peerScore = math.max(peer.score or 0, peer.pb or 0)
                 end
                 table.insert(rows, {
@@ -1066,12 +1069,14 @@ def render_overtake_lua(
     show_leaderboard: bool = True,
     style: str = "nohesi",
     penalties_enabled: bool = False,
+    session_id: str = "",
 ) -> str:
     """Render the self-hosted CSP online Lua overtake/near-miss script."""
     clamped_speed = max(30, min(200, int(min_speed_kph)))
     cleaned_title = re.sub(r'["\\\r\n]+', " ", str(hud_title or "")).strip()
     if not cleaned_title:
         cleaned_title = "CORSA OVERTAKE"
+    cleaned_session = re.sub(r"[^a-zA-Z0-9_-]+", "", str(session_id or ""))[:24]
     norm_style = normalize_hud_style(style)
     palette = _STYLE_PALETTES[norm_style]
     return (
@@ -1081,6 +1086,7 @@ def render_overtake_lua(
         .replace("__HUD_STYLE__", norm_style)
         .replace("__SHOW_LEADERBOARD__", "true" if show_leaderboard else "false")
         .replace("__PENALTIES_ENABLED__", "true" if penalties_enabled else "false")
+        .replace("__SESSION_ID__", cleaned_session)
         .replace("__THEME_CARD_BG__", palette["cardBg"])
         .replace("__THEME_BORDER__", palette["border"])
         .replace("__THEME_TOP_ACCENT__", palette["topAccent"])
