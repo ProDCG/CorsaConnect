@@ -739,6 +739,14 @@ class AppState:
         with self._lock:
             if not hasattr(self, "_sessions"):
                 self._sessions = {}
+            is_new_session = session_id not in self._sessions
+            if is_new_session:
+                if group_id:
+                    for rid in [k for k, v in self.live_overtake_scores.items() if v.get("group_id") == group_id]:
+                        self.live_overtake_scores.pop(rid, None)
+                if rig_ids:
+                    for rid in rig_ids:
+                        self.live_overtake_scores.pop(rid, None)
             self._latest_session_id = session_id
             session_obj = {
                 "session_id": session_id,

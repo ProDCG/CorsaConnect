@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, MapPin } from 'lucide-react'
 
 interface DriverSessionStats {
@@ -84,6 +84,13 @@ interface LobbyData {
         status: string
         selected_car: string | null
     }>
+    active_servers?: Array<{
+        group_id: string
+        group_name: string
+        track: string
+        track_layout?: string | null
+        ai_mode?: string
+    }>
     total_rigs: number
     server_status: string
     sessions?: RaceSession[]
@@ -145,27 +152,39 @@ export default function Lobby() {
     const [activeScreen, setActiveScreen] = useState<'sessions' | 'nohesi' | 'records'>('sessions')
     const [focusedSessionIdx, setFocusedSessionIdx] = useState(0)
     const [autoRotate, setAutoRotate] = useState<boolean>(true)
+    const [manualScreenOverride, setManualScreenOverride] = useState<boolean>(false)
     const [countdown, setCountdown] = useState<number>(18)
     const [mapInfo, setMapInfo] = useState<TrackMapInfo | null>(null)
+    const prevLiveRef = useRef<boolean>(false)
 
     const ROTATION_INTERVAL = 18
-    const hasLiveRacing = useMemo(
-        () => Boolean(data?.sessions?.some(s => s.status === 'racing')),
-        [data?.sessions]
-    )
+    const hasLiveActivity = useMemo(() => {
+        const hasRacingSession = Boolean(data?.sessions?.some(s => s.status === 'racing'))
+        const hasActiveServer = Boolean(
+            (data?.active_servers && data.active_servers.length > 0) ||
+            data?.server_status === 'online'
+        )
+        const hasActiveRigs = Boolean(data?.active_rigs && data.active_rigs.length > 0)
+        return hasRacingSession || hasActiveServer || hasActiveRigs
+    }, [data?.sessions, data?.active_servers, data?.server_status, data?.active_rigs])
 
     useEffect(() => {
         let es: EventSource | null = null
         let active = true
+        let inFlight = false
 
         const fetchLobby = async () => {
+            if (inFlight || !active) return
+            inFlight = true
             try {
-                const res = await fetch('/api/lobby')
+                const res = await fetch('/api/lobby', { cache: 'no-store' })
                 if (!res.ok || !active) return
                 const json = await res.json()
                 if (active) setData(json)
             } catch (err) {
                 console.error('Lobby fetch failed:', err)
+            } finally {
+                inFlight = false
             }
         }
 
@@ -180,17 +199,50 @@ export default function Lobby() {
             // Fallback polling handles updates
         }
 
-        const interval = setInterval(fetchLobby, hasLiveRacing ? 1000 : 4000)
+        const interval = setInterval(fetchLobby, hasLiveActivity ? 1000 : 4000)
         return () => {
             active = false
             clearInterval(interval)
             es?.close()
         }
-    }, [hasLiveRacing])
+    }, [hasLiveActivity])
 
     const sessions = data?.sessions || []
     const safeSessionIdx = sessions.length > 0 ? Math.min(focusedSessionIdx, sessions.length - 1) : 0
     const activeSession = sessions[safeSessionIdx] || null
+
+    // Lock Lobby TV onto Live Session while races or dedicated servers are actively open
+    useEffect(() => {
+        const wasLive = prevLiveRef.current
+        prevLiveRef.current = hasLiveActivity
+
+        if (hasLiveActivity && !wasLive) {
+            setManualScreenOverride(false)
+            setActiveScreen('sessions')
+            const firstRacing = sessions.findIndex(s => s.status === 'racing')
+            setFocusedSessionIdx(firstRacing >= 0 ? firstRacing : 0)
+            setCountdown(ROTATION_INTERVAL)
+            return
+        }
+
+        if (hasLiveActivity && !manualScreenOverride) {
+            if (activeScreen !== 'sessions') {
+                setActiveScreen('sessions')
+            }
+            if (sessions.length > 0 && sessions[safeSessionIdx]?.status !== 'racing') {
+                const firstRacing = sessions.findIndex(s => s.status === 'racing')
+                if (firstRacing >= 0) {
+                    setFocusedSessionIdx(firstRacing)
+                }
+            }
+            return
+        }
+
+        if (!hasLiveActivity && wasLive) {
+            setManualScreenOverride(false)
+            setCountdown(ROTATION_INTERVAL)
+        }
+    }, [hasLiveActivity, manualScreenOverride, activeScreen, sessions, safeSessionIdx])
 
     // Fetch track map projection metadata whenever active track changes
     useEffect(() => {
@@ -218,9 +270,9 @@ export default function Lobby() {
         }
     }, [activeSession?.track, activeSession?.track_layout])
 
-    // Auto-rotation across Live Session -> No Hesi -> Records
+    // Auto-rotation across Live Session -> No Hesi -> Records (paused while live activity is open)
     useEffect(() => {
-        if (!autoRotate) return
+        if (!autoRotate || hasLiveActivity) return
         const timer = setInterval(() => {
             setCountdown(prev => {
                 if (prev <= 1) {
@@ -233,18 +285,21 @@ export default function Lobby() {
             })
         }, 1000)
         return () => clearInterval(timer)
-    }, [autoRotate])
+    }, [autoRotate, hasLiveActivity])
 
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
             if (e.key === '1') {
+                setManualScreenOverride(false)
                 setActiveScreen('sessions')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === '2') {
+                setManualScreenOverride(true)
                 setActiveScreen('nohesi')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === '3') {
+                setManualScreenOverride(true)
                 setActiveScreen('records')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === ' ') {
@@ -660,14 +715,19 @@ export default function Lobby() {
 
     return (
         <div className="h-screen w-screen bg-[#050507] text-white overflow-hidden font-sans flex flex-col">
-            {/* Slim Auto-Rotate Bar */}
+            {/* Slim Auto-Rotate / Live-Lock Bar */}
             <div className="w-full h-1 bg-white/5 shrink-0">
                 <div
-                    className="h-full bg-ridge-brand transition-all duration-1000 ease-linear"
+                    className={`h-full transition-all duration-1000 ease-linear ${
+                        hasLiveActivity && activeScreen === 'sessions' ? 'bg-emerald-400' : 'bg-ridge-brand'
+                    }`}
                     style={{
-                        width: autoRotate
-                            ? `${((ROTATION_INTERVAL - countdown) / ROTATION_INTERVAL) * 100}%`
-                            : '100%',
+                        width:
+                            hasLiveActivity && activeScreen === 'sessions'
+                                ? '100%'
+                                : autoRotate
+                                ? `${((ROTATION_INTERVAL - countdown) / ROTATION_INTERVAL) * 100}%`
+                                : '100%',
                     }}
                 />
             </div>
@@ -687,6 +747,7 @@ export default function Lobby() {
                 <div className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-2xl border border-white/10">
                     <button
                         onClick={() => {
+                            setManualScreenOverride(false)
                             setActiveScreen('sessions')
                             setCountdown(ROTATION_INTERVAL)
                         }}
@@ -700,6 +761,7 @@ export default function Lobby() {
                     </button>
                     <button
                         onClick={() => {
+                            setManualScreenOverride(true)
                             setActiveScreen('nohesi')
                             setCountdown(ROTATION_INTERVAL)
                         }}
@@ -713,6 +775,7 @@ export default function Lobby() {
                     </button>
                     <button
                         onClick={() => {
+                            setManualScreenOverride(true)
                             setActiveScreen('records')
                             setCountdown(ROTATION_INTERVAL)
                         }}
@@ -727,18 +790,33 @@ export default function Lobby() {
                 </div>
 
                 <div className="flex items-center gap-3">
-                    <button
-                        onClick={() => setAutoRotate(prev => !prev)}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
-                            autoRotate
-                                ? 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'
-                                : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        }`}
-                        title="Pause or resume rotation (Space)"
-                    >
-                        {autoRotate ? <Pause size={12} /> : <Play size={12} />}
-                        <span>{autoRotate ? `${countdown}s` : 'Paused'}</span>
-                    </button>
+                    {hasLiveActivity && activeScreen === 'sessions' ? (
+                        <button
+                            onClick={() => {
+                                setManualScreenOverride(true)
+                                setActiveScreen('nohesi')
+                                setCountdown(ROTATION_INTERVAL)
+                            }}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25"
+                            title="Locked to Live Session while a server or race is open (click or press 2/3 to browse)"
+                        >
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                            <span>Live Locked</span>
+                        </button>
+                    ) : (
+                        <button
+                            onClick={() => setAutoRotate(prev => !prev)}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
+                                autoRotate
+                                    ? 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'
+                                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                            }`}
+                            title="Pause or resume rotation (Space)"
+                        >
+                            {autoRotate ? <Pause size={12} /> : <Play size={12} />}
+                            <span>{autoRotate ? `${countdown}s` : 'Paused'}</span>
+                        </button>
+                    )}
                     <div className="flex items-center gap-2 bg-white/[0.04] px-3 py-1.5 rounded-xl border border-white/10">
                         <span
                             className={`w-2 h-2 rounded-full ${

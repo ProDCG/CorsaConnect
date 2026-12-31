@@ -3765,6 +3765,133 @@ print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
         for bot_idx in ("1", "4", "5", "6"):
             self.assertNotIn(bot_idx, focused_part)
 
+    def test_overtake_session_id_mismatch_ip_match_and_running_server_lobby(self) -> None:
+        import asyncio
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stubs = TestDiscordDeduplication._ensure_framework_modules()
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+            with patch.dict(sys.modules, stubs):
+                from apps.orchestrator.routers.leaderboard import create_router as create_lb_router
+                from apps.orchestrator.state import AppState
+
+                state = AppState(data_dir=tmpdir)
+                grp = state.create_group(name="Highway Live", mode="multiplayer")
+                grp.track = "shuto_revival_project_beta"
+                grp.overtake_enabled = True
+                grp.ai_mode = "traffic"
+
+                # Rig SR4 has no driver_name stored yet; request arrives from its LAN IP with suffix name & 8-hex Lua cache-buster SID
+                state.upsert_rig(
+                    "SR4",
+                    {
+                        "ip": "192.168.108.104",
+                        "driver_name": None,
+                        "status": "racing",
+                        "selected_car": "bmw_m4",
+                    },
+                )
+                state.add_rig_to_group(grp.id, "SR4")
+                state.start_race_session(
+                    track=grp.track,
+                    group_name=grp.name,
+                    group_id=grp.id,
+                    rig_ids=["SR4"],
+                    session_id="sess_real_999",
+                )
+
+                router = create_lb_router(state)
+                post_ot = router.method_routes[("POST", "/leaderboard/overtake")]
+                get_lobby = router.method_routes[("GET", "/lobby")]
+
+                fake_req = types.SimpleNamespace(client=types.SimpleNamespace(host="192.168.108.104"))
+                res_ot = asyncio.run(
+                    post_ot(
+                        {
+                            "driver_name": "DeltaSR4",
+                            "session_id": "9f3a12bc",  # Lua 8-hex cache-buster token != real session ID
+                            "score": 18_450,
+                            "best_score": 24_900,
+                            "combo": 4.5,
+                            "overtakes": 9,
+                            "near_misses": 5,
+                        },
+                        fake_req,
+                    )
+                )
+                self.assertEqual(res_ot["status"], "success")
+                entry = res_ot["entry"]
+                assert isinstance(entry, dict)
+                self.assertEqual(entry["rig_id"], "SR4")
+                self.assertEqual(entry["session_id"], "sess_real_999")
+                self.assertEqual(entry["group_id"], grp.id)
+
+                lobby = asyncio.run(get_lobby())
+                cur = lobby["current_session"]
+                assert isinstance(cur, dict)
+                self.assertEqual(cur["session_id"], "sess_real_999")
+                self.assertEqual(cur["status"], "racing")
+                drv = cur["drivers"][0]  # type: ignore[index]
+                self.assertEqual(drv["rig_id"], "SR4")
+                self.assertEqual(drv["overtake_score"], 18_450)
+                self.assertEqual(drv["overtake_best"], 24_900)
+                self.assertEqual(lobby["overtake_today"][0]["score"], 24_900)  # type: ignore[index]
+
+                # Running dedicated server with NO state._sessions entry still appears in /lobby as racing
+                state2 = AppState(data_dir=str(Path(tmpdir) / "s2"))
+                grp2 = state2.create_group(name="Open Server", mode="multiplayer")
+                grp2.track = "shuto_revival_project_beta"
+                grp2.overtake_enabled = True
+                grp2.ai_mode = "traffic"
+                state2.upsert_rig("SR1", {"ip": "192.168.108.101", "driver_name": "Alex", "selected_car": "m4"})
+                state2.add_rig_to_group(grp2.id, "SR1")
+                fake_proc = MagicMock()
+                fake_proc.poll.return_value = None
+                fake_srv = types.SimpleNamespace(
+                    group_id=grp2.id,
+                    group_name=grp2.name,
+                    track=grp2.track,
+                    track_layout="",
+                    ai_mode="traffic",
+                    port=9600,
+                    http_port=8080,
+                    process=fake_proc,
+                    udp_bridge=None,
+                )
+                state2.ac_server_manager = types.SimpleNamespace(_servers={grp2.id: fake_srv})
+
+                router2 = create_lb_router(state2)
+                post_ot2 = router2.method_routes[("POST", "/leaderboard/overtake")]
+                get_lobby2 = router2.method_routes[("GET", "/lobby")]
+                asyncio.run(
+                    post_ot2(
+                        {
+                            "driver_name": "Alex",
+                            "session_id": "dead0001",
+                            "score": 11_200,
+                            "best_score": 15_600,
+                            "combo": 3.0,
+                            "overtakes": 6,
+                            "near_misses": 2,
+                        },
+                        None,
+                    )
+                )
+                lobby2 = asyncio.run(get_lobby2())
+                self.assertEqual(len(lobby2["active_servers"]), 1)  # type: ignore[arg-type]
+                self.assertEqual(lobby2["active_servers"][0]["group_id"], grp2.id)  # type: ignore[index]
+                cur2 = lobby2["current_session"]
+                assert isinstance(cur2, dict)
+                self.assertEqual(cur2["status"], "racing")
+                self.assertEqual(cur2["session_id"], f"srv_{grp2.id}")
+                self.assertTrue(cur2["overtake_enabled"])
+                self.assertEqual(cur2["drivers"][0]["driver_name"], "Alex")
+                self.assertEqual(cur2["drivers"][0]["overtake_score"], 11_200)
+                self.assertEqual(cur2["drivers"][0]["overtake_best"], 15_600)
+
 
 if __name__ == "__main__":
     unittest.main()
