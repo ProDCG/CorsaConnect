@@ -90,6 +90,27 @@ CREATE TABLE IF NOT EXISTS ridge_checkins (
     created_at    REAL NOT NULL,
     UNIQUE(session_id, rig_id)
 );
+
+CREATE TABLE IF NOT EXISTS overtake_scores (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    rig_id          TEXT NOT NULL,
+    driver_name     TEXT,
+    driver_uuid     TEXT,
+    car             TEXT,
+    track           TEXT,
+    group_name      TEXT,
+    session_id      TEXT NOT NULL,
+    score           INTEGER NOT NULL DEFAULT 0,
+    best_combo      REAL NOT NULL DEFAULT 1.0,
+    overtakes       INTEGER NOT NULL DEFAULT 0,
+    near_misses     INTEGER NOT NULL DEFAULT 0,
+    timestamp       REAL NOT NULL,
+    synced_to_ridge BOOLEAN DEFAULT 0,
+    UNIQUE(rig_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_overtake_score ON overtake_scores(score DESC);
+CREATE INDEX IF NOT EXISTS idx_overtake_timestamp ON overtake_scores(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_overtake_session ON overtake_scores(session_id);
 """
 
 
@@ -510,22 +531,177 @@ class LeaderboardDB:
         return self._rows_to_entries(rows)
 
     def get_hall_of_fame(self, limit: int = 10) -> list[dict[str, object]]:
-        """Get drivers ranked by the number of times they've recorded a session-best fastest lap.
-        
-        This acts as a 'Hall of Fame' metric showing consistently fast drivers.
+        """Rank drivers by true P1 session wins across recorded sessions.
+
+        A driver earns a win when they hold the fastest valid lap time in a
+        session_id. Also returns sessions_raced and retains fastest_laps as an
+        alias of wins for backward compatibility.
         """
         conn = self._connect()
         rows = conn.execute(
-            """SELECT COALESCE(driver_name, rig_id) as driver, COUNT(*) as fastest_laps
-               FROM session_best
-               WHERE lap_time_ms IS NOT NULL AND lap_time_ms > 0
-               GROUP BY COALESCE(driver_name, rig_id)
-               ORDER BY fastest_laps DESC
+            """WITH ranked AS (
+                   SELECT
+                       session_id,
+                       COALESCE(NULLIF(TRIM(driver_name), ''), rig_id) AS driver,
+                       lap_time_ms,
+                       MIN(lap_time_ms) OVER (PARTITION BY session_id) AS best_ms
+                   FROM session_best
+                   WHERE lap_time_ms IS NOT NULL AND lap_time_ms > 0
+               )
+               SELECT
+                   driver,
+                   SUM(CASE WHEN lap_time_ms = best_ms THEN 1 ELSE 0 END) AS wins,
+                   COUNT(DISTINCT session_id) AS sessions_raced
+               FROM ranked
+               GROUP BY driver
+               ORDER BY wins DESC, sessions_raced DESC, driver ASC
                LIMIT ?""",
-            (limit,)
+            (limit,),
         ).fetchall()
         conn.close()
-        return [{"driver": r["driver"], "fastest_laps": r["fastest_laps"]} for r in rows]
+        return [
+            {
+                "driver": r["driver"],
+                "wins": int(r["wins"] or 0),
+                "fastest_laps": int(r["wins"] or 0),
+                "sessions_raced": int(r["sessions_raced"] or 0),
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # No Hesi / Overtake Points Persistence
+    # ------------------------------------------------------------------
+
+    def upsert_overtake_score(
+        self,
+        rig_id: str,
+        session_id: str,
+        score: int,
+        *,
+        driver_name: str | None = None,
+        driver_uuid: str | None = None,
+        car: str | None = None,
+        track: str | None = None,
+        group_name: str | None = None,
+        best_combo: float = 1.0,
+        overtakes: int = 0,
+        near_misses: int = 0,
+        timestamp: float | None = None,
+    ) -> None:
+        """Persist peak No Hesi overtake stats per (rig_id, session_id)."""
+        clean_rig = str(rig_id or "").strip()
+        clean_sid = str(session_id or "").strip()
+        clean_score = max(0, int(score or 0))
+        if not clean_rig or not clean_sid or clean_score <= 0:
+            return
+        ts = float(timestamp if timestamp is not None else time.time())
+        clean_combo = max(1.0, float(best_combo or 1.0))
+        clean_ot = max(0, int(overtakes or 0))
+        clean_nm = max(0, int(near_misses or 0))
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                """INSERT INTO overtake_scores
+                       (rig_id, driver_name, driver_uuid, car, track, group_name,
+                        session_id, score, best_combo, overtakes, near_misses, timestamp, synced_to_ridge)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                   ON CONFLICT(rig_id, session_id) DO UPDATE SET
+                       score = MAX(overtake_scores.score, EXCLUDED.score),
+                       best_combo = MAX(overtake_scores.best_combo, EXCLUDED.best_combo),
+                       overtakes = MAX(overtake_scores.overtakes, EXCLUDED.overtakes),
+                       near_misses = MAX(overtake_scores.near_misses, EXCLUDED.near_misses),
+                       driver_name = COALESCE(NULLIF(EXCLUDED.driver_name, ''), overtake_scores.driver_name),
+                       driver_uuid = COALESCE(NULLIF(EXCLUDED.driver_uuid, ''), overtake_scores.driver_uuid),
+                       car = COALESCE(NULLIF(EXCLUDED.car, ''), overtake_scores.car),
+                       track = COALESCE(NULLIF(EXCLUDED.track, ''), overtake_scores.track),
+                       group_name = COALESCE(NULLIF(EXCLUDED.group_name, ''), overtake_scores.group_name),
+                       timestamp = CASE
+                           WHEN EXCLUDED.score >= overtake_scores.score THEN EXCLUDED.timestamp
+                           ELSE overtake_scores.timestamp
+                       END""",
+                (
+                    clean_rig,
+                    driver_name,
+                    driver_uuid,
+                    car,
+                    track,
+                    group_name,
+                    clean_sid,
+                    clean_score,
+                    clean_combo,
+                    clean_ot,
+                    clean_nm,
+                    ts,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+    def get_overtake_all_time(self, track: str | None = None, limit: int = 25) -> list[dict[str, object]]:
+        """Top all-time No Hesi overtake scores ordered highest first."""
+        conn = self._connect()
+        query = "SELECT * FROM overtake_scores WHERE score > 0"
+        params: list[object] = []
+        if track:
+            query += " AND track = ?"
+            params.append(track)
+        query += " ORDER BY score DESC, timestamp DESC LIMIT ?"
+        params.append(limit)
+        rows = conn.execute(query, tuple(params)).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def get_overtake_today(self, track: str | None = None, limit: int = 25) -> list[dict[str, object]]:
+        """Today's top No Hesi overtake scores ordered highest first."""
+        from datetime import datetime, time as datetime_time
+
+        start_of_today = datetime.combine(datetime.today(), datetime_time.min).timestamp()
+        conn = self._connect()
+        query = "SELECT * FROM overtake_scores WHERE timestamp >= ? AND score > 0"
+        params: list[object] = [start_of_today]
+        if track:
+            query += " AND track = ?"
+            params.append(track)
+        query += " ORDER BY score DESC, timestamp DESC LIMIT ?"
+        params.append(limit)
+        rows = conn.execute(query, tuple(params)).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def get_overtake_session(self, session_id: str | None = None, limit: int = 25) -> list[dict[str, object]]:
+        """No Hesi overtake standings for a session (or most recent session)."""
+        conn = self._connect()
+        target_sid = session_id
+        if not target_sid:
+            latest = conn.execute(
+                "SELECT session_id FROM overtake_scores ORDER BY timestamp DESC LIMIT 1"
+            ).fetchone()
+            target_sid = str(latest["session_id"]) if latest else None
+        if not target_sid:
+            conn.close()
+            return []
+        rows = conn.execute(
+            "SELECT * FROM overtake_scores WHERE session_id = ? AND score > 0 ORDER BY score DESC, timestamp DESC LIMIT ?",
+            (target_sid, limit),
+        ).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def delete_overtake_record(self, record_id: int) -> bool:
+        with self._lock:
+            conn = self._connect()
+            cur = conn.execute("DELETE FROM overtake_scores WHERE id = ?", (record_id,))
+            conn.commit()
+            conn.close()
+            return cur.rowcount > 0
+
+    def clear_overtake_scores(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            conn.execute("DELETE FROM overtake_scores")
+            conn.commit()
+            conn.close()
 
     def get_session_standings(self, session_id: str) -> dict[str, object] | None:
         """Get full standings and driver breakdown for a specific session."""

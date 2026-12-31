@@ -544,6 +544,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     // Spectator state
     const [spectatorGroupId, setSpectatorGroupId] = useState<string | null>(null)
     const [spectatorLoading, setSpectatorLoading] = useState(false)
+    const [directorMode, setDirectorMode] = useState<'auto' | 'leader' | 'action' | 'manual'>('auto')
     const [groupQrShowingMap, setGroupQrShowingMap] = useState<Record<string, boolean>>({})
     const [draggedGroupId, setDraggedGroupId] = useState<string | null>(null)
     const [dragOverGroupId, setDragOverGroupId] = useState<string | null>(null)
@@ -657,7 +658,10 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 setSpectatorGroupId(null)
             } else {
                 // Start spectating this group
-                const res = await fetch(`/api/server/spectate/${groupId}?monitor=1`, { method: 'POST' })
+                const res = await fetch(
+                    `/api/server/spectate/${groupId}?monitor=1&director_mode=${encodeURIComponent(directorMode)}&camera_mode=mix`,
+                    { method: 'POST' }
+                )
                 const data = await res.json()
                 if (data.status === 'success') {
                     setSpectatorGroupId(groupId)
@@ -817,6 +821,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
+                freeplay: group.freeplay ?? false,
             })
         })
     }
@@ -840,6 +845,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
+                freeplay: group.freeplay ?? false,
             })
         })
     }
@@ -890,6 +896,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 rain_grip_reduction: group.rain_grip_reduction ?? 0.15,
                 dynamic_weather: group.dynamic_weather ?? false,
                 weather_transition_sec: group.weather_transition_sec ?? 180,
+                freeplay: group.freeplay ?? false,
             })
         })
         const data = await res.json()
@@ -1417,30 +1424,51 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                         <Server size={14} /> <span className="hidden sm:inline">Config</span>
                                     </button>
                                 )}
-                                {/* Spectate button — only shown for running multiplayer servers */}
+                                {/* Spectate & Auto-Director controls — only shown for running multiplayer servers */}
                                 {selectedGroup.mode === 'multiplayer' && isSelectedServerRunning && (() => {
                                     const isSpectating = spectatorGroupId === selectedGroup.id
                                     return (
-                                        <button
-                                            onClick={() => toggleSpectate(selectedGroup.id)}
-                                            disabled={spectatorLoading}
-                                            title={isSpectating ? 'Stop Spectating (Monitor 2)' : 'Watch on Monitor 2'}
-                                            className={`px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                                                isSpectating
-                                                    ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30 hover:bg-purple-500/30'
-                                                    : 'bg-white/5 hover:bg-purple-500/10 text-white/40 hover:text-purple-400 border border-transparent'
-                                            }`}
-                                        >
-                                            <Eye size={14} />
-                                            {isSpectating ? (
-                                                <span className="flex items-center gap-1">
-                                                    <span className="w-1.5 h-1.5 rounded-full bg-purple-400 animate-pulse inline-block" />
-                                                    Live
-                                                </span>
-                                            ) : (
-                                                <span>Spectate</span>
-                                            )}
-                                        </button>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            <select
+                                                value={directorMode}
+                                                onChange={async e => {
+                                                    const next = e.target.value as 'auto' | 'leader' | 'action' | 'manual'
+                                                    setDirectorMode(next)
+                                                    if (isSpectating) {
+                                                        try {
+                                                            await fetch(`/api/server/spectate/mode?director_mode=${encodeURIComponent(next)}&camera_mode=mix`, { method: 'POST' })
+                                                        } catch { /* ignore */ }
+                                                    }
+                                                }}
+                                                title="Spectator camera director mode"
+                                                className="bg-white/5 border border-white/10 rounded-xl px-2.5 py-2 text-[10px] font-black uppercase tracking-wider text-white/70 outline-none focus:border-purple-400 cursor-pointer"
+                                            >
+                                                <option value="auto" className="bg-[#121212]">Auto Cam</option>
+                                                <option value="leader" className="bg-[#121212]">Leader</option>
+                                                <option value="action" className="bg-[#121212]">Action</option>
+                                                <option value="manual" className="bg-[#121212]">Manual</option>
+                                            </select>
+                                            <button
+                                                onClick={() => toggleSpectate(selectedGroup.id)}
+                                                disabled={spectatorLoading}
+                                                title={isSpectating ? 'Stop Spectating (Monitor 2)' : 'Watch on Monitor 2'}
+                                                className={`px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                                                    isSpectating
+                                                        ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30 hover:bg-purple-500/30'
+                                                        : 'bg-white/5 hover:bg-purple-500/10 text-white/40 hover:text-purple-400 border border-transparent'
+                                                }`}
+                                            >
+                                                <Eye size={14} />
+                                                {isSpectating ? (
+                                                    <span className="flex items-center gap-1">
+                                                        <span className="w-1.5 h-1.5 rounded-full bg-purple-400 animate-pulse inline-block" />
+                                                        Live
+                                                    </span>
+                                                ) : (
+                                                    <span>Spectate</span>
+                                                )}
+                                            </button>
+                                        </div>
                                     )
                                 })()}
                                 <button onClick={() => deleteGroup(selectedGroup.id)}
@@ -1851,7 +1879,51 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            {/* Session Timing: Freeplay + Session Timer */}
+                            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-3 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label className="flex items-center gap-1.5 text-[9px] uppercase font-black text-white/55 tracking-widest">
+                                        <Clock size={10} /> Session Timing
+                                    </label>
+                                    <button
+                                        type="button"
+                                        onClick={() => updateGroup(selectedGroup.id, { freeplay: !selectedGroup.freeplay })}
+                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.freeplay
+                                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 shadow-lg shadow-amber-500/10'
+                                                : 'bg-white/5 text-white/50 border-white/10 hover:border-white/25 hover:text-white'
+                                            }`}
+                                    >
+                                        <Zap size={10} /> {selectedGroup.freeplay ? '∞ Freeplay ON' : 'Freeplay'}
+                                    </button>
+                                </div>
+                                {!selectedGroup.freeplay ? (
+                                    <div className="flex flex-wrap items-center gap-3">
+                                        <SmartNumberInput min={1} max={480} value={selectedGroup.session_duration_min ?? 30} placeholder="30"
+                                            onChange={(val: number) => updateGroup(selectedGroup.id, { session_duration_min: val || 30 })}
+                                            className="w-20 bg-black/40 border border-white/10 rounded-lg px-2.5 py-1 text-xs font-bold outline-none focus:border-ridge-brand text-center" />
+                                        <span className="text-[10px] text-white/40 font-bold uppercase">minutes per session</span>
+                                        <div className="flex items-center gap-1.5 ml-auto">
+                                            <button type="button" onClick={() => updateGroup(selectedGroup.id, { session_duration_min: (selectedGroup.session_duration_min || 30) + 5 })}
+                                                className="bg-white/5 hover:bg-ridge-brand/20 hover:text-ridge-brand text-[10px] font-black uppercase text-white/50 px-2 py-1 rounded transition-colors">
+                                                +5m
+                                            </button>
+                                            <button type="button" onClick={() => updateGroup(selectedGroup.id, { session_duration_min: (selectedGroup.session_duration_min || 30) + 15 })}
+                                                className="bg-white/5 hover:bg-ridge-brand/20 hover:text-ridge-brand text-[10px] font-black uppercase text-white/50 px-2 py-1 rounded transition-colors">
+                                                +15m
+                                            </button>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <p className="text-[10px] text-amber-300/80 font-bold uppercase tracking-widest">
+                                        Freeplay active — 2-hour open practice (runs until stopped)
+                                    </p>
+                                )}
+                            </div>
+
+                            <div
+                                aria-disabled={Boolean(selectedGroup.freeplay)}
+                                className={`grid grid-cols-1 sm:grid-cols-3 gap-3 transition-all ${selectedGroup.freeplay ? 'opacity-35 grayscale-[45%] pointer-events-none select-none' : ''}`}
+                            >
                                 {/* Practice Card */}
                                 <div className={`flex flex-col p-3 rounded-xl border transition-colors ${selectedGroup.practice_enabled ? 'border-ridge-brand bg-ridge-brand/5' : 'border-white/10 bg-white/5 opacity-50'}`}>
                                     <label className="flex items-center gap-2 cursor-pointer mb-2">
@@ -2018,7 +2090,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                     </div>
                                                     {selectedGroup.mode === 'multiplayer' && selectedGroup.ai_count > 0 && (
                                                         <p className="text-[10px] text-white/40">
-                                                            AssettoServer multiplayer AI spawns as spline AI in Practice/Trackday sessions (Practice is auto-enabled).
+                                                            Multiplayer AI bots run in Practice/Trackday sessions (Practice is enabled automatically).
                                                         </p>
                                                     )}
                                                 </div>
@@ -2152,7 +2224,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                     </div>
 
                                                     <p className="text-[10px] text-white/40">
-                                                        Large car pools automatically sample up to 12 random unique models per launch to keep SRP &amp; rig VRAM smooth.
+                                                        Up to 12 random cars are picked per session from larger presets.
                                                     </p>
                                                 </div>
                                                 {aiOverlay}
@@ -2168,7 +2240,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 <span>No Hesi / Overtake Points HUD</span>
                                             </div>
                                             <p className="text-[10px] text-white/40 mt-0.5">
-                                                Live near-miss, close-call &amp; combo points overlay pushed automatically via AssettoServer
+                                                Live near-miss, close-call &amp; combo points HUD on all rigs
                                             </p>
                                         </div>
                                         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2209,42 +2281,6 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     </div>
                                 )
                             })()}
-
-                            {/* Session Timer + Freeplay */}
-                            <div className="pt-3 border-t border-white/5">
-                                <div className="flex items-center justify-between mb-2">
-                                    <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest"><Clock size={9} /> Session Timer</label>
-                                    <button
-                                        onClick={() => updateGroup(selectedGroup.id, { freeplay: !selectedGroup.freeplay })}
-                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.freeplay
-                                                ? 'bg-amber-500/20 text-amber-400 border-amber-500/50 shadow-lg shadow-amber-500/10'
-                                                : 'bg-white/5 text-white/40 border-white/10 hover:border-white/20'
-                                            }`}
-                                    >
-                                        <Zap size={10} /> {selectedGroup.freeplay ? '∞ Freeplay ON' : 'Freeplay'}
-                                    </button>
-                                </div>
-                                {!selectedGroup.freeplay ? (
-                                    <div className="flex items-center gap-3">
-                                        <SmartNumberInput min={1} max={480} value={selectedGroup.session_duration_min ?? 30} placeholder="30"
-                                            onChange={(val: number) => updateGroup(selectedGroup.id, { session_duration_min: val || 30 })}
-                                            className="w-24 bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
-                                        <span className="text-[10px] text-white/40 font-bold uppercase">minutes per session</span>
-                                        <div className="flex items-center gap-1.5 ml-auto">
-                                            <button onClick={() => updateGroup(selectedGroup.id, { session_duration_min: (selectedGroup.session_duration_min || 30) + 5 })}
-                                                className="bg-white/5 hover:bg-ridge-brand/20 hover:text-ridge-brand text-[10px] font-black uppercase text-white/50 px-2 py-1 rounded transition-colors">
-                                                +5m
-                                            </button>
-                                            <button onClick={() => updateGroup(selectedGroup.id, { session_duration_min: (selectedGroup.session_duration_min || 30) + 15 })}
-                                                className="bg-white/5 hover:bg-ridge-brand/20 hover:text-ridge-brand text-[10px] font-black uppercase text-white/50 px-2 py-1 rounded transition-colors">
-                                                +15m
-                                            </button>
-                                        </div>
-                                    </div>
-                                ) : (
-                                    <p className="text-[10px] text-amber-400/60 font-bold uppercase tracking-widest">No time limit — session runs until manually stopped</p>
-                                )}
-                            </div>
                         </div>
 
 

@@ -38,6 +38,8 @@ def create_router(state: AppState) -> APIRouter:
         top_all_time = [
             e.model_dump() for e in state.leaderboard_db.get_session_best_all(limit=10)
         ]
+        overtake_today = state.leaderboard_db.get_overtake_today(limit=10)
+        overtake_all_time = state.leaderboard_db.get_overtake_all_time(limit=10)
 
         active_rigs = [r for r in all_rigs if r.get("status") == "racing"]
         idle_rigs = [r for r in all_rigs if r.get("status") == "idle"]
@@ -67,6 +69,8 @@ def create_router(state: AppState) -> APIRouter:
             "active_session": all_sessions[0] if all_sessions else None,
             "top_10_today": top_today,
             "top_10_all_time": top_all_time,
+            "overtake_today": overtake_today,
+            "overtake_all_time": overtake_all_time,
             "health": {
                 "heartbeats_ok": heartbeats_ok,
                 "telemetry_ok": telemetry_ok,

@@ -155,12 +155,114 @@ def create_router(state: AppState) -> APIRouter:
         state.clear_active_session(session_id=sid)
         return {"status": "success"}
 
+    @router.post("/leaderboard/overtake")
+    async def record_overtake_score(payload: dict[str, object]) -> dict[str, object]:
+        """Ingest live No Hesi / overtake score updates from rigs or tests."""
+        driver_name = str(payload.get("driver_name") or "").strip()
+        if driver_name.lower() == "spectator":
+            return {"status": "ignored", "reason": "spectator"}
+
+        rig_id = str(payload.get("rig_id") or "").strip()
+        if not rig_id and driver_name:
+            for r in state.get_rigs():
+                r_dn = str(r.get("driver_name") or "").strip()
+                r_id = str(r.get("rig_id") or "").strip()
+                if r_dn == driver_name or r_id == driver_name:
+                    rig_id = r_id
+                    break
+        if not rig_id:
+            rig_id = driver_name or "UNKNOWN"
+
+        rig_obj = state.get_rig(rig_id)
+        group_id = str(payload.get("group_id") or (rig_obj.get("group_id") if rig_obj else "") or "")
+        group = state.get_group(group_id) if group_id else None
+        resolved_driver = driver_name or str((rig_obj or {}).get("driver_name") or rig_id)
+        session_id = str(
+            payload.get("session_id")
+            or (rig_obj or {}).get("current_session_id")
+            or state.get_latest_session_id()
+            or group_id
+            or "live"
+        )
+        score = max(0, int(float(str(payload.get("score") or 0))))
+        best_score = max(score, int(float(str(payload.get("best_score") or 0))))
+        combo = max(1.0, float(str(payload.get("combo") or 1.0)))
+        overtakes = max(0, int(float(str(payload.get("overtakes") or 0))))
+        near_misses = max(0, int(float(str(payload.get("near_misses") or 0))))
+        track = str(payload.get("track") or (group.track if group else "") or "")
+        car = str(payload.get("car") or (rig_obj or {}).get("selected_car") or "")
+        group_name = str(payload.get("group_name") or (group.name if group else "") or "")
+
+        live = state.update_live_overtake(
+            rig_id,
+            driver_name=resolved_driver,
+            group_id=group_id or None,
+            session_id=session_id,
+            score=score,
+            best_score=best_score,
+            combo=combo,
+            overtakes=overtakes,
+            near_misses=near_misses,
+            track=track or None,
+            car=car or None,
+            source=str(payload.get("source") or "lua"),
+        )
+        if int(live["best_score"]) > 0:  # type: ignore[arg-type]
+            state.leaderboard_db.upsert_overtake_score(
+                rig_id=rig_id,
+                session_id=session_id,
+                score=int(live["best_score"]),  # type: ignore[arg-type]
+                driver_name=resolved_driver,
+                driver_uuid=str((rig_obj or {}).get("driver_uuid") or "") or None,
+                car=car or None,
+                track=track or None,
+                group_name=group_name or None,
+                best_combo=combo,
+                overtakes=overtakes,
+                near_misses=near_misses,
+            )
+        return {"status": "success", "entry": live}
+
+    @router.get("/leaderboard/overtake")
+    async def get_overtake_leaderboard(
+        view: str = Query("all"),
+        track: str | None = Query(None),
+        session_id: str | None = Query(None),
+        limit: int = Query(50),
+    ) -> list[dict[str, object]]:
+        """Return No Hesi / overtake leaderboard entries for today, all-time, or a session."""
+        if view == "today":
+            return state.leaderboard_db.get_overtake_today(track=track, limit=limit)
+        if view == "session":
+            return state.leaderboard_db.get_overtake_session(session_id=session_id, limit=limit)
+        return state.leaderboard_db.get_overtake_all_time(track=track, limit=limit)
+
+    @router.delete("/leaderboard/overtake")
+    async def clear_overtake_leaderboard() -> dict[str, str]:
+        """Clear all stored and live No Hesi overtake scores."""
+        state.leaderboard_db.clear_overtake_scores()
+        state.clear_live_overtakes()
+        return {"status": "success"}
+
+    @router.delete("/leaderboard/overtake/{record_id}")
+    async def delete_overtake_entry(record_id: int) -> dict[str, str]:
+        """Delete a single No Hesi overtake record by ID."""
+        if state.leaderboard_db.delete_overtake_record(record_id):
+            return {"status": "success"}
+        return {"status": "error", "message": "Record not found"}
+
     @router.get("/lobby")
     async def get_lobby() -> dict[str, object]:
-        """Public feed for TV displays — includes active sessions, today's best, and all-time records."""
+        """Public feed for TV displays — includes live track positions, sessions, No Hesi points, and records."""
         top_10_all_time = state.leaderboard_db.get_session_best_all(limit=10)
         top_10_today = state.leaderboard_db.get_today_best(limit=10)
         hall_of_fame = state.leaderboard_db.get_hall_of_fame(limit=10)
+        overtake_all_time = state.leaderboard_db.get_overtake_all_time(limit=10)
+        overtake_today = state.leaderboard_db.get_overtake_today(limit=10)
+        live_overtakes = state.get_all_live_overtakes()
+
+        def _is_spectator_name(name: object) -> bool:
+            return str(name or "").strip().lower() == "spectator"
 
         active_rigs = [
             {
@@ -171,15 +273,26 @@ def create_router(state: AppState) -> APIRouter:
                 "telemetry": r.get("telemetry"),
             }
             for r in state.get_rigs()
-            if r.get("status") == "racing"
+            if r.get("status") == "racing" and not _is_spectator_name(r.get("driver_name"))
         ]
+
+        # Collect live world positions from active multiplayer UDP bridges (if attached)
+        udp_positions_by_group: dict[str, list[dict[str, object]]] = {}
+        ac_mgr = getattr(state, "ac_server_manager", None)
+        if ac_mgr is not None and hasattr(ac_mgr, "_servers"):
+            for gid, srv in getattr(ac_mgr, "_servers", {}).items():
+                bridge = getattr(srv, "udp_bridge", None)
+                if bridge is not None and hasattr(bridge, "get_human_positions"):
+                    try:
+                        udp_positions_by_group[str(gid)] = list(bridge.get_human_positions())
+                    except Exception:
+                        pass
 
         # Multi-session standings builder
         all_state_sessions = state.get_all_sessions()
         state_sids = [str(s["session_id"]) for s in all_state_sessions if s.get("session_id")]
         db_sids = state.leaderboard_db.get_recent_session_ids(limit=5)
-        
-        # Combine unique session IDs preserving order (state active sessions first, then recent DB sessions)
+
         seen_sids: set[str] = set()
         ordered_sids: list[str] = []
         for sid in state_sids + db_sids:
@@ -187,11 +300,98 @@ def create_router(state: AppState) -> APIRouter:
                 seen_sids.add(sid)
                 ordered_sids.append(sid)
 
+        def _enrich_driver(
+            drv: dict[str, object],
+            color_index: int,
+            group_id: str | None,
+            sid: str,
+            db_ot_map: dict[str, dict[str, object]],
+        ) -> dict[str, object]:
+            rid = str(drv.get("rig_id") or "")
+            d_name = str(drv.get("driver_name") or "").strip()
+            rig_obj = state.get_rig(rid) if rid else None
+            telem = (rig_obj or {}).get("telemetry") if isinstance((rig_obj or {}).get("telemetry"), dict) else {}
+
+            world_pos = None
+            speed_kph = None
+            norm_pos = None
+            if group_id and group_id in udp_positions_by_group:
+                for p in udp_positions_by_group[group_id]:
+                    p_name = str(p.get("driver_name") or "").strip()
+                    if p_name and (p_name == d_name or p_name == rid):
+                        world_pos = p.get("world_pos")
+                        speed_kph = p.get("speed_kph")
+                        norm_pos = p.get("normalized_pos")
+                        break
+            if world_pos is None and isinstance(telem, dict):
+                if isinstance(telem.get("world_pos"), list) and len(telem["world_pos"]) >= 3:
+                    world_pos = telem["world_pos"]
+                if telem.get("normalized_pos") is not None:
+                    norm_pos = telem.get("normalized_pos")
+                vel = telem.get("velocity")
+                if isinstance(vel, list) and vel:
+                    try:
+                        speed_kph = round(float(vel[0]), 1)
+                    except (ValueError, TypeError):
+                        pass
+
+            live_ot = live_overtakes.get(rid)
+            db_ot = db_ot_map.get(rid)
+            ot_score = int(live_ot.get("score", 0) or 0) if live_ot and (not live_ot.get("session_id") or live_ot.get("session_id") == sid) else 0
+            ot_best = max(
+                int(live_ot.get("best_score", 0) or 0) if live_ot and (not live_ot.get("session_id") or live_ot.get("session_id") == sid) else 0,
+                int(db_ot.get("score", 0) or 0) if db_ot else 0,
+            )
+            ot_combo = max(
+                float(live_ot.get("combo", 1.0) or 1.0) if live_ot and (not live_ot.get("session_id") or live_ot.get("session_id") == sid) else 1.0,
+                float(db_ot.get("best_combo", 1.0) or 1.0) if db_ot else 1.0,
+            )
+            ot_passes = max(
+                int(live_ot.get("overtakes", 0) or 0) if live_ot and (not live_ot.get("session_id") or live_ot.get("session_id") == sid) else 0,
+                int(db_ot.get("overtakes", 0) or 0) if db_ot else 0,
+            )
+            ot_near = max(
+                int(live_ot.get("near_misses", 0) or 0) if live_ot and (not live_ot.get("session_id") or live_ot.get("session_id") == sid) else 0,
+                int(db_ot.get("near_misses", 0) or 0) if db_ot else 0,
+            )
+
+            return {
+                **drv,
+                "color_index": color_index,
+                "world_pos": world_pos,
+                "speed_kph": speed_kph,
+                "normalized_pos": norm_pos,
+                "overtake_score": ot_score,
+                "overtake_best": ot_best,
+                "overtake_combo": round(ot_combo, 1),
+                "overtakes": ot_passes,
+                "near_misses": ot_near,
+            }
+
         sessions_data: list[dict[str, object]] = []
         for sid in ordered_sids:
             s_info = next((s for s in all_state_sessions if s.get("session_id") == sid), None)
             standings = state.leaderboard_db.get_session_standings(sid)
-            
+            group_id = str(s_info.get("group_id") or "") if s_info else ""
+            group_obj = state.get_group(group_id) if group_id else None
+            if not group_obj and s_info and s_info.get("group_name"):
+                for g in state.get_groups():
+                    if g.name == s_info.get("group_name"):
+                        group_obj = g
+                        group_id = g.id
+                        break
+
+            db_ot_rows = state.leaderboard_db.get_overtake_session(session_id=sid, limit=50)
+            db_ot_map = {str(row.get("rig_id") or ""): row for row in db_ot_rows}
+            overtake_enabled = bool(getattr(group_obj, "overtake_enabled", False)) if group_obj else bool(db_ot_rows)
+            ai_mode = str(getattr(group_obj, "ai_mode", "race") or "race") if group_obj else "race"
+            track_layout = (
+                str(s_info.get("track_layout") or "")
+                if s_info and s_info.get("track_layout")
+                else str(getattr(group_obj, "track_layout", "") or "")
+            )
+
+            raw_drivers: list[dict[str, object]] = []
             if standings:
                 standings["status"] = s_info.get("status", "finished") if s_info else "finished"
                 if s_info:
@@ -200,15 +400,19 @@ def create_router(state: AppState) -> APIRouter:
                     if not standings.get("track") and s_info.get("track"):
                         standings["track"] = s_info.get("track")
 
-                    # Merge any participating rigs that have not yet set a valid lap
                     existing_rids = {str(d.get("rig_id")) for d in standings.get("drivers", [])}
-                    session_rig_ids = s_info.get("rig_ids", [])
-                    unranked_drivers = []
-                    for rid in session_rig_ids:
+                    raw_drivers = [
+                        dict(d)
+                        for d in standings.get("drivers", [])
+                        if not _is_spectator_name(d.get("driver_name"))
+                    ]
+                    for rid in s_info.get("rig_ids", []):
                         if str(rid) not in existing_rids:
                             rig_obj = state.get_rig(str(rid))
-                            unranked_drivers.append({
-                                "position": len(standings.get("drivers", [])) + len(unranked_drivers) + 1,
+                            if rig_obj and _is_spectator_name(rig_obj.get("driver_name")):
+                                continue
+                            raw_drivers.append({
+                                "position": len(raw_drivers) + 1,
                                 "driver_name": rig_obj.get("driver_name") if rig_obj else None,
                                 "rig_id": str(rid),
                                 "car": rig_obj.get("selected_car") if rig_obj else None,
@@ -220,16 +424,35 @@ def create_router(state: AppState) -> APIRouter:
                                 "last_lap_time_ms": None,
                                 "timestamp": None,
                             })
-                    if unranked_drivers:
-                        standings["drivers"] = list(standings.get("drivers", [])) + unranked_drivers
-
+                else:
+                    raw_drivers = [
+                        dict(d)
+                        for d in standings.get("drivers", [])
+                        if not _is_spectator_name(d.get("driver_name"))
+                    ]
+                enriched = [
+                    _enrich_driver(d, idx, group_id or None, sid, db_ot_map)
+                    for idx, d in enumerate(raw_drivers)
+                ]
+                if overtake_enabled:
+                    enriched.sort(
+                        key=lambda d: (
+                            int(d.get("overtake_best", 0) or 0),
+                            int(d.get("overtake_score", 0) or 0),
+                        ),
+                        reverse=True,
+                    )
+                standings["drivers"] = enriched
+                standings["track_layout"] = track_layout or None
+                standings["overtake_enabled"] = overtake_enabled
+                standings["ai_mode"] = ai_mode
                 sessions_data.append(standings)
             elif s_info:
-                # Active session with 0 completed laps yet — show participating rigs awaiting laps
-                drivers_placeholder = []
                 for idx, rid in enumerate(s_info.get("rig_ids", [])):
                     rig_obj = state.get_rig(str(rid))
-                    drivers_placeholder.append({
+                    if rig_obj and _is_spectator_name(rig_obj.get("driver_name")):
+                        continue
+                    raw_drivers.append({
                         "position": idx + 1,
                         "driver_name": rig_obj.get("driver_name") if rig_obj else None,
                         "rig_id": str(rid),
@@ -242,13 +465,28 @@ def create_router(state: AppState) -> APIRouter:
                         "last_lap_time_ms": None,
                         "timestamp": None,
                     })
+                enriched = [
+                    _enrich_driver(d, idx, group_id or None, sid, db_ot_map)
+                    for idx, d in enumerate(raw_drivers)
+                ]
+                if overtake_enabled:
+                    enriched.sort(
+                        key=lambda d: (
+                            int(d.get("overtake_best", 0) or 0),
+                            int(d.get("overtake_score", 0) or 0),
+                        ),
+                        reverse=True,
+                    )
                 sessions_data.append({
                     "session_id": sid,
                     "track": s_info.get("track"),
+                    "track_layout": track_layout or None,
                     "group_name": s_info.get("group_name"),
                     "started_at": s_info.get("started_at"),
                     "status": s_info.get("status", "racing"),
-                    "drivers": drivers_placeholder,
+                    "overtake_enabled": overtake_enabled,
+                    "ai_mode": ai_mode,
+                    "drivers": enriched,
                 })
 
         def format_entries(entries: list[LeaderboardEntry]) -> list[dict[str, object]]:
@@ -269,6 +507,13 @@ def create_router(state: AppState) -> APIRouter:
             "top_10_all_time": format_entries(top_10_all_time),
             "top_10_today": format_entries(top_10_today),
             "hall_of_fame": hall_of_fame,
+            "overtake_all_time": overtake_all_time,
+            "overtake_today": overtake_today,
+            "overtake_session_best": (
+                state.leaderboard_db.get_overtake_session(session_id=ordered_sids[0], limit=10)
+                if ordered_sids
+                else []
+            ),
             "active_rigs": active_rigs,
             "total_rigs": len(state.get_rigs()),
             "server_status": state.server_status,

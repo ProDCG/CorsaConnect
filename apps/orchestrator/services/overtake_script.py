@@ -63,6 +63,7 @@ local HUD_STYLE = "__HUD_STYLE__"
 local SHOW_LEADERBOARD = __SHOW_LEADERBOARD__
 local PENALTIES_ENABLED = __PENALTIES_ENABLED__
 local SESSION_ID = "__SESSION_ID__"
+local REPORT_URL = "__REPORT_URL__"
 local COMBO_DURATION = 8.0
 local SLOW_GRACE_TIME = 3.0
 local PASS_COOLDOWN = 2.5
@@ -121,6 +122,9 @@ local lbBroadcastTimer = 0.0
 local lbLastSentScore = -1
 local lbLastSentPB = -1
 local lbLastSentCombo10 = -1
+local reportTimer = 0.0
+local reportLastScore = -1
+local reportLastPB = -1
 
 do
     if ac and ac.OnlineEvent and ac.StructItem then
@@ -183,6 +187,61 @@ local function formatTimer(seconds)
     return string.format("%02d:%02d", mins, secs)
 end
 
+local function jsonEscape(str)
+    local s = tostring(str or "")
+    s = string.gsub(s, "\\", "\\\\")
+    s = string.gsub(s, '"', '\\"')
+    s = string.gsub(s, "\r", "")
+    s = string.gsub(s, "\n", " ")
+    return s
+end
+
+local function isSpectatorName(name)
+    if type(name) ~= "string" then
+        return false
+    end
+    return string.lower(name) == "spectator"
+end
+
+local function reportScoreToOrchestrator(force)
+    if REPORT_URL == "" or not web or not web.post then
+        return
+    end
+    local selfName = ""
+    if ac and ac.getDriverName then
+        local okN, resN = pcall(ac.getDriverName, 0)
+        if okN and type(resN) == "string" then
+            selfName = resN
+        end
+    end
+    if isSpectatorName(selfName) then
+        return
+    end
+    local curScore = math.max(0, math.floor(score))
+    local curPB = math.max(0, math.floor(pb))
+    local changed = (curScore ~= reportLastScore) or (curPB ~= reportLastPB)
+    if not force and not (changed and reportTimer >= 2.0) and not (curScore > 0 and reportTimer >= 5.0) then
+        return
+    end
+    if curScore == 0 and curPB == 0 and not force then
+        return
+    end
+    reportTimer = 0.0
+    reportLastScore = curScore
+    reportLastPB = curPB
+    local body = string.format(
+        '{"driver_name":"%s","score":%d,"best_score":%d,"combo":%.2f,"overtakes":%d,"near_misses":%d,"session_id":"%s"}',
+        jsonEscape(selfName),
+        curScore,
+        curPB,
+        combo,
+        overtakeCount,
+        nearMissCount,
+        jsonEscape(SESSION_ID)
+    )
+    pcall(web.post, REPORT_URL, { ["Content-Type"] = "application/json" }, body, function() end)
+end
+
 local function broadcastScore(force)
     if not lbEvent then
         return
@@ -240,6 +299,7 @@ local function bankScoreAndReset(endReasonText, endColor)
     overtakeCount = 0
     nearMissCount = 0
     broadcastScore(true)
+    reportScoreToOrchestrator(true)
 end
 
 local function isAiOrTrafficName(name)
@@ -247,7 +307,7 @@ local function isAiOrTrafficName(name)
         return false
     end
     local lower = string.lower(name)
-    if string.find(lower, "^ai driver") or string.find(lower, "^traffic car") then
+    if lower == "spectator" or string.find(lower, "^ai driver") or string.find(lower, "^traffic car") then
         return true
     end
     return false
@@ -386,6 +446,7 @@ local function updateInner(dt)
     end
     simTime = simTime + dt
     lbBroadcastTimer = lbBroadcastTimer + dt
+    reportTimer = reportTimer + dt
 
     -- Advance visual timers and popups even while waiting between events
     if pitGrace > 0 then
@@ -446,6 +507,13 @@ local function updateInner(dt)
     lastSessionType = curSessType
     if sim.isReplayActive or sim.isInMainMenu or sim.isPaused then
         return
+    end
+    -- Skip scoring on the ghost Spectator client
+    if ac.getDriverName then
+        local okSelf, selfName = pcall(ac.getDriverName, 0)
+        if okSelf and isSpectatorName(selfName) then
+            return
+        end
     end
 
     -- Pit / spawn protection
@@ -548,6 +616,7 @@ local function updateInner(dt)
 
     -- Periodic leaderboard sync
     broadcastScore(false)
+    reportScoreToOrchestrator(false)
 
     -- Overtake / near-miss detection across all other cars
     local pPos = player.position
@@ -1012,6 +1081,12 @@ local function drawUIInner()
     if sim.isReplayActive or sim.isInMainMenu then
         return
     end
+    if ac.getDriverName then
+        local okSelf, selfName = pcall(ac.getDriverName, 0)
+        if okSelf and isSpectatorName(selfName) then
+            return
+        end
+    end
 
     local screenW = nil
     if ac.getUI then
@@ -1080,6 +1155,7 @@ def render_overtake_lua(
     style: str = "nohesi",
     penalties_enabled: bool = False,
     session_id: str = "",
+    report_url: str = "",
 ) -> str:
     """Render the self-hosted CSP online Lua overtake/near-miss script."""
     clamped_speed = max(30, min(200, int(min_speed_kph)))
@@ -1087,6 +1163,7 @@ def render_overtake_lua(
     if not cleaned_title:
         cleaned_title = "CORSA OVERTAKE"
     cleaned_session = re.sub(r"[^a-zA-Z0-9_-]+", "", str(session_id or ""))[:24]
+    cleaned_report_url = re.sub(r'["\\\r\n]+', "", str(report_url or "")).strip()
     norm_style = normalize_hud_style(style)
     palette = _STYLE_PALETTES[norm_style]
     return (
@@ -1097,6 +1174,7 @@ def render_overtake_lua(
         .replace("__SHOW_LEADERBOARD__", "true" if show_leaderboard else "false")
         .replace("__PENALTIES_ENABLED__", "true" if penalties_enabled else "false")
         .replace("__SESSION_ID__", cleaned_session)
+        .replace("__REPORT_URL__", cleaned_report_url)
         .replace("__THEME_CARD_BG__", palette["cardBg"])
         .replace("__THEME_BORDER__", palette["border"])
         .replace("__THEME_TOP_ACCENT__", palette["topAccent"])

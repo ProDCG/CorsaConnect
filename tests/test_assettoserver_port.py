@@ -1044,10 +1044,12 @@ class TestDiscordDeduplication(unittest.TestCase):
             class _APIRouter:
                 def __init__(self, *_args: object, **_kwargs: object) -> None:
                     self.routes: dict[str, object] = {}
+                    self.method_routes: dict[tuple[str, str], object] = {}
 
                 def post(self, path: str, *_args: object, **_kwargs: object) -> object:
                     def decorator(fn: object) -> object:
                         self.routes[path] = fn
+                        self.method_routes[("POST", path)] = fn
                         return fn
 
                     return decorator
@@ -1055,6 +1057,15 @@ class TestDiscordDeduplication(unittest.TestCase):
                 def get(self, path: str, *_args: object, **_kwargs: object) -> object:
                     def decorator(fn: object) -> object:
                         self.routes[path] = fn
+                        self.method_routes[("GET", path)] = fn
+                        return fn
+
+                    return decorator
+
+                def delete(self, path: str, *_args: object, **_kwargs: object) -> object:
+                    def decorator(fn: object) -> object:
+                        self.routes[path] = fn
+                        self.method_routes[("DELETE", path)] = fn
                         return fn
 
                     return decorator
@@ -1817,6 +1828,7 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                             "type",
                             "ui",
                             "vec2",
+                            "web",
                         }
                         used_globals = set(
                             _re.findall(r"(?:GETTABUP|SETTABUP)[^\n]*;\s*_ENV\s+\"([^\"]+)\"", proc.stdout)
@@ -1828,8 +1840,20 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                             msg=f"style={style} lb={show_lb} pen={penalties_on} unexpected globals: {sorted(unexpected)}",
                         )
 
+        reported_lua = render_overtake_lua(
+            style="nohesi",
+            show_leaderboard=True,
+            penalties_enabled=False,
+            session_id="cafebabe",
+            report_url="http://192.168.108.100:8000/api/leaderboard/overtake",
+        )
+        self.assertIn('REPORT_URL = "http://192.168.108.100:8000/api/leaderboard/overtake"', reported_lua)
+        self.assertIn("isSpectatorName", reported_lua)
+        self.assertIn('"spectator"', reported_lua)
+
         default_lua = render_overtake_lua()
         self.assertIn('SESSION_ID = ""', default_lua)
+        self.assertIn('REPORT_URL = ""', default_lua)
         self.assertNotIn("ac.storage", default_lua)
         self.assertEqual(len(distinct_mults), 3)
 
@@ -2029,6 +2053,7 @@ print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afte
             allow_wrong_way=True,
             disable_rain_physics=True,
             overtake_script_url="http://192.168.1.10:8000/api/server/scripts/overtake.lua",
+            director_script_url="http://192.168.1.10:8000/api/server/scripts/director_auto_mix.lua",
             hide_label_car_ids=[8, 6, 7, 6],
         )
         self.assertIn("[EXTRA_RULES]\nALLOW_WRONG_WAY=1\nDISABLE_RAIN_PHYSICS=1", both)
@@ -2037,6 +2062,19 @@ print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afte
             "[SCRIPT_1]\nSCRIPT = 'http://192.168.1.10:8000/api/server/scripts/overtake.lua'\nREQUIRED = 0",
             both,
         )
+        self.assertIn(
+            "[SCRIPT_2]\nSCRIPT = 'http://192.168.1.10:8000/api/server/scripts/director_auto_mix.lua'\nREQUIRED = 0",
+            both,
+        )
+
+        director_only = ACServerManager._render_csp_extra_options(
+            director_script_url="http://192.168.1.10:8000/api/server/scripts/director_auto_mix.lua",
+        )
+        self.assertIn(
+            "[SCRIPT_1]\nSCRIPT = 'http://192.168.1.10:8000/api/server/scripts/director_auto_mix.lua'\nREQUIRED = 0",
+            director_only,
+        )
+        self.assertNotIn("[SCRIPT_2]", director_only)
 
     def test_start_server_writes_overtake_script_and_preview(self) -> None:
         from unittest.mock import patch
@@ -2129,10 +2167,15 @@ print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afte
                 csp_opts,
             )
             self.assertIsNotNone(m1, msg=f"Unexpected csp_extra_options.ini:\n{csp_opts}")
+            self.assertIn(
+                "[SCRIPT_2]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/director_auto_mix.lua'\nREQUIRED = 0",
+                csp_opts,
+            )
             extra_yml = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
             self.assertIn("MinimumCSPVersion: 1937", extra_yml)
             self.assertIn("EnableClientMessages: true", extra_yml)
             self.assertIn("[SCRIPT_1]", str(preview["csp_extra_options"]))
+            self.assertIn("[SCRIPT_2]", str(preview["csp_extra_options"]))
 
             # Custom style + leaderboard disabled + penalties enabled emits variant URL with new session ID
             group.penalties_enabled = True
@@ -2157,14 +2200,20 @@ print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afte
                 csp_ridge,
             )
             self.assertIsNotNone(m2, msg=f"Unexpected csp_extra_options.ini:\n{csp_ridge}")
+            self.assertIn(
+                "[SCRIPT_2]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/director_auto_mix.lua'\nREQUIRED = 0",
+                csp_ridge,
+            )
             assert m1 is not None and m2 is not None
             self.assertNotEqual(m1.group(1), m2.group(1))
             group.penalties_enabled = False
 
-            # Disabling overtake_enabled removes [SCRIPT_1] and EnableClientMessages
+            # Disabling overtake_enabled removes overtake script & EnableClientMessages while keeping director as [SCRIPT_1]
             with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
                 "apps.orchestrator.services.acserver.time.sleep"
-            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False), patch(
+                "shared.utils.get_local_ip", return_value="192.168.108.100"
+            ):
                 res_off = manager.start_server(
                     group_id="grp-ov",
                     group_name="Highway",
@@ -2173,7 +2222,13 @@ print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afte
                     overtake_enabled=False,
                 )
             self.assertEqual(res_off["status"], "success")
-            self.assertFalse((work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").exists())
+            csp_off = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
+            self.assertNotIn("overtake_", csp_off)
+            self.assertIn(
+                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/director_auto_mix.lua'\nREQUIRED = 0",
+                csp_off,
+            )
+            self.assertNotIn("[SCRIPT_2]", csp_off)
             extra_yml_off = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
             self.assertNotIn("EnableClientMessages", extra_yml_off)
 
@@ -3025,6 +3080,544 @@ class TestSlotAllocationAndRainFx(unittest.TestCase):
             self.assertEqual(res_stop["status"], "success")
             self.assertEqual(res_stop_all["status"], "success")
             self.assertEqual(calls, [mock_start, mock_stop, mock_stop_all])
+
+
+class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
+    def test_freeplay_and_all_sessions_off_use_two_hour_practice(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = ACServerManager(state=MagicMock(), ac_server_path=None)
+            cfg_dir = Path(tmpdir) / "cfg"
+            cfg_dir.mkdir(parents=True)
+
+            # 1) Explicit freeplay=True on AssettoServer -> 120-min Practice + INFINITE=1
+            res_fp = mgr._write_server_cfg(
+                config_dir=str(cfg_dir),
+                name="FreeplayTest",
+                track="monza",
+                cars=["car_a"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=10,
+                practice_time=5,
+                qualy_time=10,
+                max_clients=8,
+                weather="15",
+                practice_enabled=False,
+                qualy_enabled=True,
+                race_enabled=True,
+                is_assettoserver=True,
+                freeplay=True,
+            )
+            assert res_fp is not None
+            fp_text = res_fp
+            self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=120\nIS_OPEN=1\nINFINITE=1", fp_text)
+            self.assertNotIn("[QUALIFY]", fp_text)
+            self.assertNotIn("[RACE]", fp_text)
+
+            # 2) All sessions off on Kunos -> 120-min Practice (no INFINITE)
+            res_all_off = mgr._write_server_cfg(
+                config_dir=str(cfg_dir),
+                name="AllOffTest",
+                track="monza",
+                cars=["car_a"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=10,
+                practice_time=5,
+                qualy_time=10,
+                max_clients=8,
+                weather="15",
+                practice_enabled=False,
+                qualy_enabled=False,
+                race_enabled=False,
+                is_assettoserver=False,
+                freeplay=False,
+            )
+            assert res_all_off is not None
+            all_off_text = res_all_off
+            self.assertIn("[PRACTICE]\nNAME=Practice\nTIME=120\nIS_OPEN=1", all_off_text)
+            self.assertNotIn("INFINITE=1", all_off_text)
+            self.assertNotIn("[QUALIFY]", all_off_text)
+            self.assertNotIn("[RACE]", all_off_text)
+
+            # 3) Normal traffic mode without freeplay preserves TIME=90 when practice_time=0
+            res_tr = mgr._write_server_cfg(
+                config_dir=str(cfg_dir),
+                name="TrafficTest",
+                track="monza",
+                cars=["car_a"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=10,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=8,
+                weather="15",
+                practice_enabled=True,
+                qualy_enabled=False,
+                race_enabled=False,
+                ai_mode="traffic",
+                is_assettoserver=True,
+                freeplay=False,
+            )
+            assert res_tr is not None
+            self.assertIn("TIME=90", res_tr)
+
+            # 4) Offline solo generate_race_ini(freeplay=True) writes 120-min Freeplay session
+            stubs = TestDiscordDeduplication._ensure_framework_modules()
+            with patch.dict(sys.modules, stubs):
+                from apps.sled.launcher import generate_race_ini
+
+                cfg = MagicMock()
+                cfg.rig_id = "SR1"
+                cfg.default_car = "car_a"
+                cfg.local_ac_folder = tmpdir
+                cfg.orchestrator_ip = "127.0.0.1"
+                with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                    ini_path = generate_race_ini(
+                        cfg,
+                        {
+                            "use_server": False,
+                            "track": "monza",
+                            "car": "car_a",
+                            "freeplay": True,
+                            "race_laps": 10,
+                            "race_time": 5,
+                        },
+                    )
+                assert ini_path is not None
+                solo_ini = Path(ini_path).read_text(encoding="utf-8")
+                self.assertIn("NAME=Freeplay", solo_ini)
+                self.assertIn("TYPE=1", solo_ini)
+                self.assertIn("DURATION_MINUTES=120", solo_ini)
+                self.assertIn("SPAWN_SET=PIT", solo_ini)
+
+    def test_storage_cleanup_orchestrator_rig_and_stale_server_content(self) -> None:
+        from shared.cleanup import cleanup_orchestrator_storage, cleanup_rig_storage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            # Orchestrator cleanup: removes orphaned server dir, active results/*.bak, rotated logs, trims crash log
+            servers_dir = root / "data" / "servers"
+            active_dir = servers_dir / "active-grp"
+            orphan_dir = servers_dir / "old-grp"
+            (active_dir / "results").mkdir(parents=True)
+            (active_dir / "results" / "old_session.json").write_text("{}", encoding="utf-8")
+            (active_dir / "cfg").mkdir(parents=True)
+            (active_dir / "cfg" / "server_cfg.ini").write_text("[SERVER]\n", encoding="utf-8")
+            (active_dir / "cfg" / "server_cfg.ini.bak").write_text("bak", encoding="utf-8")
+            (orphan_dir / "cfg").mkdir(parents=True)
+            (orphan_dir / "cfg" / "server_cfg.ini").write_text("stale", encoding="utf-8")
+            (root / "logs").mkdir(parents=True)
+            (root / "logs" / "ridge.log").write_text("current", encoding="utf-8")
+            (root / "logs" / "ridge.log.1").write_text("old1", encoding="utf-8")
+            (root / "ridge_crash.log").write_bytes(b"X" * (600 * 1024))
+
+            summary_orch = cleanup_orchestrator_storage(
+                repo_root=root,
+                active_group_ids={"active-grp"},
+                servers_dir=servers_dir,
+            )
+            self.assertEqual(summary_orch["orphaned_servers_removed"], 1)
+            self.assertFalse(orphan_dir.exists())
+            self.assertTrue((active_dir / "cfg" / "server_cfg.ini").is_file())
+            self.assertFalse((active_dir / "cfg" / "server_cfg.ini.bak").exists())
+            self.assertFalse((active_dir / "results" / "old_session.json").exists())
+            self.assertTrue((root / "logs" / "ridge.log").is_file())
+            self.assertFalse((root / "logs" / "ridge.log.1").exists())
+            self.assertLessEqual((root / "ridge_crash.log").stat().st_size, 32 * 1024)
+
+            # Rig cleanup: prunes AC logs/out/replay temp/cr & cfg/*.bak, preserves cfg/*.ini & extension/ & saved replays
+            rig_root = root / "rig_repo"
+            (rig_root / "data" / "servers" / "stray").mkdir(parents=True)
+            ac_docs = root / "ac_docs"
+            (ac_docs / "logs").mkdir(parents=True)
+            (ac_docs / "logs" / "log.txt").write_text("log", encoding="utf-8")
+            (ac_docs / "logs" / "crash.dmp").write_bytes(b"dmp")
+            (ac_docs / "out").mkdir(parents=True)
+            (ac_docs / "out" / "race_out.json").write_text("{}", encoding="utf-8")
+            (ac_docs / "replay" / "temp").mkdir(parents=True)
+            (ac_docs / "replay" / "temp" / "AC_temp.acreplay").write_bytes(b"tmp")
+            (ac_docs / "replay" / "cr").write_bytes(b"cr")
+            (ac_docs / "replay" / "saved_keep.acreplay").write_bytes(b"keep")
+            (ac_docs / "cfg" / "extension").mkdir(parents=True)
+            (ac_docs / "cfg" / "race.ini").write_text("[RACE]\n", encoding="utf-8")
+            (ac_docs / "cfg" / "video.ini").write_text("[VIDEO]\n", encoding="utf-8")
+            (ac_docs / "cfg" / "race.ini.bak").write_text("bak", encoding="utf-8")
+            (ac_docs / "cfg" / "controls.tmp").write_text("tmp", encoding="utf-8")
+            (ac_docs / "cfg" / "extension" / "rain_fx.ini").write_text("[BASIC]\nENABLED=1\n", encoding="utf-8")
+
+            cleanup_rig_storage(repo_root=rig_root, ac_docs_dir=ac_docs)
+            self.assertFalse((rig_root / "data" / "servers").exists())
+            self.assertFalse((ac_docs / "logs" / "log.txt").exists())
+            self.assertFalse((ac_docs / "logs" / "crash.dmp").exists())
+            self.assertFalse((ac_docs / "out" / "race_out.json").exists())
+            self.assertFalse((ac_docs / "replay" / "temp" / "AC_temp.acreplay").exists())
+            self.assertFalse((ac_docs / "replay" / "cr").exists())
+            self.assertFalse((ac_docs / "cfg" / "race.ini.bak").exists())
+            self.assertFalse((ac_docs / "cfg" / "controls.tmp").exists())
+            self.assertTrue((ac_docs / "replay" / "saved_keep.acreplay").is_file())
+            self.assertTrue((ac_docs / "cfg" / "race.ini").is_file())
+            self.assertTrue((ac_docs / "cfg" / "video.ini").is_file())
+            self.assertTrue((ac_docs / "cfg" / "extension" / "rain_fx.ini").is_file())
+
+            # _sync_server_content prunes stale cars/tracks from previous launch
+            ac_master = root / "ac_master"
+            for cid in ("new_car", "old_car"):
+                (ac_master / "content" / "cars" / cid / "data").mkdir(parents=True)
+            for tid in ("monza", "spa"):
+                (ac_master / "content" / "tracks" / tid / "data").mkdir(parents=True)
+                (ac_master / "content" / "tracks" / tid / "data" / "surfaces.ini").write_text(
+                    "[SURFACE_0]\nKEY=ROAD\n", encoding="utf-8"
+                )
+            state = MagicMock()
+            state.settings.content_folder = str(ac_master)
+            mgr = ACServerManager(state=state, ac_server_path=None)
+            srv_dir = root / "srv"
+            (srv_dir / "content" / "cars" / "old_car").mkdir(parents=True)
+            (srv_dir / "content" / "tracks" / "spa").mkdir(parents=True)
+            mgr._sync_server_content(str(srv_dir), ["new_car"], "monza", enable_csp=False)
+            self.assertTrue((srv_dir / "content" / "cars" / "new_car").is_dir())
+            self.assertFalse((srv_dir / "content" / "cars" / "old_car").exists())
+            self.assertTrue((srv_dir / "content" / "tracks" / "monza").is_dir())
+            self.assertFalse((srv_dir / "content" / "tracks" / "spa").exists())
+
+    def test_overtake_leaderboard_db_and_wins_hall_of_fame(self) -> None:
+        import sys
+        import time
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.orchestrator.services.leaderboard_db import LeaderboardDB
+            from shared.models import LeaderboardEntry
+
+            db = LeaderboardDB(Path(tmpdir) / "test.db")
+            now = time.time()
+
+            # Driver A wins 2 sessions; Driver B finishes P2 in 4 sessions -> A must rank above B
+            for sid in ("s1", "s2"):
+                db.upsert_session_best(
+                    LeaderboardEntry(rig_id="SR1", driver_name="Alice", car="car_a", track="monza", lap=2, lap_time_ms=100_000, session_id=sid, timestamp=now)
+                )
+                db.upsert_session_best(
+                    LeaderboardEntry(rig_id="SR2", driver_name="Bob", car="car_a", track="monza", lap=2, lap_time_ms=102_000, session_id=sid, timestamp=now)
+                )
+            for sid in ("s3", "s4"):
+                db.upsert_session_best(
+                    LeaderboardEntry(rig_id="SR3", driver_name="Carol", car="car_a", track="spa", lap=2, lap_time_ms=130_000, session_id=sid, timestamp=now)
+                )
+                db.upsert_session_best(
+                    LeaderboardEntry(rig_id="SR2", driver_name="Bob", car="car_a", track="spa", lap=2, lap_time_ms=132_000, session_id=sid, timestamp=now)
+                )
+
+            hof = db.get_hall_of_fame(limit=5)
+            self.assertEqual(hof[0]["wins"], 2)
+            self.assertEqual(hof[0]["fastest_laps"], 2)
+            self.assertEqual(hof[1]["wins"], 2)
+            self.assertEqual(hof[2]["driver"], "Bob")
+            self.assertEqual(hof[2]["wins"], 0)
+            self.assertEqual(hof[2]["sessions_raced"], 4)
+
+            # Overtake score persistence: upsert keeps MAX, today vs all-time filter works
+            yesterday = now - 2 * 86400
+            db.upsert_overtake_score("SR1", "ot-old", 50_000, driver_name="Alice", car="m4", track="srp", best_combo=8.5, overtakes=24, near_misses=12, timestamp=yesterday)
+            db.upsert_overtake_score("SR1", "ot-now", 12_000, driver_name="Alice", car="m4", track="srp", best_combo=3.2, overtakes=9, near_misses=4, timestamp=now)
+            db.upsert_overtake_score("SR1", "ot-now", 5_000, driver_name="Alice", car="m4", track="srp", best_combo=1.5, overtakes=2, near_misses=1, timestamp=now)
+            db.upsert_overtake_score("SR2", "ot-now", 28_500, driver_name="Bob", car="gt3", track="srp", best_combo=6.4, overtakes=18, near_misses=9, timestamp=now)
+
+            all_time = db.get_overtake_all_time(limit=10)
+            today = db.get_overtake_today(limit=10)
+            sess = db.get_overtake_session("ot-now", limit=10)
+            self.assertEqual([r["score"] for r in all_time], [50_000, 28_500, 12_000])
+            self.assertEqual([r["score"] for r in today], [28_500, 12_000])
+            self.assertEqual([r["score"] for r in sess], [28_500, 12_000])
+
+            # Delete single & clear all
+            rec_id = int(today[0]["id"])  # type: ignore[arg-type]
+            self.assertTrue(db.delete_overtake_record(rec_id))
+            self.assertEqual(len(db.get_overtake_today()), 1)
+            db.clear_overtake_scores()
+            self.assertEqual(db.get_overtake_all_time(), [])
+
+    def test_udp_car_update_map_info_and_server_overtake_fallback(self) -> None:
+        import asyncio
+        import struct
+        import sys
+        from unittest.mock import patch
+        from apps.orchestrator.services.udp_plugin import (
+            ACSP_CAR_UPDATE,
+            ACSP_NEW_CONNECTION,
+            ACServerUDPBridge,
+            encode_utf32_string,
+        )
+
+        def _make_conn(car_id: int, name: str, model: str = "m4") -> bytes:
+            model_b = model.encode("utf-8")
+            skin_b = b"default"
+            return (
+                bytes([ACSP_NEW_CONNECTION])
+                + encode_utf32_string(name)
+                + encode_utf32_string(f"guid-{car_id}")
+                + bytes([car_id, len(model_b)])
+                + model_b
+                + bytes([len(skin_b)])
+                + skin_b
+            )
+
+        def _pack_car_update(car_id: int, px: float, py: float, pz: float, vx: float, vy: float, vz: float, gear_raw: int, rpm: int, norm: float) -> bytes:
+            return struct.pack("<BBffffffBHf", ACSP_CAR_UPDATE, car_id, px, py, pz, vx, vy, vz, gear_raw, rpm, norm)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stubs = TestDiscordDeduplication._ensure_framework_modules()
+            with patch.dict(sys.modules, stubs):
+                from apps.orchestrator.routers.settings import create_router as create_settings_router
+                from apps.orchestrator.state import AppState
+
+                state = AppState(data_dir=tmpdir)
+                grp = state.create_group(name="Highway", mode="multiplayer")
+                state.upsert_rig("SR1", {"ip": "192.168.1.101", "driver_name": "Alex", "selected_car": "m4"})
+                state.add_rig_to_group(grp.id, "SR1")
+
+                bridge = ACServerUDPBridge(
+                    group_id=grp.id,
+                    group_name="Highway",
+                    track="shuto_revival_project_beta",
+                    track_layout=None,
+                    weather="15",
+                    server_plugin_port=12000,
+                    listen_port=12001,
+                    state=state,
+                    ai_car_ids={2},
+                    async_notifications=False,
+                    overtake_enabled=True,
+                    session_id="ot-sess-1",
+                )
+                bridge.handle_packet(_make_conn(0, "Alex"))
+                bridge.handle_packet(_make_conn(1, "Spectator"))
+                bridge.handle_packet(_make_conn(2, "Traffic Car 1"))
+
+                # Traffic car ahead then passed closely (lat=2.0m, fwd=-2.0m) at high speed (55 m/s = 198 km/h)
+                bridge.handle_packet(_pack_car_update(2, 2.0, 0.0, 20.0, 0.0, 0.0, 20.0, 4, 4200, 0.25))
+                bridge.handle_packet(_pack_car_update(1, 5.0, 0.0, 5.0, 0.0, 0.0, 30.0, 4, 5000, 0.20))
+                res = bridge.handle_packet(_pack_car_update(0, 0.0, 0.0, 22.0, 0.0, 0.0, 55.0, 5, 7100, 0.26))
+                assert res is not None
+                self.assertEqual(res["type"], "ACSP_CAR_UPDATE")
+                self.assertEqual(res["gear"], 4)
+                self.assertEqual(res["rpm"], 7100)
+                self.assertAlmostEqual(float(res["speed_kph"]), 198.0, places=0)  # type: ignore[arg-type]
+
+                # Human positions exclude AI car 2 and Spectator car 1
+                humans = bridge.get_human_positions()
+                self.assertEqual([h["driver_name"] for h in humans], ["Alex"])
+                self.assertEqual(humans[0]["world_pos"], [0.0, 0.0, 22.0])
+
+                # Server-side overtake fallback recorded close pass into live state & SQLite
+                live_ot = state.get_live_overtake("SR1")
+                self.assertIsNotNone(live_ot)
+                assert live_ot is not None
+                self.assertGreater(int(live_ot["best_score"]), 0)  # type: ignore[arg-type]
+                self.assertEqual(live_ot["source"], "udp")
+                self.assertGreaterEqual(int(live_ot["near_misses"]), 1)  # type: ignore[arg-type]
+                db_rows = state.leaderboard_db.get_overtake_session("ot-sess-1")
+                self.assertEqual(len(db_rows), 1)
+                self.assertEqual(db_rows[0]["driver_name"], "Alex")
+
+                # GET /tracks/{track_id}/map-info parses data/map.ini
+                ac_root = Path(tmpdir) / "ac"
+                track_data = ac_root / "content" / "tracks" / "monza" / "data"
+                track_data.mkdir(parents=True)
+                (ac_root / "content" / "tracks" / "monza" / "map.png").write_bytes(b"png")
+                (track_data / "map.ini").write_text(
+                    "[PARAMETERS]\nWIDTH=1200\nHEIGHT=800\nX_OFFSET=600.5\nZ_OFFSET=-400.25\nSCALE_FACTOR=1.5\nMARGIN=20\n",
+                    encoding="utf-8",
+                )
+                state.settings.content_folder = str(ac_root)
+                settings_router = create_settings_router(state)
+                map_info_ep = settings_router.routes["/tracks/{track_id}/map-info"]
+                info = asyncio.run(map_info_ep("monza"))
+                self.assertTrue(info["has_map"])
+                self.assertTrue(info["has_map_ini"])
+                self.assertEqual(info["width"], 1200.0)
+                self.assertEqual(info["height"], 800.0)
+                self.assertEqual(info["x_offset"], 600.5)
+                self.assertEqual(info["z_offset"], -400.25)
+                self.assertEqual(info["scale_factor"], 1.5)
+                self.assertEqual(info["margin"], 20.0)
+
+    def test_lobby_endpoint_mock_race_and_nohesi_payload(self) -> None:
+        import asyncio
+        import sys
+        import time
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stubs = TestDiscordDeduplication._ensure_framework_modules()
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+            with patch.dict(sys.modules, stubs):
+                from apps.orchestrator.routers.leaderboard import create_router as create_lb_router
+                from apps.orchestrator.state import AppState
+                from shared.models import LeaderboardEntry
+
+                state = AppState(data_dir=tmpdir)
+                grp_nh = state.create_group(name="No Hesi Night", mode="multiplayer")
+                grp_nh.track = "shuto_revival_project_beta"
+                grp_nh.overtake_enabled = True
+                grp_nh.ai_mode = "traffic"
+
+                state.upsert_rig("SR1", {"ip": "192.168.1.101", "driver_name": "Alex", "status": "racing", "selected_car": "bmw_m4", "telemetry": {"world_pos": [120.0, 2.0, -340.0], "velocity": [212.0, 0, 0], "normalized_pos": 0.42}})
+                state.upsert_rig("SR2", {"ip": "192.168.1.102", "driver_name": "Mason", "status": "racing", "selected_car": "porsche_911", "telemetry": {"world_pos": [210.0, 2.0, -300.0], "velocity": [196.0, 0, 0], "normalized_pos": 0.49}})
+                state.upsert_rig("SPEC", {"ip": "192.168.1.200", "driver_name": "Spectator", "status": "racing", "selected_car": "bmw_m4"})
+                state.add_rig_to_group(grp_nh.id, "SR1")
+                state.add_rig_to_group(grp_nh.id, "SR2")
+                state.add_rig_to_group(grp_nh.id, "SPEC")
+
+                state.start_race_session(
+                    track=grp_nh.track,
+                    group_name=grp_nh.name,
+                    group_id=grp_nh.id,
+                    rig_ids=["SR1", "SR2", "SPEC"],
+                    session_id="nh-1",
+                )
+                state.leaderboard_db.upsert_session_best(
+                    LeaderboardEntry(rig_id="SR1", driver_name="Alex", car="bmw_m4", track="monza", lap=3, lap_time_ms=108_450, session_id="race-prev", timestamp=time.time() - 3600)
+                )
+
+                router = create_lb_router(state)
+                post_ot = router.method_routes[("POST", "/leaderboard/overtake")]
+                get_ot = router.method_routes[("GET", "/leaderboard/overtake")]
+                get_lobby = router.method_routes[("GET", "/lobby")]
+
+                spec_res = asyncio.run(post_ot({"driver_name": "Spectator", "score": 999_999}))
+                self.assertEqual(spec_res["status"], "ignored")
+
+                asyncio.run(post_ot({"rig_id": "SR1", "driver_name": "Alex", "session_id": "nh-1", "score": 48_250, "best_score": 64_100, "combo": 8.4, "overtakes": 22, "near_misses": 14, "track": "shuto_revival_project_beta", "car": "bmw_m4"}))
+                asyncio.run(post_ot({"rig_id": "SR2", "driver_name": "Mason", "session_id": "nh-1", "score": 91_400, "best_score": 91_400, "combo": 11.2, "overtakes": 35, "near_misses": 19, "track": "shuto_revival_project_beta", "car": "porsche_911"}))
+
+                ot_rows = asyncio.run(get_ot(view="today", track="shuto_revival_project_beta", session_id=None, limit=10))
+                self.assertEqual([r["driver_name"] for r in ot_rows], ["Mason", "Alex"])
+
+                lobby = asyncio.run(get_lobby())
+                self.assertEqual(len(lobby["active_rigs"]), 2)  # type: ignore[arg-type]
+                self.assertEqual(lobby["hall_of_fame"][0]["wins"], 1)  # type: ignore[index]
+                self.assertEqual(lobby["overtake_today"][0]["driver_name"], "Mason")  # type: ignore[index]
+                cur = lobby["current_session"]
+                assert isinstance(cur, dict)
+                self.assertTrue(cur["overtake_enabled"])
+                drivers = cur["drivers"]
+                assert isinstance(drivers, list)
+                self.assertEqual([d["driver_name"] for d in drivers], ["Mason", "Alex"])
+                self.assertEqual(drivers[0]["world_pos"], [210.0, 2.0, -300.0])
+                self.assertEqual(drivers[0]["overtake_best"], 91_400)
+                self.assertEqual(drivers[0]["color_index"], 1)
+                self.assertNotIn("Spectator", [d["driver_name"] for d in drivers])
+
+    def test_spectator_uses_server_car_and_director_lua_runtime(self) -> None:
+        import re as _re
+        import shutil
+        import subprocess
+        from unittest.mock import patch
+        from apps.orchestrator.services.director_script import render_director_lua
+        from apps.orchestrator.services.spectator import _generate_spectator_race_ini
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                ini_path = _generate_spectator_race_ini(
+                    server_ip="192.168.108.100",
+                    server_port=9600,
+                    server_http_port=8080,
+                    track="shuto_revival_project_beta",
+                    config_track="shibaura_pa",
+                    car="bmw_m4_gt3",
+                    sun_angle=48.0,
+                    server_name="Highway",
+                    use_csp_extended=True,
+                )
+            ini_text = Path(ini_path).read_text(encoding="utf-8")
+            self.assertIn("MODEL=bmw_m4_gt3", ini_text)
+            self.assertIn("REQUESTED_CAR=bmw_m4_gt3", ini_text)
+            self.assertNotIn("abarth500", ini_text)
+            self.assertIn("DRIVER_NAME=Spectator", ini_text)
+
+        lua_code = render_director_lua(director_mode="auto", camera_mode="mix", switch_interval_sec=5)
+        luac_bin = shutil.which("luac")
+        if luac_bin:
+            proc = subprocess.run([luac_bin, "-l", "-p", "-"], input=lua_code, text=True, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            allowed = {"ac", "ipairs", "math", "pcall", "rgbm", "script", "string", "table", "tonumber", "tostring", "type", "ui", "vec2"}
+            used = set(_re.findall(r"(?:GETTABUP|SETTABUP)[^\n]*;\s*_ENV\s+\"([^\"]+)\"", proc.stdout))
+            self.assertEqual(used - allowed, set(), msg=f"Unexpected globals in director lua: {sorted(used - allowed)}")
+
+        lua_bin = shutil.which("lua")
+        if not lua_bin:
+            self.skipTest("lua interpreter not installed")
+
+        def _run_case(self_driver: str) -> str:
+            harness = f"""
+local focused = {{}}
+local cams = {{}}
+local logs = {{}}
+function vec2(x, y) return {{ x = x or 0, y = y or 0 }} end
+function rgbm(r, g, b, mult) return {{ r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 }} end
+local function strict(t, label)
+    return setmetatable(t, {{ __index = function(_, k) error(label .. " missing " .. tostring(k)) end }})
+end
+local cars = {{
+    [0] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 120, isInPit = false, racePosition = 1, position = {{ x = 0, y = 0, z = 0 }}, gear = 3, driverName = "{self_driver}" }}, "car0"),
+    [1] = strict({{ isConnected = true, isAIControlled = true, speedKmh = 95, isInPit = false, racePosition = 2, position = {{ x = 5, y = 0, z = 5 }}, gear = 3, driverName = "Traffic Car 1" }}, "car1"),
+    [2] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 210, isInPit = false, racePosition = 1, position = {{ x = 10, y = 0, z = 10 }}, gear = 5, driverName = "Mason" }}, "car2"),
+    [3] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 195, isInPit = false, racePosition = 2, position = {{ x = 14, y = 0, z = 14 }}, gear = 4, driverName = "Alex" }}, "car3"),
+}}
+ac = {{
+    CameraMode = {{ Track = 1, Drivable = 2, OnBoardFree = 3 }},
+    getSim = function() return strict({{ carsCount = 4, isInMainMenu = false }}, "sim") end,
+    getCar = function(i) return cars[i] end,
+    getDriverName = function(i) return cars[i] and cars[i].driverName or "" end,
+    getUI = function() return {{ windowSize = {{ x = 1920, y = 1080 }} }} end,
+    focusCar = function(i) table.insert(focused, i) end,
+    setCurrentCamera = function(m) table.insert(cams, m) end,
+    log = function(msg) table.insert(logs, tostring(msg)) end,
+}}
+ui = {{
+    beginTransparentWindow = function() end,
+    endTransparentWindow = function() end,
+    drawRectFilled = function() end,
+    drawRect = function() end,
+    dwriteDrawText = function() end,
+    pushDWriteFont = function() return true end,
+    popDWriteFont = function() end,
+}}
+script = {{}}
+"""
+            runner = """
+for i = 1, 25 do
+    script.update(0.3)
+end
+script.drawUI()
+assert(#logs == 0, "Unexpected log errors: " .. table.concat(logs, "; "))
+local fStr = {}
+for _, v in ipairs(focused) do table.insert(fStr, tostring(v)) end
+print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
+"""
+            p = subprocess.run([lua_bin, "-"], input=harness + "\n" + lua_code + "\n" + runner, text=True, capture_output=True, check=False)
+            self.assertEqual(p.returncode, 0, msg=f"Lua error ({self_driver}):\n{p.stdout}\n{p.stderr}")
+            return p.stdout.strip()
+
+        # Regular rig must never switch focus or cameras
+        out_rig = _run_case("Mason")
+        self.assertEqual(out_rig, "FOCUSED= CAMS=0")
+
+        # Spectator focuses human cars (2 and 3) only, never AI traffic car 1
+        out_spec = _run_case("Spectator")
+        self.assertIn("2", out_spec)
+        self.assertIn("3", out_spec)
+        self.assertNotIn("1", out_spec.split("CAMS=")[0])
 
 
 if __name__ == "__main__":

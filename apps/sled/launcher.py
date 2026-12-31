@@ -432,13 +432,20 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
 
         # Sessions — only for offline (non-server) mode
         if not use_server:
-            # Single race session as SESSION_0 — matches CM's Quick Race format
-            race_type = 3 if race_laps > 0 else 2
+            is_freeplay = bool(params.get("freeplay", False))
+            if is_freeplay or (race_laps <= 0 and race_time <= 0):
+                # Open practice for 2 hours instead of AC's 5-minute default
+                race_type = 1
+                race_time = 120
+                race_laps = 0
+            else:
+                # Single race session as SESSION_0 — matches CM's Quick Race format
+                race_type = 3 if race_laps > 0 else 2
             lines.append(
                 f"\n[SESSION_0]\n"
-                f"NAME=Quick Race\n"
+                f"NAME={'Freeplay' if race_type == 1 else 'Quick Race'}\n"
                 f"DURATION_MINUTES={race_time}\n"
-                f"SPAWN_SET=START\n"
+                f"SPAWN_SET={'PIT' if race_type == 1 else 'START'}\n"
                 f"TYPE={race_type}\n"
                 f"LAPS={race_laps}\n"
                 f"STARTING_POSITION={total_cars}"

@@ -41,6 +41,17 @@ state.ridge_service = ridge_svc  # type: ignore[attr-defined]
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Manage startup and shutdown of background services."""
+    # Clean orphaned server folders, stale results, and rotated logs on startup
+    try:
+        from pathlib import Path
+        from shared.cleanup import cleanup_orchestrator_storage
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        active_group_ids = {g.id for g in state.get_groups()}
+        cleanup_orchestrator_storage(repo_root, active_group_ids=active_group_ids)
+    except Exception as exc:
+        logger.warning("Startup storage cleanup skipped: %s", exc)
+
     # Start UDP heartbeat listener
     transport = await start_heartbeat_listener(state)
 

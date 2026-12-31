@@ -109,7 +109,7 @@ def setup_logging(app_name: str, log_file: str, level: int = logging.INFO) -> No
     file_handler = RotatingFileHandler(
         str(log_path),
         maxBytes=2_097_152,
-        backupCount=1,
+        backupCount=0,
         encoding="utf-8",
     )
     file_handler.setFormatter(formatter)

@@ -18,9 +18,15 @@ from apps.orchestrator.services.acserver import (
     get_assettoserver_status,
     install_assettoserver,
 )
+from apps.orchestrator.services.director_script import (
+    normalize_camera_mode,
+    normalize_director_mode,
+    render_director_lua,
+)
 from apps.orchestrator.services.overtake_script import normalize_hud_style, render_overtake_lua
 from apps.orchestrator.services.spectator import SpectatorService
 from apps.orchestrator.state import AppState
+from shared.constants import UI_PORT
 
 logger = logging.getLogger("ridge.server")
 
@@ -60,6 +66,7 @@ class StartServerRequest(BaseModel):
     rain_grip_reduction: float | None = None
     dynamic_weather: bool | None = None
     weather_transition_sec: int | None = None
+    freeplay: bool | None = None
 
 
 class LiveWeatherRequest(BaseModel):
@@ -95,6 +102,7 @@ def create_router(state: AppState) -> APIRouter:
     """Create the server router bound to the given application state."""
     global _manager
     _manager = ACServerManager(state)
+    state.ac_server_manager = _manager
 
     @router.get("/status")
     async def get_server_status() -> dict[str, object]:
@@ -153,6 +161,7 @@ def create_router(state: AppState) -> APIRouter:
             rain_grip_reduction=req.rain_grip_reduction,
             dynamic_weather=req.dynamic_weather,
             weather_transition_sec=req.weather_transition_sec,
+            freeplay=req.freeplay,
         )
 
         if result.get("status") == "success":
@@ -243,6 +252,42 @@ def create_router(state: AppState) -> APIRouter:
 
         return result
 
+    @router.get("/scripts/director_{director_mode}_{camera_mode}.lua")
+    async def get_director_script_variant(
+        director_mode: str,
+        camera_mode: str,
+        interval: int = 15,
+    ) -> PlainTextResponse:
+        """Serve the self-hosted Ghost Spectator Auto-Director Lua script."""
+        d_mode = normalize_director_mode(director_mode)
+        c_mode = normalize_camera_mode(camera_mode)
+        return PlainTextResponse(
+            content=render_director_lua(
+                director_mode=d_mode,
+                camera_mode=c_mode,
+                switch_interval_sec=interval,
+            ),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/scripts/director.lua")
+    async def get_director_script(
+        mode: str = "auto",
+        cam: str = "mix",
+        interval: int = 15,
+    ) -> PlainTextResponse:
+        """Serve default Ghost Spectator Auto-Director Lua script."""
+        return PlainTextResponse(
+            content=render_director_lua(
+                director_mode=normalize_director_mode(mode),
+                camera_mode=normalize_camera_mode(cam),
+                switch_interval_sec=interval,
+            ),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @router.get("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}_s{session_id}.lua")
     async def get_overtake_script_variant_session(
         style: str,
@@ -260,6 +305,9 @@ def create_router(state: AppState) -> APIRouter:
             "Serving overtake HUD script (style=%s, lb=%s, penalties=%s, session=%s)",
             norm_style, show_lb, pen_on, session_id,
         )
+        from shared.utils import get_local_ip
+
+        report_url = f"http://{get_local_ip()}:{UI_PORT}/api/leaderboard/overtake"
         return PlainTextResponse(
             content=render_overtake_lua(
                 min_speed_kph=clamped,
@@ -267,6 +315,7 @@ def create_router(state: AppState) -> APIRouter:
                 style=norm_style,
                 penalties_enabled=pen_on,
                 session_id=session_id,
+                report_url=report_url,
             ),
             media_type="text/plain; charset=utf-8",
             headers={"Cache-Control": "no-store"},
@@ -400,7 +449,12 @@ def create_router(state: AppState) -> APIRouter:
         return _manager.get_group_telemetry(group_id)
 
     @router.post("/spectate/{group_id}")
-    async def spectate_group(group_id: str, monitor: int = 1) -> dict[str, object]:
+    async def spectate_group(
+        group_id: str,
+        monitor: int = 1,
+        director_mode: str = "auto",
+        camera_mode: str = "mix",
+    ) -> dict[str, object]:
         """Launch a spectator AC window on Monitor {monitor} for the given group's server."""
         assert _manager is not None
         server = _manager._servers.get(group_id)
@@ -413,19 +467,22 @@ def create_router(state: AppState) -> APIRouter:
 
         from shared.utils import get_local_ip  # noqa: F401 (kept for reference)
         # Use localhost — spectator runs on the same machine as the server.
-        # Connecting via LAN IP to yourself is often blocked by Windows firewall
-        # even when the same port accepts external connections just fine.
         server_ip = "127.0.0.1"
 
-        # Resolve car — use first car in pool
-        car = group.car_pool[0] if group.car_pool else "ks_ferrari_488_gt3"
+        # Resolve car — pick an active car actually loaded on the server so join never fails
+        if server.cars:
+            car = server.cars[0]
+        elif group.car_pool:
+            car = group.car_pool[0]
+        else:
+            car = "ks_ferrari_488_gt3"
 
         # Resolve AC path from settings
         ac_settings = state.settings
         ac_path = getattr(ac_settings, "ac_path", None) or r"C:\Program Files (x86)\Steam\steamapps\common\assettocorsa\acs.exe"
 
-        # Resolve track config
-        config_track = group.track_layout or ""
+        # Resolve track config (prefer active server layout)
+        config_track = server.track_layout or group.track_layout or ""
 
         # Resolve advertised CSP features if available
         conn_info = _manager.get_server_connection_info(group_id)
@@ -453,8 +510,18 @@ def create_router(state: AppState) -> APIRouter:
                 or bool(getattr(state.settings, "enable_csp", False))
             ),
             csp_features=csp_features,
+            director_mode=director_mode,
+            camera_mode=camera_mode,
         )
         return result
+
+    @router.post("/spectate/mode")
+    async def set_spectate_mode(
+        director_mode: str = "auto",
+        camera_mode: str = "mix",
+    ) -> dict[str, object]:
+        """Update Auto-Director mode / camera angle for a running spectator."""
+        return _spectator.set_director_mode(director_mode=director_mode, camera_mode=camera_mode)
 
     @router.post("/spectate/stop")
     async def stop_spectate() -> dict[str, object]:
