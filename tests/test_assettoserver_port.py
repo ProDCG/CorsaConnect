@@ -1868,8 +1868,10 @@ class TestOvertakeHudAndScript(unittest.TestCase):
             allow_wrong_way=True,
             disable_rain_physics=True,
             overtake_script_url="http://192.168.1.10:8000/api/server/scripts/overtake.lua",
+            hide_label_car_ids=[8, 6, 7, 6],
         )
         self.assertIn("[EXTRA_RULES]\nALLOW_WRONG_WAY=1\nDISABLE_RAIN_PHYSICS=1", both)
+        self.assertIn("[SPECIAL_CARS]\nHIDE_LABELS = 6, 7, 8", both)
         self.assertIn(
             "[SCRIPT_1]\nSCRIPT = 'http://192.168.1.10:8000/api/server/scripts/overtake.lua'\nREQUIRED = 0",
             both,
@@ -2474,6 +2476,10 @@ class TestSlotAllocationAndRainFx(unittest.TestCase):
             )
             # Human override car is still included so SR1 can join
             self.assertIn("abarth_500", [e.get("MODEL") for e in entries if e.get("AI") == "none"])
+            # Race bots keep nametags visible (no HIDE_LABELS section)
+            csp_opts_race_path = work_dir / "grp-ferrari" / "cfg" / "csp_extra_options.ini"
+            if csp_opts_race_path.exists():
+                self.assertNotIn("HIDE_LABELS", csp_opts_race_path.read_text(encoding="utf-8"))
 
     def test_multiplayer_launch_race_staggers_rig_dispatch(self) -> None:
         import asyncio
@@ -2814,6 +2820,10 @@ class TestSlotAllocationAndRainFx(unittest.TestCase):
 
             extra_cfg = (server_dir / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
             self.assertIn("SplineHeightOffsetMeters: 0.0", extra_cfg)
+
+            csp_opts = (server_dir / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
+            expected_labels = ", ".join(str(i) for i in range(1, 31))
+            self.assertIn(f"[SPECIAL_CARS]\nHIDE_LABELS = {expected_labels}", csp_opts)
 
     def test_server_router_runs_start_and_stop_off_event_loop(self) -> None:
         import asyncio

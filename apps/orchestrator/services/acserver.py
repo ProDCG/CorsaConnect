@@ -421,8 +421,9 @@ class ACServerManager:
         allow_wrong_way: bool = False,
         disable_rain_physics: bool = False,
         overtake_script_url: str | None = None,
+        hide_label_car_ids: list[int] | None = None,
     ) -> str:
-        """Render cfg/csp_extra_options.ini with optional rules and CSP online scripts."""
+        """Render cfg/csp_extra_options.ini with optional rules, special cars, and CSP online scripts."""
         blocks: list[str] = []
         extra_rules: list[str] = []
         if allow_wrong_way:
@@ -431,6 +432,10 @@ class ACServerManager:
             extra_rules.append("DISABLE_RAIN_PHYSICS=1")
         if extra_rules:
             blocks.append("[EXTRA_RULES]\n" + "\n".join(extra_rules))
+        if hide_label_car_ids:
+            clean_ids = sorted({int(i) for i in hide_label_car_ids if int(i) >= 0})
+            if clean_ids:
+                blocks.append("[SPECIAL_CARS]\nHIDE_LABELS = " + ", ".join(str(i) for i in clean_ids))
         if overtake_script_url:
             blocks.append(f"[SCRIPT_1]\nSCRIPT = '{overtake_script_url}'\nREQUIRED = 0")
         return ("\n\n".join(blocks) + "\n") if blocks else ""
@@ -838,6 +843,9 @@ class ACServerManager:
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
                 overtake_script_url=overtake_url,
+                hide_label_car_ids=(
+                    ai_car_ids if (is_assettoserver and eff_ai_mode == "traffic" and ai_car_ids) else None
+                ),
             )
             if csp_ext_content:
                 with open(csp_ext_path, "w", encoding="utf-8") as f:
@@ -1291,13 +1299,14 @@ class ACServerManager:
         )
 
         # Generate in-memory previews dynamically when configs haven't been created on disk yet
+        preview_ai_car_ids: list[int] = []
         if not entry_list:
             preview_cap = min(eff_ai_count, self.MAX_UNIQUE_AI_CAR_MODELS) if eff_ai_count > 0 else 0
             preview_traffic_pool = (
                 traffic_pool[:preview_cap] if (traffic_pool and preview_cap > 0) else (traffic_pool or None)
             )
             preview_ai_pool = cars[:preview_cap] if (cars and preview_cap > 0) else cars
-            entry_list, _ = self._render_entry_list(
+            entry_list, preview_ai_car_ids = self._render_entry_list(
                 group.rig_ids,
                 all_preview_cars,
                 eff_ai_count,
@@ -1390,6 +1399,11 @@ class ACServerManager:
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
                 overtake_script_url=overtake_url,
+                hide_label_car_ids=(
+                    preview_ai_car_ids
+                    if (is_assettoserver and ai_mode == "traffic" and preview_ai_car_ids)
+                    else None
+                ),
             )
 
         return {
