@@ -15,6 +15,11 @@ import {
     Zap,
     Volume2,
     QrCode,
+    Headphones,
+    Mic,
+    MicOff,
+    PhoneOff,
+    ExternalLink,
 } from 'lucide-react'
 import { useLiveStream } from '../../context/LiveStreamContext'
 import { Rig, Driver } from '../../types'
@@ -22,13 +27,31 @@ import { Rig, Driver } from '../../types'
 const VOICE_ROOMS = ['Room 1', 'Room 2', 'Room 3', 'Room 4', 'Room 5', 'Room 6']
 
 export const RightRigDrawer: React.FC = () => {
-    const { rigs, refresh } = useLiveStream()
+    const { rigs, adminComms, refresh } = useLiveStream()
     const [isOpen, setIsOpen] = useState<boolean>(true)
     const [selectedRigForDriver, setSelectedRigForDriver] = useState<Rig | null>(null)
     const [driversList, setDriversList] = useState<Driver[]>([])
     const [driverSearch, setDriverSearch] = useState<string>('')
     const [manualDriverName, setManualDriverName] = useState<string>('')
     const [isSubmitting, setIsSubmitting] = useState<boolean>(false)
+    const [commsRoom, setCommsRoom] = useState<string>('Room 1')
+    const [commsBusy, setCommsBusy] = useState<boolean>(false)
+    const [commsNotice, setCommsNotice] = useState<{
+        text: string
+        mumbleUrl?: string
+        downloadUrl?: string
+    } | null>(null)
+
+    const isRemoteBrowser =
+        typeof window !== 'undefined' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1'
+
+    useEffect(() => {
+        if (adminComms?.connected && adminComms.channel && !commsBusy) {
+            setCommsRoom(adminComms.channel)
+        }
+    }, [adminComms?.connected, adminComms?.channel, commsBusy])
 
     const fetchDrivers = async () => {
         try {
@@ -174,6 +197,92 @@ export const RightRigDrawer: React.FC = () => {
             console.error('Failed to assign voice room:', e)
         }
     }
+
+    const handleJoinComms = async (targetRoom: string = commsRoom) => {
+        setCommsBusy(true)
+        setCommsNotice(null)
+        try {
+            const res = await fetch('/api/mumble/admin/join', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ channel: targetRoom }),
+            })
+            const data = await res.json().catch(() => ({}))
+            if (data?.status === 'not_installed' || data?.status === 'server_offline' || data?.status === 'error') {
+                setCommsNotice({
+                    text: data.message || 'Unable to join voice comms.',
+                    mumbleUrl: data.mumble_url || adminComms?.mumble_url,
+                    downloadUrl: data.download_url || adminComms?.download_url,
+                })
+            }
+            refresh()
+        } catch (e) {
+            console.error('Failed to join voice comms:', e)
+            setCommsNotice({ text: 'Could not reach the voice service.' })
+        } finally {
+            setCommsBusy(false)
+        }
+    }
+
+    const handleSwitchCommsRoom = async (nextRoom: string) => {
+        setCommsRoom(nextRoom)
+        if (!adminComms?.connected && !adminComms?.connecting) {
+            return
+        }
+        setCommsBusy(true)
+        setCommsNotice(null)
+        try {
+            await fetch('/api/mumble/admin/channel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ channel: nextRoom }),
+            })
+            refresh()
+        } catch (e) {
+            console.error('Failed to switch voice room:', e)
+            setCommsNotice({ text: 'Could not switch voice rooms.' })
+        } finally {
+            setCommsBusy(false)
+        }
+    }
+
+    const handleToggleAdminMute = async () => {
+        const currentlyMuted = Boolean(adminComms?.is_server_muted || adminComms?.is_muted)
+        setCommsBusy(true)
+        try {
+            await fetch('/api/mumble/admin/mute', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ muted: !currentlyMuted }),
+            })
+            refresh()
+        } catch (e) {
+            console.error('Failed to toggle mic mute:', e)
+        } finally {
+            setCommsBusy(false)
+        }
+    }
+
+    const handleLeaveComms = async () => {
+        setCommsBusy(true)
+        setCommsNotice(null)
+        try {
+            await fetch('/api/mumble/admin/leave', {
+                method: 'POST',
+            })
+            refresh()
+        } catch (e) {
+            console.error('Failed to leave voice comms:', e)
+        } finally {
+            setCommsBusy(false)
+        }
+    }
+
+    const commsRooms = adminComms?.channels?.length ? adminComms.channels : VOICE_ROOMS
+    const roomCounts = adminComms?.room_counts || {}
+    const isAdminConnected = Boolean(adminComms?.connected)
+    const isAdminConnecting = Boolean(adminComms?.connecting)
+    const isAdminMuted = Boolean(adminComms?.is_server_muted || adminComms?.is_muted)
 
     const filteredDrivers = driversList.filter(d => {
         if (!driverSearch.trim()) return true
@@ -340,6 +449,182 @@ export const RightRigDrawer: React.FC = () => {
                                     </div>
                                 )
                             })
+                        )}
+                    </div>
+
+                    {/* Docked Admin Comms Control */}
+                    <div className="border-t border-white/10 bg-black/50 p-3 space-y-2 shrink-0">
+                        <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                                <Headphones
+                                    size={13}
+                                    className={
+                                        isAdminConnected
+                                            ? isAdminMuted
+                                                ? 'text-amber-400 shrink-0'
+                                                : 'text-emerald-400 shrink-0'
+                                            : isAdminConnecting
+                                            ? 'text-amber-400 shrink-0'
+                                            : 'text-indigo-400 shrink-0'
+                                    }
+                                />
+                                <span className="text-[10px] font-black uppercase tracking-wider text-white truncate">
+                                    Admin Comms
+                                </span>
+                            </div>
+
+                            {isAdminConnected ? (
+                                <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider whitespace-nowrap shrink-0 ${
+                                        isAdminMuted
+                                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                            : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                    }`}
+                                >
+                                    <span
+                                        className={`w-1.5 h-1.5 rounded-full ${
+                                            isAdminMuted ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'
+                                        }`}
+                                    />
+                                    {isAdminMuted ? 'MUTED' : 'LIVE'} · {adminComms?.channel || commsRoom}
+                                </span>
+                            ) : isAdminConnecting ? (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider bg-amber-500/15 text-amber-300 border border-amber-500/30 whitespace-nowrap shrink-0">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                                    Connecting
+                                </span>
+                            ) : (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-white/5 text-white/40 border border-white/10 whitespace-nowrap shrink-0">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-white/25" />
+                                    Offline
+                                </span>
+                            )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                            <select
+                                value={commsRoom}
+                                onChange={(e) => handleSwitchCommsRoom(e.target.value)}
+                                disabled={commsBusy}
+                                className="flex-1 min-w-0 bg-black/60 border border-white/10 hover:border-white/20 rounded-lg px-2 py-1.5 text-[11px] font-bold text-white outline-none cursor-pointer transition-colors"
+                                title="Select voice room"
+                            >
+                                <option value="Lobby" className="bg-[#121212] text-white">
+                                    Lobby{roomCounts['Lobby'] ? ` (${roomCounts['Lobby']})` : ''}
+                                </option>
+                                {commsRooms.map(room => (
+                                    <option key={room} value={room} className="bg-[#121212] text-white">
+                                        {room}{roomCounts[room] ? ` (${roomCounts[room]})` : ''}
+                                    </option>
+                                ))}
+                            </select>
+
+                            {isAdminConnected ? (
+                                <>
+                                    <button
+                                        onClick={handleToggleAdminMute}
+                                        disabled={commsBusy}
+                                        className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                                            isAdminMuted
+                                                ? 'bg-amber-500/20 border-amber-500/40 text-amber-300 hover:bg-amber-500/30'
+                                                : 'bg-white/5 border-white/10 text-emerald-300 hover:bg-white/10'
+                                        }`}
+                                        title={isAdminMuted ? 'Unmute microphone' : 'Mute microphone'}
+                                    >
+                                        {isAdminMuted ? <MicOff size={13} /> : <Mic size={13} />}
+                                    </button>
+                                    <button
+                                        onClick={handleLeaveComms}
+                                        disabled={commsBusy}
+                                        className="px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-colors shrink-0"
+                                        title="Leave voice comms"
+                                    >
+                                        <PhoneOff size={12} />
+                                        Leave
+                                    </button>
+                                </>
+                            ) : isAdminConnecting ? (
+                                <button
+                                    onClick={handleLeaveComms}
+                                    disabled={commsBusy}
+                                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-red-500/20 border border-white/15 hover:border-red-500/30 text-white/80 hover:text-red-300 text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-colors shrink-0"
+                                    title="Cancel voice connection"
+                                >
+                                    <PhoneOff size={12} />
+                                    Cancel
+                                </button>
+                            ) : (
+                                <button
+                                    onClick={() => handleJoinComms(commsRoom)}
+                                    disabled={commsBusy || (adminComms !== null && !adminComms.server_running)}
+                                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-white/10 disabled:text-white/30 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-colors shrink-0"
+                                    title="Join voice comms on the Admin PC"
+                                >
+                                    <Headphones size={12} />
+                                    Join
+                                </button>
+                            )}
+                        </div>
+
+                        {adminComms?.is_self_muted && !adminComms?.is_server_muted && (
+                            <div className="text-[10px] text-amber-300/90 px-1">
+                                Muted inside Mumble app
+                            </div>
+                        )}
+
+                        {adminComms && !adminComms.server_running && (
+                            <div className="text-[10px] text-amber-300/90 px-1">
+                                Voice server is offline
+                            </div>
+                        )}
+
+                        {commsNotice && (
+                            <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 p-2 text-[10px] text-amber-100 space-y-1.5">
+                                <div className="flex items-start justify-between gap-2">
+                                    <span className="leading-snug">{commsNotice.text}</span>
+                                    <button
+                                        onClick={() => setCommsNotice(null)}
+                                        className="text-amber-200/60 hover:text-white shrink-0"
+                                        title="Dismiss"
+                                    >
+                                        <X size={11} />
+                                    </button>
+                                </div>
+                                {(commsNotice.mumbleUrl || commsNotice.downloadUrl) && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {commsNotice.mumbleUrl && (
+                                            <a
+                                                href={commsNotice.mumbleUrl}
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white font-bold transition-colors"
+                                            >
+                                                <ExternalLink size={10} />
+                                                Open Mumble Link
+                                            </a>
+                                        )}
+                                        {commsNotice.downloadUrl && (
+                                            <a
+                                                href={commsNotice.downloadUrl}
+                                                target="_blank"
+                                                rel="noreferrer"
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white/90 font-bold transition-colors"
+                                            >
+                                                <ExternalLink size={10} />
+                                                Download Mumble
+                                            </a>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {isRemoteBrowser && adminComms?.mumble_url && !commsNotice && (
+                            <a
+                                href={adminComms.mumble_url}
+                                className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-indigo-200 px-1 transition-colors"
+                            >
+                                <ExternalLink size={10} />
+                                Open Mumble on this device
+                            </a>
                         )}
                     </div>
                 </aside>

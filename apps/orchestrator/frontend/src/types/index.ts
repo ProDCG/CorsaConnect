@@ -177,6 +177,29 @@ export interface Preset {
     car_pool: string[]
 }
 
+export interface AdminCommsStatus {
+    username: string
+    server_running: boolean
+    bot_connected: boolean
+    client_installed: boolean
+    client_running: boolean
+    connected: boolean
+    connecting: boolean
+    channel?: string | null
+    target_channel?: string | null
+    is_muted: boolean
+    is_server_muted: boolean
+    is_self_muted: boolean
+    is_deafened: boolean
+    host: string
+    port: number
+    mumble_url: string
+    local_mumble_url: string
+    channels: string[]
+    room_counts: Record<string, number>
+    download_url: string
+}
+
 export interface StreamSnapshot {
     timestamp: number
     server_status: 'online' | 'offline'
@@ -190,6 +213,7 @@ export interface StreamSnapshot {
     active_session: any
     top_10_today: LeaderboardEntry[]
     top_10_all_time: LeaderboardEntry[]
+    admin_comms?: AdminCommsStatus | null
     health: {
         heartbeats_ok: boolean
         telemetry_ok: boolean

@@ -4074,5 +4074,326 @@ print("OVERTAKE_POS_OK")
             self.assertIn("OVERTAKE_POS_OK", proc.stdout)
 
 
+class TestAdminMumbleComms(unittest.TestCase):
+    """Tests for shared Mumble client helpers, MumbleService admin comms, and routes."""
+
+    @staticmethod
+    def _make_fake_mumble():
+        class _FakeChannel:
+            def __init__(self, cid: int, name: str, parent: int = 0) -> None:
+                self.cid = cid
+                self.name = name
+                self.parent = parent
+                self.moves: list[int] = []
+
+            def get(self, key: str, default: object = None) -> object:
+                return getattr(self, key, default)
+
+            def move_in(self, session_id: int) -> None:
+                self.moves.append(session_id)
+                owner = self._users.get(session_id)
+                if owner is not None:
+                    owner.channel_id = self.cid
+
+        class _FakeUser:
+            def __init__(self, sid: int, name: str, channel_id: int = 0) -> None:
+                self.sid = sid
+                self.name = name
+                self.channel_id = channel_id
+                self.mute_flag = False
+                self.self_mute = False
+                self.deaf = False
+                self.self_deaf = False
+                self.mute_calls = 0
+                self.unmute_calls = 0
+
+            def get(self, key: str, default: object = None) -> object:
+                if key == "mute":
+                    return self.mute_flag
+                return getattr(self, key, default)
+
+            def mute(self) -> None:
+                self.mute_flag = True
+                self.mute_calls += 1
+
+            def unmute(self) -> None:
+                self.mute_flag = False
+                self.unmute_calls += 1
+
+        class _FakeMumble:
+            def __init__(self) -> None:
+                self.users: dict[int, _FakeUser] = {}
+                self.channels: dict[int, _FakeChannel] = {
+                    0: _FakeChannel(0, "Root", 0),
+                    1: _FakeChannel(1, "Ridge-Link", 0),
+                    2: _FakeChannel(2, "Room 1", 1),
+                    3: _FakeChannel(3, "Room 2", 1),
+                }
+                for ch in self.channels.values():
+                    ch._users = self.users
+
+            def add_user(self, sid: int, name: str, channel_id: int = 0) -> _FakeUser:
+                u = _FakeUser(sid, name, channel_id)
+                self.users[sid] = u
+                return u
+
+        return _FakeMumble()
+
+    def _make_service(self, tmpdir: str):
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401 — keep in sys.modules across patch.dict exit
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.mumble_service import MumbleService
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            svc = MumbleService(state)
+            return state, svc
+
+    def test_build_mumble_url_and_username_sanitization(self) -> None:
+        from shared.mumble_client import build_mumble_url, sanitize_mumble_username
+
+        self.assertEqual(sanitize_mumble_username("  @:/#  "), "Admin")
+        self.assertEqual(sanitize_mumble_username("Race@Control:1"), "RaceControl1")
+        self.assertEqual(
+            build_mumble_url("Admin", "127.0.0.1", 64738, "Room 1"),
+            "mumble://Admin@127.0.0.1:64738/Ridge-Link/Room%201",
+        )
+        self.assertEqual(
+            build_mumble_url("Admin", "192.168.108.100", 64738, "Ridge-Link"),
+            "mumble://Admin@192.168.108.100:64738/Ridge-Link",
+        )
+        self.assertEqual(
+            build_mumble_url("Race Control", "10.0.0.5", 64738, None),
+            "mumble://Race%20Control@10.0.0.5:64738",
+        )
+
+    def test_trust_mumble_server_cert_upserts_hosts(self) -> None:
+        import hashlib
+        import sqlite3
+        from unittest import mock
+        from shared.mumble_client import trust_mumble_server_cert
+
+        der_bytes_v1 = b"test-cert-v1"
+        der_bytes_v2 = b"test-cert-v2"
+
+        class _FakeSock:
+            def __init__(self, cert_bytes: bytes) -> None:
+                self._cert_bytes = cert_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def getpeercert(self, binary_form: bool = False):
+                return self._cert_bytes if binary_form else {}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "mumble.sqlite")
+            for cert_bytes in (der_bytes_v1, der_bytes_v2):
+                fake_ctx = mock.MagicMock()
+                fake_ctx.wrap_socket.return_value = _FakeSock(cert_bytes)
+                with mock.patch("shared.mumble_client.ssl.create_default_context", return_value=fake_ctx), \
+                     mock.patch("shared.mumble_client.socket.create_connection", return_value=_FakeSock(cert_bytes)):
+                    ok = trust_mumble_server_cert(
+                        "127.0.0.1",
+                        64738,
+                        extra_hosts=["192.168.108.100", "127.0.0.1"],
+                        db_path=db_path,
+                    )
+                    self.assertTrue(ok)
+
+            conn = sqlite3.connect(db_path)
+            rows = conn.execute("SELECT hostname, port, digest FROM cert ORDER BY hostname").fetchall()
+            conn.close()
+            expected_digest = hashlib.sha1(der_bytes_v2).hexdigest()
+            self.assertEqual(
+                rows,
+                [
+                    ("127.0.0.1", 64738, expected_digest),
+                    ("192.168.108.100", 64738, expected_digest),
+                ],
+            )
+
+    def test_join_when_client_missing_returns_not_installed(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state, svc = self._make_service(tmpdir)
+            svc._server_running = True
+            with mock.patch("apps.orchestrator.services.mumble_service.find_mumble_client", return_value=None), \
+                 mock.patch("apps.orchestrator.services.mumble_service.is_mumble_client_running", return_value=False), \
+                 mock.patch("apps.orchestrator.services.mumble_service.get_local_ip", return_value="192.168.108.100"):
+                resp = svc.join_admin_comms(channel="Room 2")
+
+            self.assertEqual(resp["status"], "not_installed")
+            self.assertIn("mumble://Admin@192.168.108.100:64738/Ridge-Link/Room%202", str(resp["mumble_url"]))
+            self.assertEqual(resp["download_url"], "https://www.mumble.info/downloads/")
+            self.assertEqual(state.get_mumble_assignments(), {})
+
+    def test_join_move_mute_leave_and_no_redundant_moves(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state, svc = self._make_service(tmpdir)
+            svc._server_running = True
+            svc._connected = True
+            fake_mumble = self._make_fake_mumble()
+            svc._mumble = fake_mumble
+            fake_mumble.add_user(10, "SR1", channel_id=2)
+            fake_mumble.add_user(11, "SR2", channel_id=2)
+
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+
+            with mock.patch("apps.orchestrator.services.mumble_service.find_mumble_client", return_value=r"C:\Mumble\mumble.exe"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.trust_mumble_server_cert", return_value=True) as trust_mock, \
+                 mock.patch("apps.orchestrator.services.mumble_service.subprocess.Popen", return_value=fake_proc) as popen_mock, \
+                 mock.patch("apps.orchestrator.services.mumble_service.is_mumble_client_running", return_value=True), \
+                 mock.patch("apps.orchestrator.services.mumble_service.get_local_ip", return_value="192.168.108.100"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.stop_mumble_client", return_value=True) as stop_mock:
+                # 1. Join launches client and queues placement without polluting rig assignments
+                resp = svc.join_admin_comms(channel="Room 2")
+                self.assertEqual(resp["status"], "launching")
+                trust_mock.assert_called_once()
+                popen_mock.assert_called_once_with(
+                    [r"C:\Mumble\mumble.exe", "mumble://Admin@127.0.0.1:64738/Ridge-Link/Room%202"]
+                )
+                self.assertTrue(svc._admin_move_pending)
+                self.assertEqual(state.get_mumble_assignments(), {})
+
+                # 2. Admin connects and pending placement moves Admin once into Room 2
+                admin_user = fake_mumble.add_user(99, "Admin", channel_id=0)
+                svc._apply_pending_assignments()
+                self.assertEqual(admin_user.channel_id, 3)
+                self.assertFalse(svc._admin_move_pending)
+                self.assertEqual(fake_mumble.channels[3].moves, [99])
+
+                # 3. Calling _move_user when already in Room 2 must NOT call move_in again
+                self.assertTrue(svc._move_user("Admin", "Room 2"))
+                self.assertEqual(fake_mumble.channels[3].moves, [99])
+
+                # 4. Switching rooms & joining while already connected must NOT respawn client
+                move_resp = svc.move_admin_comms("Room 1")
+                self.assertEqual(move_resp["status"], "success")
+                self.assertEqual(admin_user.channel_id, 2)
+                join_again = svc.join_admin_comms("Lobby")
+                self.assertEqual(join_again["status"], "connected")
+                self.assertEqual(admin_user.channel_id, 1)
+                self.assertEqual(popen_mock.call_count, 1)
+
+                # 5. Mute/unmute toggles user state and status payload
+                mute_resp = svc.set_admin_mute(True)
+                self.assertEqual(mute_resp["status"], "success")
+                self.assertTrue(mute_resp["admin_comms"]["is_muted"])
+                self.assertEqual(admin_user.mute_calls, 1)
+
+                unmute_resp = svc.set_admin_mute(False)
+                self.assertEqual(unmute_resp["status"], "success")
+                self.assertFalse(unmute_resp["admin_comms"]["is_muted"])
+                self.assertEqual(admin_user.unmute_calls, 1)
+
+                # Room counts exclude Admin and bot
+                counts = unmute_resp["admin_comms"]["room_counts"]
+                self.assertEqual(counts["Room 1"], 2)
+                self.assertEqual(counts["Lobby"], 0)
+
+                # 6. Leave stops client and clears state
+                fake_mumble.users.pop(99)
+                leave_resp = svc.leave_admin_comms()
+                self.assertEqual(leave_resp["status"], "disconnected")
+                stop_mock.assert_called_once_with(fake_proc)
+                self.assertIsNone(svc._admin_target_channel)
+                self.assertFalse(svc._admin_move_pending)
+
+    def test_mumble_admin_routes_and_stream_snapshot(self) -> None:
+        import asyncio
+        import json
+        import sys
+        import types
+        from unittest import mock
+
+        import shared.utils  # noqa: F401 — keep in sys.modules across patch.dict exit
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "starlette.responses" not in sys.modules:
+            starlette_mod = types.ModuleType("starlette")
+            starlette_resp = types.ModuleType("starlette.responses")
+
+            class _StreamingResponse:
+                def __init__(self, body_iterator, media_type: str = "", headers=None) -> None:
+                    self.body_iterator = body_iterator
+                    self.media_type = media_type
+                    self.headers = headers or {}
+
+            starlette_resp.StreamingResponse = _StreamingResponse  # type: ignore[attr-defined]
+            stubs["starlette"] = starlette_mod
+            stubs["starlette.responses"] = starlette_resp
+
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers import mumble as mumble_router_mod
+            from apps.orchestrator.routers import stream as stream_router_mod
+            from apps.orchestrator.services.mumble_service import MumbleService
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            svc = MumbleService(state)
+            svc._server_running = True
+            svc._connected = True
+            fake_mumble = self._make_fake_mumble()
+            fake_mumble.add_user(42, "Admin", channel_id=2)
+            svc._mumble = fake_mumble
+
+            with mock.patch("apps.orchestrator.services.mumble_service.find_mumble_client", return_value=r"C:\Mumble\mumble.exe"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.is_mumble_client_running", return_value=True), \
+                 mock.patch("apps.orchestrator.services.mumble_service.get_local_ip", return_value="192.168.108.100"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.stop_mumble_client", return_value=True):
+                m_router = mumble_router_mod.create_router(state, svc)
+                m_routes = m_router.method_routes
+
+                status_data = asyncio.run(m_routes[("GET", "/mumble/status")]())
+                self.assertIn("admin_comms", status_data)
+                admin_status = asyncio.run(m_routes[("GET", "/mumble/admin/status")]())
+                self.assertTrue(admin_status["connected"])
+                self.assertEqual(admin_status["channel"], "Room 1")
+
+                join_data = asyncio.run(m_routes[("POST", "/mumble/admin/join")](mumble_router_mod.AdminJoinRequest(channel="Room 2")))
+                self.assertEqual(join_data["status"], "connected")
+                self.assertEqual(join_data["channel"], "Room 2")
+
+                ch_data = asyncio.run(m_routes[("POST", "/mumble/admin/channel")](mumble_router_mod.AdminChannelRequest(channel="Lobby")))
+                self.assertEqual(ch_data["status"], "success")
+                self.assertEqual(ch_data["channel"], "Lobby")
+
+                mute_data = asyncio.run(m_routes[("POST", "/mumble/admin/mute")](mumble_router_mod.AdminMuteRequest(muted=True)))
+                self.assertTrue(mute_data["muted"])
+
+                # SSE stream snapshot includes admin_comms
+                s_router = stream_router_mod.create_router(state, svc)
+                s_routes = s_router.method_routes
+
+                class _FakeReq:
+                    async def is_disconnected(self) -> bool:
+                        return False
+
+                async def _read_first_event() -> str:
+                    resp = await s_routes[("GET", "/stream/live")](_FakeReq())
+                    return await resp.body_iterator.__anext__()
+
+                raw_event = asyncio.run(_read_first_event())
+                payload_line = [ln for ln in raw_event.splitlines() if ln.startswith("data: ")][0]
+                snap = json.loads(payload_line[6:])
+                self.assertIn("admin_comms", snap)
+                self.assertEqual(snap["admin_comms"]["channel"], "Lobby")
+
+                leave_data = asyncio.run(m_routes[("POST", "/mumble/admin/leave")]())
+                self.assertEqual(leave_data["status"], "disconnected")
+
+
 if __name__ == "__main__":
     unittest.main()

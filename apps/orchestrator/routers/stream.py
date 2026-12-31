@@ -16,6 +16,7 @@ from fastapi import APIRouter, Request
 from starlette.responses import StreamingResponse
 
 if TYPE_CHECKING:
+    from apps.orchestrator.services.mumble_service import MumbleService
     from apps.orchestrator.state import AppState
 
 logger = logging.getLogger("ridge.stream")
@@ -23,7 +24,7 @@ logger = logging.getLogger("ridge.stream")
 router = APIRouter(tags=["stream"])
 
 
-def create_router(state: AppState) -> APIRouter:
+def create_router(state: AppState, mumble_service: MumbleService | None = None) -> APIRouter:
     """Create the stream router bound to application state."""
 
     def _build_snapshot() -> dict[str, Any]:
@@ -71,6 +72,7 @@ def create_router(state: AppState) -> APIRouter:
             "top_10_all_time": top_all_time,
             "overtake_today": overtake_today,
             "overtake_all_time": overtake_all_time,
+            "admin_comms": mumble_service.get_admin_comms_status() if mumble_service else None,
             "health": {
                 "heartbeats_ok": heartbeats_ok,
                 "telemetry_ok": telemetry_ok,

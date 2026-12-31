@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { Users, Plus, Trash2, UserPlus, UserMinus, Play, Power, Server, Settings, Cpu, Gauge, Cloud, Map, Car, Trophy, Timer, Flag, Sun, Clock, ChevronRight, ChevronDown, Zap, Filter, X, Download, RefreshCw, Eye, Search, AlertTriangle, Check, Volume2, QrCode, EyeOff, GripVertical, Droplets, Send, MessageSquare } from 'lucide-react'
+import { Users, Plus, Trash2, UserPlus, UserMinus, Play, Power, Server, Settings, Cpu, Gauge, Cloud, Map, Car, Trophy, Timer, Flag, Sun, Clock, ChevronRight, ChevronDown, Zap, Filter, X, Download, RefreshCw, Eye, Search, AlertTriangle, Check, Volume2, QrCode, EyeOff, GripVertical, Droplets, Send, MessageSquare, Headphones, PhoneOff, ExternalLink } from 'lucide-react'
+import { useLiveStream } from '../context/LiveStreamContext'
 
 const VOICE_ROOMS = ['Room 1', 'Room 2', 'Room 3', 'Room 4', 'Room 5', 'Room 6']
 
@@ -507,11 +508,18 @@ function SliderRow({ label, icon: Icon, value, min, max, step, unit, onChange }:
 /* ------------------------------------------------------------------ */
 
 export default function GroupManager({ rigs, activeCarPool, activeMapPool }: GroupManagerProps) {
+    const { adminComms, refresh: refreshLiveStream } = useLiveStream()
     const [groups, setGroups] = useState<RigGroup[]>([])
     const [servers, setServers] = useState<ServerInfo[]>([])
     const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null)
     const [newGroupName, setNewGroupName] = useState('')
     const [newGroupMode, setNewGroupMode] = useState<'multiplayer' | 'solo'>('multiplayer')
+    const [commsActionBusy, setCommsActionBusy] = useState(false)
+    const [groupCommsNotice, setGroupCommsNotice] = useState<{
+        text: string
+        mumbleUrl?: string
+        downloadUrl?: string
+    } | null>(null)
 
     // Catalogs from backend
     const [cars, setCars] = useState<CatalogCar[]>([])
@@ -1262,7 +1270,104 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             </option>
                                         ))}
                                     </select>
+                                    {(() => {
+                                        const targetRoom = selectedGroup.voice_channel || 'Lobby'
+                                        const isInThisRoom = Boolean(adminComms?.connected && adminComms.channel === targetRoom)
+                                        const isConnectedElsewhere = Boolean(adminComms?.connected && !isInThisRoom)
+                                        return (
+                                            <button
+                                                type="button"
+                                                disabled={commsActionBusy}
+                                                onClick={async () => {
+                                                    setCommsActionBusy(true)
+                                                    setGroupCommsNotice(null)
+                                                    try {
+                                                        if (isInThisRoom) {
+                                                            await fetch('/api/mumble/admin/leave', { method: 'POST' })
+                                                        } else {
+                                                            const res = await fetch('/api/mumble/admin/join', {
+                                                                method: 'POST',
+                                                                headers: { 'Content-Type': 'application/json' },
+                                                                body: JSON.stringify({ channel: targetRoom }),
+                                                            })
+                                                            const data = await res.json().catch(() => ({}))
+                                                            if (data?.status === 'not_installed' || data?.status === 'server_offline' || data?.status === 'error') {
+                                                                setGroupCommsNotice({
+                                                                    text: data.message || 'Unable to join voice comms.',
+                                                                    mumbleUrl: data.mumble_url || adminComms?.mumble_url,
+                                                                    downloadUrl: data.download_url || adminComms?.download_url,
+                                                                })
+                                                            }
+                                                        }
+                                                        refreshLiveStream()
+                                                    } catch {
+                                                        setGroupCommsNotice({ text: 'Could not reach the voice service.' })
+                                                    } finally {
+                                                        setCommsActionBusy(false)
+                                                    }
+                                                }}
+                                                className={`ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-black uppercase tracking-wider border transition-colors whitespace-nowrap shrink-0 ${
+                                                    isInThisRoom
+                                                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300 hover:bg-red-500/20 hover:border-red-500/40 hover:text-red-300'
+                                                        : 'bg-indigo-500/15 border-indigo-500/35 text-indigo-300 hover:bg-indigo-500/30 hover:text-white'
+                                                }`}
+                                                title={
+                                                    isInThisRoom
+                                                        ? 'Click to leave voice comms'
+                                                        : isConnectedElsewhere
+                                                        ? `Switch Admin Comms to ${targetRoom}`
+                                                        : `Join Admin Comms in ${targetRoom}`
+                                                }
+                                            >
+                                                {isInThisRoom ? (
+                                                    <>
+                                                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                                        On Comms
+                                                        <PhoneOff size={10} />
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <Headphones size={10} />
+                                                        {isConnectedElsewhere ? 'Switch Here' : 'Join Comms'}
+                                                    </>
+                                                )}
+                                            </button>
+                                        )
+                                    })()}
                                 </div>
+                                {groupCommsNotice && (
+                                    <div className="w-full flex flex-wrap items-center gap-2 rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-1.5 text-[11px] text-amber-100">
+                                        <span>{groupCommsNotice.text}</span>
+                                        {groupCommsNotice.mumbleUrl && (
+                                            <a
+                                                href={groupCommsNotice.mumbleUrl}
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-600/80 hover:bg-indigo-500 text-white text-[10px] font-bold"
+                                            >
+                                                <ExternalLink size={10} />
+                                                Open Mumble Link
+                                            </a>
+                                        )}
+                                        {groupCommsNotice.downloadUrl && (
+                                            <a
+                                                href={groupCommsNotice.downloadUrl}
+                                                target="_blank"
+                                                rel="noreferrer"
+                                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white/90 text-[10px] font-bold"
+                                            >
+                                                <ExternalLink size={10} />
+                                                Download Mumble
+                                            </a>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() => setGroupCommsNotice(null)}
+                                            className="ml-auto text-amber-200/70 hover:text-white"
+                                            title="Dismiss"
+                                        >
+                                            <X size={12} />
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                             <div className="flex items-center gap-2 flex-wrap shrink-0">
                                 {/* Check-In QR Button for Group */}

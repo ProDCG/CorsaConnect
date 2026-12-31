@@ -17,6 +17,7 @@ TELEMETRY_HZ: float = 10.0  # Telemetry polling rate
 
 MUMBLE_PORT: int = 64738
 MUMBLE_BOT_USER: str = "Ridge-Bot"
+MUMBLE_ADMIN_USER: str = "Admin"
 MUMBLE_ROOT_CHANNEL: str = "Ridge-Link"
 MUMBLE_CHANNELS: list[str] = ["Room 1", "Room 2", "Room 3", "Room 4", "Room 5", "Room 6"]
 
