@@ -144,8 +144,28 @@ const SmartNumberInput = ({ value, onChange, min, max, className, placeholder = 
 }
 
 interface CatalogCar { id: string; name: string; brand: string; car_class: string }
-interface CatalogTrack { id: string; name: string; has_ai_spline?: boolean; layouts?: { id: string; name: string; has_ai_spline?: boolean }[] }
+interface CatalogTrack {
+    id: string
+    name: string
+    has_ai_spline?: boolean
+    ai_spline_valid?: boolean
+    ai_spline_mismatch?: string | null
+    layouts?: {
+        id: string
+        name: string
+        has_ai_spline?: boolean
+        ai_spline_valid?: boolean
+        ai_spline_mismatch?: string | null
+    }[]
+}
 interface CatalogWeather { id: string; name: string }
+interface TrackAiStatus {
+    supported: boolean | null
+    hasSplineFile: boolean
+    mismatchTrack: string | null
+    mismatchFile: string | null
+    error: string | null
+}
 
 interface GroupManagerProps {
     rigs: Rig[]
@@ -467,7 +487,14 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const [previewTab, setPreviewTab] = useState<'server_cfg' | 'extra_cfg' | 'entry_list' | 'csp_extra_options'>('server_cfg')
 
     // Track AI spline availability & live server control state
-    const [trackAiSupported, setTrackAiSupported] = useState<boolean | null>(null)
+    const [trackAiStatus, setTrackAiStatus] = useState<TrackAiStatus>({
+        supported: null,
+        hasSplineFile: false,
+        mismatchTrack: null,
+        mismatchFile: null,
+        error: null,
+    })
+    const [trackAiRefreshNonce, setTrackAiRefreshNonce] = useState(0)
     const [adminBroadcast, setAdminBroadcast] = useState('')
     const [liveActionNotice, setLiveActionNotice] = useState<string | null>(null)
 
@@ -731,6 +758,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const sendGroupCommand = async (groupId: string, action: string) => {
         const group = groups.find(g => g.id === groupId)
         if (!group) return
+        const aiBlocked = group.id === selectedGroupId && trackAiStatus.supported === false
         await fetch(`/api/command/group/${groupId}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -742,7 +770,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
                 race_laps: group.race_laps,
-                ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
+                ai_count: (group.ai_mode ?? 'race') === 'off' || aiBlocked ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
@@ -753,6 +781,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const sendRigCommand = async (groupId: string, rigId: string, action: string) => {
         const group = groups.find(g => g.id === groupId)
         if (!group) return
+        const aiBlocked = group.id === selectedGroupId && trackAiStatus.supported === false
         await fetch(`/api/command`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -764,7 +793,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
                 race_laps: group.race_laps,
-                ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
+                ai_count: (group.ai_mode ?? 'race') === 'off' || aiBlocked ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
@@ -942,7 +971,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
         }
         const exists = Boolean(currentLayout && layouts.some(l => l.id === currentLayout))
         if (!exists) {
-            const preferred = layouts.find(l => l.has_ai_spline !== false) ?? layouts[0]
+            const preferred = layouts.find(l => (l.ai_spline_valid ?? l.has_ai_spline) !== false) ?? layouts[0]
             if (preferred && preferred.id !== currentLayout) {
                 updateGroup(selectedGroup.id, { track_layout: preferred.id })
             }
@@ -952,14 +981,33 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     // Track AI spline validation for selected track + layout
     useEffect(() => {
         if (!selectedGroup?.track) {
-            setTrackAiSupported(null)
+            setTrackAiStatus({
+                supported: null,
+                hasSplineFile: false,
+                mismatchTrack: null,
+                mismatchFile: null,
+                error: null,
+            })
             return
         }
         const trackId = selectedGroup.track
         const layoutId = selectedGroup.track_layout || ''
         const catTrack = tracks.find(t => t.id === trackId)
         const layoutObj = catTrack?.layouts?.find(l => l.id === layoutId)
-        const fallbackSupport = layoutObj?.has_ai_spline ?? catTrack?.has_ai_spline ?? null
+        const fallbackSupported =
+            layoutObj?.ai_spline_valid ??
+            layoutObj?.has_ai_spline ??
+            catTrack?.ai_spline_valid ??
+            catTrack?.has_ai_spline ??
+            null
+        const fallbackMismatch = layoutObj?.ai_spline_mismatch ?? catTrack?.ai_spline_mismatch ?? null
+        const fallbackStatus: TrackAiStatus = {
+            supported: fallbackSupported,
+            hasSplineFile: Boolean(fallbackSupported || fallbackMismatch),
+            mismatchTrack: fallbackMismatch,
+            mismatchFile: null,
+            error: null,
+        }
 
         let cancelled = false
         const url = layoutId
@@ -970,16 +1018,24 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
             .then(data => {
                 if (cancelled) return
                 if (data && data.tracks_dir_found) {
-                    setTrackAiSupported(Boolean(data.has_ai_spline))
+                    setTrackAiStatus({
+                        supported: Boolean(
+                            data.ai_spline_valid ?? (data.has_ai_spline && !data.ai_spline_mismatch)
+                        ),
+                        hasSplineFile: Boolean(data.has_ai_spline),
+                        mismatchTrack: data.ai_spline_mismatch || null,
+                        mismatchFile: data.ai_spline_mismatch_file || null,
+                        error: data.ai_spline_error || null,
+                    })
                 } else {
-                    setTrackAiSupported(fallbackSupport)
+                    setTrackAiStatus(fallbackStatus)
                 }
             })
             .catch(() => {
-                if (!cancelled) setTrackAiSupported(fallbackSupport)
+                if (!cancelled) setTrackAiStatus(fallbackStatus)
             })
         return () => { cancelled = true }
-    }, [selectedGroup?.track, selectedGroup?.track_layout, tracks])
+    }, [selectedGroup?.track, selectedGroup?.track_layout, tracks, trackAiRefreshNonce])
 
     /* ---- Render ---- */
 
@@ -1804,158 +1860,212 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                             </div>
 
                             {/* AI & AssettoServer Traffic Controls */}
-                            <div className="pt-3 border-t border-white/5 space-y-3 mt-3">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <label className="flex items-center gap-1.5 text-[9px] uppercase font-black text-white/50 tracking-widest">
-                                        <Cpu size={10} /> AI &amp; Traffic Mode
-                                    </label>
-                                    {trackAiSupported !== false && (
-                                        <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-lg border border-white/10">
-                                            {(['off', 'race', 'traffic'] as const).map(modeOpt => {
-                                                const currentMode = selectedGroup.ai_mode ?? 'race'
-                                                const active = currentMode === modeOpt
-                                                const labels: Record<string, string> = {
-                                                    off: 'Off',
-                                                    race: 'Race Bots',
-                                                    traffic: 'AI Traffic',
-                                                }
-                                                return (
-                                                    <button
-                                                        key={modeOpt}
-                                                        type="button"
-                                                        onClick={() => updateGroup(selectedGroup.id, { ai_mode: modeOpt })}
-                                                        className={`px-2.5 py-1 rounded-md text-[9px] font-black uppercase tracking-wider transition-all ${active
-                                                            ? 'bg-ridge-brand text-white shadow'
-                                                            : 'text-white/40 hover:text-white/80'
-                                                            }`}
-                                                    >
-                                                        {labels[modeOpt]}
-                                                    </button>
-                                                )
-                                            })}
+                            {(() => {
+                                const aiUnavailable = trackAiStatus.supported === false
+                                const currentAiMode = selectedGroup.ai_mode ?? 'race'
+                                const aiOverlay = aiUnavailable ? (
+                                    <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-xl bg-black/60 backdrop-blur-[1px] border border-amber-500/40 px-4 py-3 text-center">
+                                        <div className="flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-amber-300">
+                                            <AlertTriangle size={14} className="shrink-0" />
+                                            <span>{trackAiStatus.mismatchTrack ? 'Mismatched AI Spline File' : 'No AI Traffic / Spline File'}</span>
                                         </div>
-                                    )}
-                                </div>
-
-                                {trackAiSupported === false ? (
-                                    <div className="flex items-center gap-2 rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[10px] font-bold text-amber-300">
-                                        <AlertTriangle size={14} className="shrink-0" />
-                                        <span>AI &amp; Traffic unavailable: this track/layout has no AI spline (fast_lane.ai / fast_lane.aip).</span>
-                                    </div>
-                                ) : (selectedGroup.ai_mode ?? 'race') === 'off' ? (
-                                    <p className="text-[10px] text-white/35 font-bold uppercase tracking-widest">
-                                        AI disabled — multiplayer grid contains human drivers only
-                                    </p>
-                                ) : (selectedGroup.ai_mode ?? 'race') === 'race' ? (
-                                    <div className="space-y-2">
-                                        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-                                            <div className="sm:w-1/3">
-                                                <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
-                                                <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
-                                                    onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
-                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
-                                            </div>
-                                            <div className={`flex-1 min-w-0 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
-                                                <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
-                                                <div className="flex items-center gap-3">
-                                                    <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
-                                                    <input type="range" min={0} max={5} step={1}
-                                                        value={AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) >= 0 ? AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) : 3}
-                                                        onChange={e => updateGroup(selectedGroup.id, { ai_difficulty: AI_STEPS[parseInt(e.target.value)].value })}
-                                                        className="flex-1 accent-ridge-brand cursor-pointer h-1"
-                                                        disabled={selectedGroup.ai_count === 0} />
-                                                    <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">5</span>
-                                                    <span className="text-xs font-black w-24 text-right text-white/70">
-                                                        {selectedGroup.ai_count === 0 ? 'No AI' : `${AI_STEPS.find(s => s.value === selectedGroup.ai_difficulty)?.label ?? 'Medium'} (${selectedGroup.ai_difficulty})`}
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        {selectedGroup.mode === 'multiplayer' && selectedGroup.ai_count > 0 && (
-                                            <p className="text-[10px] text-white/40">
-                                                AssettoServer multiplayer AI spawns as spline AI in Practice/Trackday sessions (Practice is auto-enabled).
-                                            </p>
-                                        )}
-                                    </div>
-                                ) : (
-                                    <div className="space-y-3 bg-white/[0.02] border border-white/10 rounded-xl p-3">
-                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                                            <div>
-                                                <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Density / Player</label>
-                                                <SmartNumberInput
-                                                    min={1}
-                                                    max={40}
-                                                    value={selectedGroup.traffic_density ?? 10}
-                                                    onChange={(val: number) => updateGroup(selectedGroup.id, { traffic_density: Math.max(1, val) })}
-                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand"
-                                                />
-                                            </div>
-                                            <div>
-                                                <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Total Traffic Pool</label>
-                                                <SmartNumberInput
-                                                    min={0}
-                                                    max={60}
-                                                    value={selectedGroup.ai_count}
-                                                    onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: Math.max(0, val) })}
-                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand"
-                                                />
-                                            </div>
-                                            <div>
-                                                <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Car Preset</label>
-                                                <Select
-                                                    value={carPresets.find(p => JSON.stringify(p.car_ids) === JSON.stringify(selectedGroup.traffic_car_pool || []))?.id || ''}
-                                                    onChange={e => {
-                                                        const p = carPresets.find(x => x.id === e.target.value)
-                                                        updateGroup(selectedGroup.id, { traffic_car_pool: p ? p.car_ids : [] })
-                                                    }}
-                                                >
-                                                    <option value="">Use Group Car Pool</option>
-                                                    {carPresets.map(p => (
-                                                        <option key={p.id} value={p.id}>{p.name} ({p.car_ids.length})</option>
-                                                    ))}
-                                                </Select>
-                                            </div>
-                                        </div>
-
-                                        <SliderRow
-                                            label="Max Speed"
-                                            icon={Gauge}
-                                            value={selectedGroup.traffic_max_speed_kph ?? 100}
-                                            min={40}
-                                            max={220}
-                                            step={5}
-                                            unit=" km/h"
-                                            onChange={v => updateGroup(selectedGroup.id, { traffic_max_speed_kph: v })}
-                                        />
-
-                                        <div className="flex flex-wrap items-center gap-3">
-                                            <div className="min-w-[220px] flex-1">
-                                                <SliderRow
-                                                    label="Aggression"
-                                                    icon={Zap}
-                                                    value={Math.round((selectedGroup.traffic_aggression ?? 0.5) * 100)}
-                                                    min={0}
-                                                    max={100}
-                                                    step={5}
-                                                    unit="%"
-                                                    onChange={v => updateGroup(selectedGroup.id, { traffic_aggression: v / 100 })}
-                                                />
-                                            </div>
+                                        <p className="text-[10px] font-semibold text-white/80 max-w-md leading-snug">
+                                            {trackAiStatus.mismatchTrack
+                                                ? `AI spline is built for "${trackAiStatus.mismatchTrack}", not "${selectedGroup.track}". AI will be auto-disabled on launch until a matching spline is installed.`
+                                                : `This track/layout has no fast_lane.ai or fast_lane.aip spline file. AI will be auto-disabled on launch so the server cannot auto-fail.`}
+                                        </p>
+                                        <div className="flex items-center gap-2 pt-0.5">
                                             <button
                                                 type="button"
-                                                onClick={() => updateGroup(selectedGroup.id, { traffic_two_way: !(selectedGroup.traffic_two_way ?? false) })}
-                                                className={`px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap shrink-0 transition-all ${selectedGroup.traffic_two_way
-                                                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                                    : 'bg-white/5 text-white/40 border border-white/10'
-                                                    }`}
+                                                onClick={() => updateGroup(selectedGroup.id, { ai_mode: 'off' })}
+                                                className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[9px] font-black uppercase tracking-wider text-amber-200 transition-all"
                                             >
-                                                2-Way Traffic: {selectedGroup.traffic_two_way ? 'ON' : 'OFF'}
+                                                Switch to Off
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setTrackAiRefreshNonce(n => n + 1)}
+                                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-[9px] font-black uppercase tracking-wider text-white/75 transition-all"
+                                            >
+                                                <RefreshCw size={10} /> Re-check
                                             </button>
                                         </div>
                                     </div>
-                                )}
+                                ) : null
 
-                                {selectedGroup.mode === 'multiplayer' && (
+                                return (
+                                    <div className="pt-3 border-t border-white/5 space-y-3 mt-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <label className="flex items-center gap-1.5 text-[9px] uppercase font-black text-white/50 tracking-widest">
+                                                    <Cpu size={10} /> AI &amp; Traffic Mode
+                                                </label>
+                                                {aiUnavailable && (
+                                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/35 text-[8px] font-black uppercase tracking-wider text-amber-300">
+                                                        <AlertTriangle size={9} /> {trackAiStatus.mismatchTrack ? 'Spline Mismatch' : 'No AI Spline'}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-lg border border-white/10">
+                                                {(['off', 'race', 'traffic'] as const).map(modeOpt => {
+                                                    const active = currentAiMode === modeOpt
+                                                    const labels: Record<string, string> = {
+                                                        off: 'Off',
+                                                        race: 'Race Bots',
+                                                        traffic: 'AI Traffic',
+                                                    }
+                                                    return (
+                                                        <button
+                                                            key={modeOpt}
+                                                            type="button"
+                                                            onClick={() => updateGroup(selectedGroup.id, { ai_mode: modeOpt })}
+                                                            className={`px-2.5 py-1 rounded-md text-[9px] font-black uppercase tracking-wider transition-all ${active
+                                                                ? 'bg-ridge-brand text-white shadow'
+                                                                : 'text-white/40 hover:text-white/80'
+                                                                }`}
+                                                        >
+                                                            {labels[modeOpt]}
+                                                        </button>
+                                                    )
+                                                })}
+                                            </div>
+                                        </div>
+
+                                        {currentAiMode === 'off' ? (
+                                            <div className="space-y-1">
+                                                <p className="text-[10px] text-white/35 font-bold uppercase tracking-widest">
+                                                    AI disabled — multiplayer grid contains human drivers only
+                                                </p>
+                                                {aiUnavailable && (
+                                                    <p className="text-[10px] text-amber-300/75 font-semibold">
+                                                        {trackAiStatus.mismatchTrack
+                                                            ? `Mismatched AI spline (built for "${trackAiStatus.mismatchTrack}")`
+                                                            : 'No fast_lane.ai / fast_lane.aip spline found for this map'}
+                                                    </p>
+                                                )}
+                                            </div>
+                                        ) : currentAiMode === 'race' ? (
+                                            <div className={`relative rounded-xl ${aiUnavailable ? 'min-h-[116px]' : ''}`}>
+                                                <div
+                                                    aria-disabled={aiUnavailable}
+                                                    className={`space-y-2 transition-all ${aiUnavailable ? 'blur-[3px] opacity-35 pointer-events-none select-none' : ''}`}
+                                                >
+                                                    <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                                                        <div className="sm:w-1/3">
+                                                            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
+                                                            <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
+                                                                onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
+                                                                className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
+                                                        </div>
+                                                        <div className={`flex-1 min-w-0 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
+                                                            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
+                                                            <div className="flex items-center gap-3">
+                                                                <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
+                                                                <input type="range" min={0} max={5} step={1}
+                                                                    value={AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) >= 0 ? AI_STEPS.findIndex(s => s.value === selectedGroup.ai_difficulty) : 3}
+                                                                    onChange={e => updateGroup(selectedGroup.id, { ai_difficulty: AI_STEPS[parseInt(e.target.value)].value })}
+                                                                    className="flex-1 accent-ridge-brand cursor-pointer h-1"
+                                                                    disabled={aiUnavailable || selectedGroup.ai_count === 0} />
+                                                                <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">5</span>
+                                                                <span className="text-xs font-black w-24 text-right text-white/70">
+                                                                    {selectedGroup.ai_count === 0 ? 'No AI' : `${AI_STEPS.find(s => s.value === selectedGroup.ai_difficulty)?.label ?? 'Medium'} (${selectedGroup.ai_difficulty})`}
+                                                                </span>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    {selectedGroup.mode === 'multiplayer' && selectedGroup.ai_count > 0 && (
+                                                        <p className="text-[10px] text-white/40">
+                                                            AssettoServer multiplayer AI spawns as spline AI in Practice/Trackday sessions (Practice is auto-enabled).
+                                                        </p>
+                                                    )}
+                                                </div>
+                                                {aiOverlay}
+                                            </div>
+                                        ) : (
+                                            <div className={`relative rounded-xl ${aiUnavailable ? 'min-h-[116px]' : ''}`}>
+                                                <div
+                                                    aria-disabled={aiUnavailable}
+                                                    className={`space-y-3 bg-white/[0.02] border border-white/10 rounded-xl p-3 transition-all ${aiUnavailable ? 'blur-[3px] opacity-35 pointer-events-none select-none' : ''}`}
+                                                >
+                                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                                        <div>
+                                                            <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Density / Player</label>
+                                                            <SmartNumberInput
+                                                                min={1}
+                                                                max={40}
+                                                                value={selectedGroup.traffic_density ?? 10}
+                                                                onChange={(val: number) => updateGroup(selectedGroup.id, { traffic_density: Math.max(1, val) })}
+                                                                className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand"
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Total Traffic Pool</label>
+                                                            <SmartNumberInput
+                                                                min={0}
+                                                                max={60}
+                                                                value={selectedGroup.ai_count}
+                                                                onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: Math.max(0, val) })}
+                                                                className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand"
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Car Preset</label>
+                                                            <Select
+                                                                value={carPresets.find(p => JSON.stringify(p.car_ids) === JSON.stringify(selectedGroup.traffic_car_pool || []))?.id || ''}
+                                                                onChange={e => {
+                                                                    const p = carPresets.find(x => x.id === e.target.value)
+                                                                    updateGroup(selectedGroup.id, { traffic_car_pool: p ? p.car_ids : [] })
+                                                                }}
+                                                            >
+                                                                <option value="">Use Group Car Pool</option>
+                                                                {carPresets.map(p => (
+                                                                    <option key={p.id} value={p.id}>{p.name} ({p.car_ids.length})</option>
+                                                                ))}
+                                                            </Select>
+                                                        </div>
+                                                    </div>
+
+                                                    <SliderRow
+                                                        label="Max Speed"
+                                                        icon={Gauge}
+                                                        value={selectedGroup.traffic_max_speed_kph ?? 100}
+                                                        min={40}
+                                                        max={220}
+                                                        step={5}
+                                                        unit=" km/h"
+                                                        onChange={v => updateGroup(selectedGroup.id, { traffic_max_speed_kph: v })}
+                                                    />
+
+                                                    <div className="flex flex-wrap items-center gap-3">
+                                                        <div className="min-w-[220px] flex-1">
+                                                            <SliderRow
+                                                                label="Aggression"
+                                                                icon={Zap}
+                                                                value={Math.round((selectedGroup.traffic_aggression ?? 0.5) * 100)}
+                                                                min={0}
+                                                                max={100}
+                                                                step={5}
+                                                                unit="%"
+                                                                onChange={v => updateGroup(selectedGroup.id, { traffic_aggression: v / 100 })}
+                                                            />
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => updateGroup(selectedGroup.id, { traffic_two_way: !(selectedGroup.traffic_two_way ?? false) })}
+                                                            className={`px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap shrink-0 transition-all ${selectedGroup.traffic_two_way
+                                                                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                                                : 'bg-white/5 text-white/40 border border-white/10'
+                                                                }`}
+                                                        >
+                                                            2-Way Traffic: {selectedGroup.traffic_two_way ? 'ON' : 'OFF'}
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                                {aiOverlay}
+                                            </div>
+                                        )}
+
+                                        {selectedGroup.mode === 'multiplayer' && (
                                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5">
                                         <div className="min-w-0">
                                             <div className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-white/80">
@@ -2001,7 +2111,9 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                         </div>
                                     </div>
                                 )}
-                            </div>
+                                    </div>
+                                )
+                            })()}
 
                             {/* Session Timer + Freeplay */}
                             <div className="pt-3 border-t border-white/5">

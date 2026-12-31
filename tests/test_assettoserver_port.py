@@ -2559,6 +2559,144 @@ class TestSlotAllocationAndRainFx(unittest.TestCase):
             self.assertTrue(generated_rain_fx.is_file())
             self.assertIn("[BASIC]\nENABLED=1", generated_rain_fx.read_text(encoding="utf-8"))
 
+    def test_check_track_ai_support_detects_aip_track_mismatch_and_match(self) -> None:
+        import zipfile
+        from apps.orchestrator.services.content_scanner import check_track_ai_support, scan_tracks
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            track_dir = root / "content" / "tracks" / "shuto_revival_project_beta"
+            layout_dir = track_dir / "shibaura_pa"
+            layout_ai = layout_dir / "ai"
+            layout_ai.mkdir(parents=True)
+            ui_layout = track_dir / "ui" / "shibaura_pa"
+            ui_layout.mkdir(parents=True)
+            (ui_layout / "ui_track.json").write_text('{"name": "Shibaura PA"}', encoding="utf-8")
+
+            aip_path = layout_ai / "fast_lane.aip"
+            # 1) Matching Track in ZIP config.yml
+            with zipfile.ZipFile(aip_path, "w") as zf:
+                zf.writestr("config.yml", "Track: shuto_revival_project_beta\n")
+                zf.writestr("fast_lane.ai", b"dummy")
+            match_res = check_track_ai_support(str(root), "shuto_revival_project_beta", "shibaura_pa")
+            self.assertTrue(match_res["has_ai_spline"])
+            self.assertTrue(match_res["ai_spline_valid"])
+            self.assertIsNone(match_res["ai_spline_mismatch"])
+            self.assertIsNone(match_res["ai_spline_error"])
+
+            # 2) Mismatched quoted Track with inline comment in ZIP config.yml
+            with zipfile.ZipFile(aip_path, "w") as zf:
+                zf.writestr(
+                    "config.yml",
+                    'Nested:\n  Track: wrong_nested_value\nTrack: "shutoko_revival_project_094_ptb1" # comment\n',
+                )
+                zf.writestr("fast_lane.ai", b"dummy")
+            mismatch_res = check_track_ai_support(str(root), "shuto_revival_project_beta", "shibaura_pa")
+            self.assertTrue(mismatch_res["has_ai_spline"])
+            self.assertFalse(mismatch_res["ai_spline_valid"])
+            self.assertEqual(mismatch_res["ai_spline_mismatch"], "shutoko_revival_project_094_ptb1")
+            self.assertEqual(mismatch_res["ai_spline_mismatch_file"], "ai/fast_lane.aip")
+            self.assertIn("shutoko_revival_project_094_ptb1", str(mismatch_res["ai_spline_error"]))
+
+            scanned = scan_tracks(str(root))
+            srp = next(t for t in scanned if t.id == "shuto_revival_project_beta")
+            self.assertTrue(srp.has_ai_spline)
+            self.assertFalse(srp.ai_spline_valid)
+            self.assertEqual(srp.ai_spline_mismatch, "shutoko_revival_project_094_ptb1")
+            lay = next(l for l in srp.layouts if l["id"] == "shibaura_pa")
+            self.assertFalse(lay["ai_spline_valid"])
+            self.assertEqual(lay["ai_spline_mismatch"], "shutoko_revival_project_094_ptb1")
+
+            # 3) Non-zip dummy bytes stay valid (preserves synthetic fixture compatibility)
+            aip_path.write_bytes(b"fake-aip")
+            dummy_res = check_track_ai_support(str(root), "shuto_revival_project_beta", "shibaura_pa")
+            self.assertTrue(dummy_res["has_ai_spline"])
+            self.assertTrue(dummy_res["ai_spline_valid"])
+            self.assertIsNone(dummy_res["ai_spline_mismatch"])
+
+    def test_start_server_auto_disables_ai_on_mismatched_aip_and_prunes_stale_aip(self) -> None:
+        import zipfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state, manager, work_dir = self._make_start_env(root, ["player_car", "traffic_car"])
+            state.settings.enable_csp = False
+            track_ai = root / "ac" / "content" / "tracks" / "shuto_revival_project_beta" / "ai"
+            track_ai.mkdir(parents=True, exist_ok=True)
+            bad_aip = track_ai / "fast_lane.aip"
+            with zipfile.ZipFile(bad_aip, "w") as zf:
+                zf.writestr("config.yml", "Track: shutoko_revival_project_094_ptb1\n")
+                zf.writestr("fast_lane.ai", b"dummy")
+
+            group = MagicMock()
+            group.name = "SRPTest"
+            group.rig_ids = ["SR1"]
+            group.track_layout = None
+            group.ai_mode = "traffic"
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 110
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.traffic_car_pool = ["traffic_car"]
+            group.overtake_enabled = False
+            group.weather_fx_enabled = False
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = True
+            group.qualy_enabled = False
+            group.race_enabled = False
+            group.allow_wrong_way = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.penalties_enabled = False
+            state.get_group.return_value = group
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 6543
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res = manager.start_server(
+                    group_id="grp-srp",
+                    group_name="SRPTest",
+                    track="shuto_revival_project_beta",
+                    cars=["player_car"],
+                    ai_mode="traffic",
+                    ai_count=10,
+                )
+
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["ai_mode"], "off")
+            self.assertEqual(res["ai_count"], 0)
+            self.assertIn("shutoko_revival_project_094_ptb1", str(res.get("ai_warning", "")))
+            extra_cfg = (work_dir / "grp-srp" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
+            self.assertIn("EnableAi: false", extra_cfg)
+
+            # Confirm mismatched .aip was synced, then replace it in master content and prune stale files
+            server_dir = work_dir / "grp-srp"
+            dst_ai = server_dir / "content" / "tracks" / "shuto_revival_project_beta" / "ai"
+            self.assertTrue((dst_ai / "fast_lane.aip").is_file())
+            cache_dir = server_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            stale_cache = cache_dir / "OLD.aic1"
+            stale_cache.write_bytes(b"cache")
+
+            bad_aip.unlink()
+            (track_ai / "fast_lane.ai").write_bytes(b"fixed-spline")
+            manager._sync_server_content(
+                str(server_dir),
+                ["player_car"],
+                "shuto_revival_project_beta",
+                enable_csp=False,
+            )
+            self.assertFalse((dst_ai / "fast_lane.aip").exists())
+            self.assertTrue((dst_ai / "fast_lane.ai").is_file())
+            self.assertFalse(stale_cache.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

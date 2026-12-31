@@ -613,11 +613,22 @@ class ACServerManager:
         ai_warning: str | None = None
         if eff_ai_mode in ("race", "traffic") and eff_ai_count > 0:
             ai_support = check_track_ai_support(ac_root, track, effective_track_layout)
-            if ai_support.get("tracks_dir_found") and not ai_support.get("has_ai_spline"):
-                ai_warning = (
-                    f"Track '{track}'{'/' + effective_track_layout if effective_track_layout else ''} has no AI spline "
-                    "(fast_lane.ai / fast_lane.aip); AI was disabled for this launch."
-                )
+            if ai_support.get("tracks_dir_found") and not ai_support.get(
+                "ai_spline_valid", ai_support.get("has_ai_spline")
+            ):
+                mismatch_track = ai_support.get("ai_spline_mismatch")
+                if mismatch_track:
+                    ai_warning = (
+                        f"Mismatched AI spline on track '{track}'"
+                        f"{'/' + effective_track_layout if effective_track_layout else ''}: "
+                        f"AI spline is for '{mismatch_track}', not '{track}'; "
+                        "AI was disabled for this launch so the server can start cleanly."
+                    )
+                else:
+                    ai_warning = (
+                        f"Track '{track}'{'/' + effective_track_layout if effective_track_layout else ''} has no AI spline "
+                        "(fast_lane.ai / fast_lane.aip); AI was disabled for this launch."
+                    )
                 logger.warning(ai_warning)
                 eff_ai_mode = "off"
                 eff_ai_count = 0
@@ -1393,6 +1404,54 @@ class ACServerManager:
         shutil.copy2(src_path, dst_path)
         return True
 
+    @staticmethod
+    def _prune_stale_ai_files(src_ai_dir: str, dst_ai_dir: str, ac_server_dir: str) -> bool:
+        """Delete stale spline files in dst_ai_dir absent from src_ai_dir and clear .aic1 cache."""
+        if not os.path.isdir(dst_ai_dir):
+            return False
+        src_names: set[str] = set()
+        if os.path.isdir(src_ai_dir):
+            try:
+                src_names = {
+                    fname
+                    for fname in os.listdir(src_ai_dir)
+                    if os.path.isfile(os.path.join(src_ai_dir, fname))
+                }
+            except OSError:
+                return False
+
+        removed = False
+        try:
+            for fname in list(os.listdir(dst_ai_dir)):
+                low = fname.lower()
+                is_spline_related = (
+                    low.endswith((".ai", ".aip", ".ai.gz"))
+                    or low in ("payload.bin", "payloads.bin", "config.yml")
+                )
+                if not is_spline_related or fname in src_names:
+                    continue
+                target = os.path.join(dst_ai_dir, fname)
+                if os.path.isfile(target):
+                    try:
+                        os.remove(target)
+                        removed = True
+                    except OSError:
+                        pass
+        except OSError:
+            return False
+
+        if removed:
+            cache_dir = os.path.join(ac_server_dir, "cache")
+            if os.path.isdir(cache_dir):
+                for cname in os.listdir(cache_dir):
+                    if cname.lower().endswith(".aic1"):
+                        try:
+                            os.remove(os.path.join(cache_dir, cname))
+                        except OSError:
+                            pass
+            logger.info("Pruned stale AI spline file(s) from %s", dst_ai_dir)
+        return removed
+
     def _sync_server_content(
         self,
         ac_server_dir: str,
@@ -1506,6 +1565,7 @@ class ACServerManager:
                     try:
                         os.makedirs(dst_layout_ai, exist_ok=True)
                         os.makedirs(dst_root_ai, exist_ok=True)
+                        self._prune_stale_ai_files(src_layout_ai, dst_layout_ai, ac_server_dir)
                         src_entries: dict[str, bytes] = {}
                         for fname in sorted(os.listdir(src_layout_ai)):
                             sf = os.path.join(src_layout_ai, fname)
@@ -1551,11 +1611,18 @@ class ACServerManager:
                     try:
                         os.makedirs(dst_layout_ai, exist_ok=True)
                         os.makedirs(dst_root_ai, exist_ok=True)
+                        self._prune_stale_ai_files(src_root_ai, dst_layout_ai, ac_server_dir)
+                        self._prune_stale_ai_files(src_root_ai, dst_root_ai, ac_server_dir)
                         shutil.copytree(src_root_ai, dst_layout_ai, dirs_exist_ok=True)
                         shutil.copytree(src_root_ai, dst_root_ai, dirs_exist_ok=True)
                         logger.info("Copied root AI spline into layout dir: %s/%s/ai", track_base, track_layout)
                     except Exception as e:
                         logger.warning("Failed to bridge root AI spline into %s/%s/ai: %s", track_base, track_layout, e)
+                else:
+                    self._prune_stale_ai_files(src_root_ai, dst_root_ai, ac_server_dir)
+                    self._prune_stale_ai_files(src_layout_ai, dst_layout_ai, ac_server_dir)
+            else:
+                self._prune_stale_ai_files(os.path.join(src, "ai"), os.path.join(dst, "ai"), ac_server_dir)
         else:
             logger.warning("Track '%s' not found in main AC content: %s", track_base, src)
 

@@ -216,6 +216,8 @@ def create_router(state: AppState) -> APIRouter:
                     "name": t.name,
                     "layouts": t.layouts,
                     "has_ai_spline": t.has_ai_spline,
+                    "ai_spline_valid": t.ai_spline_valid,
+                    "ai_spline_mismatch": t.ai_spline_mismatch,
                 })
         tracks_out.sort(key=lambda x: str(x["name"]).lower())
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import zipfile
 from dataclasses import dataclass, field
 
 from shared.constants import DEFAULT_TRACK_LAYOUTS
@@ -35,6 +37,8 @@ class ScannedTrack:
     layouts: list[dict[str, object]] = field(default_factory=list)
     has_ai_spline: bool = False
     ai_files: list[str] = field(default_factory=list)
+    ai_spline_valid: bool = False
+    ai_spline_mismatch: str | None = None
 
 
 _DEFAULT_AI_TRACKS: frozenset[str] = frozenset({
@@ -117,6 +121,68 @@ def _has_spline_in_dir(base_dir: str) -> bool:
     return any(_is_spline_filename(f) for f in _inspect_dir_ai_files(base_dir))
 
 
+def _read_aip_declared_track(aip_path: str) -> str | None:
+    """Read top-level Track: from config.yml/config.yaml inside an .aip ZIP archive."""
+    try:
+        with zipfile.ZipFile(aip_path, "r") as zf:
+            cfg_members = [
+                name
+                for name in zf.namelist()
+                if not name.endswith("/")
+                and os.path.basename(name).lower() in ("config.yml", "config.yaml")
+            ]
+            if not cfg_members:
+                return None
+            cfg_members.sort(key=lambda n: (n.count("/"), n.lower()))
+            raw = zf.read(cfg_members[0]).decode("utf-8", errors="replace").lstrip("\ufeff")
+    except (zipfile.BadZipFile, OSError, KeyError, ValueError):
+        return None
+
+    for line in raw.splitlines():
+        if line.startswith((" ", "\t")):
+            continue
+        match = re.match(r"^track\s*:\s*(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        val = match.group(1).strip()
+        if not val:
+            return None
+        if val[0] in ('"', "'"):
+            quote = val[0]
+            end = val.find(quote, 1)
+            val = val[1:end].strip() if end != -1 else val[1:].strip()
+        else:
+            val = val.split("#", 1)[0].strip()
+        return val or None
+    return None
+
+
+def _inspect_dir_aip_mismatch(base_dir: str, track_id: str) -> tuple[str | None, str | None]:
+    """Return (rel_aip_path, declared_track) if any .aip in base_dir targets another track."""
+    for sub in ("ai", "data"):
+        subdir = os.path.join(base_dir, sub)
+        if not os.path.isdir(subdir):
+            continue
+        try:
+            for fname in sorted(os.listdir(subdir)):
+                if not fname.lower().endswith(".aip"):
+                    continue
+                full = os.path.join(subdir, fname)
+                if not os.path.isfile(full):
+                    continue
+                declared = _read_aip_declared_track(full)
+                if declared and declared.lower() != track_id.lower():
+                    return (f"{sub}/{fname}", declared)
+        except OSError:
+            pass
+    return (None, None)
+
+
+def _has_valid_spline_in_dir(base_dir: str, track_id: str) -> bool:
+    """Return True if base_dir has a fast-lane spline with no mismatched .aip Track declaration."""
+    return _has_spline_in_dir(base_dir) and _inspect_dir_aip_mismatch(base_dir, track_id)[1] is None
+
+
 def _is_non_race_layout(layout_name: str) -> bool:
     """Return True for drift, drag, or tourist layouts when auto-picking a race layout."""
     low = layout_name.lower()
@@ -180,13 +246,25 @@ def resolve_track_layout(
     default_layout = DEFAULT_TRACK_LAYOUTS.get(track_id)
     if default_layout and (default_layout in layouts or os.path.isdir(os.path.join(track_dir, default_layout))):
         default_dir = os.path.join(track_dir, default_layout)
-        if not prefer_ai or _has_spline_in_dir(default_dir):
+        if not prefer_ai or _has_valid_spline_in_dir(default_dir, track_id):
             return default_layout
-        any_other_ai = any(_has_spline_in_dir(os.path.join(track_dir, lay)) for lay in layouts)
-        if not any_other_ai:
-            return default_layout
+        any_other_valid_ai = any(
+            _has_valid_spline_in_dir(os.path.join(track_dir, lay), track_id) for lay in layouts
+        )
+        if not any_other_valid_ai:
+            if _has_spline_in_dir(default_dir):
+                return default_layout
+            any_other_ai = any(_has_spline_in_dir(os.path.join(track_dir, lay)) for lay in layouts)
+            if not any_other_ai:
+                return default_layout
 
     if prefer_ai:
+        for lay in layouts:
+            if not _is_non_race_layout(lay) and _has_valid_spline_in_dir(os.path.join(track_dir, lay), track_id):
+                return lay
+        for lay in layouts:
+            if _has_valid_spline_in_dir(os.path.join(track_dir, lay), track_id):
+                return lay
         for lay in layouts:
             if not _is_non_race_layout(lay) and _has_spline_in_dir(os.path.join(track_dir, lay)):
                 return lay
@@ -221,6 +299,14 @@ def check_track_ai_support(
             "has_pit_lane": fallback_ai,
             "ai_files": ["ai/fast_lane.ai"] if fallback_ai else [],
             "tracks_dir_found": False,
+            "ai_spline_valid": fallback_ai,
+            "ai_spline_mismatch": None,
+            "ai_spline_mismatch_file": None,
+            "ai_spline_error": (
+                None
+                if fallback_ai
+                else f"Track '{track_id}' has no AI spline (fast_lane.ai / fast_lane.aip)."
+            ),
         }
 
     track_dir = os.path.join(tracks_dir, track_id)
@@ -232,6 +318,10 @@ def check_track_ai_support(
             "has_pit_lane": False,
             "ai_files": [],
             "tracks_dir_found": True,
+            "ai_spline_valid": False,
+            "ai_spline_mismatch": None,
+            "ai_spline_mismatch_file": None,
+            "ai_spline_error": f"Track '{track_id}' directory not found.",
         }
 
     inspect_dirs: list[str] = []
@@ -245,14 +335,32 @@ def check_track_ai_support(
         inspect_dirs.append(track_dir)
 
     ai_files: list[str] = []
+    mismatch_file: str | None = None
+    mismatch_track: str | None = None
     for d in inspect_dirs:
         for rel in _inspect_dir_ai_files(d):
             if rel not in ai_files:
                 ai_files.append(rel)
+        if mismatch_track is None:
+            m_file, m_track = _inspect_dir_aip_mismatch(d, track_id)
+            if m_track is not None:
+                mismatch_file, mismatch_track = m_file, m_track
 
     has_ai_spline = any(_is_spline_filename(f) for f in ai_files)
     basenames = {os.path.basename(f).lower() for f in ai_files}
     has_pit_lane = "pit_lane.ai" in basenames
+    ai_spline_valid = bool(has_ai_spline and mismatch_track is None)
+    if mismatch_track is not None:
+        ai_spline_error: str | None = (
+            f"Mismatched AI spline ({mismatch_file}): spline is for track '{mismatch_track}', not '{track_id}'."
+        )
+    elif not has_ai_spline:
+        ai_spline_error = (
+            f"Track '{track_id}{'/' + effective_layout if effective_layout else ''}' has no AI spline "
+            "(fast_lane.ai / fast_lane.aip)."
+        )
+    else:
+        ai_spline_error = None
 
     return {
         "track_id": track_id,
@@ -261,6 +369,10 @@ def check_track_ai_support(
         "has_pit_lane": has_pit_lane,
         "ai_files": ai_files,
         "tracks_dir_found": True,
+        "ai_spline_valid": ai_spline_valid,
+        "ai_spline_mismatch": mismatch_track,
+        "ai_spline_mismatch_file": mismatch_file,
+        "ai_spline_error": ai_spline_error,
     }
 
 
@@ -334,13 +446,13 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
     if not tracks_dir:
         logger.warning("No tracks directory found in content folder: %s — falling back to default tracks", content_folder)
         return [
-            ScannedTrack(id="monza", name="Monza", has_ai_spline=True),
-            ScannedTrack(id="spa", name="Spa Francorchamps", has_ai_spline=True),
-            ScannedTrack(id="nurburgring", name="Nürburgring", has_ai_spline=True),
-            ScannedTrack(id="silverstone", name="Silverstone", has_ai_spline=True),
-            ScannedTrack(id="imola", name="Imola", has_ai_spline=True),
-            ScannedTrack(id="mugello", name="Mugello", has_ai_spline=True),
-            ScannedTrack(id="brands_hatch", name="Brands Hatch", has_ai_spline=True),
+            ScannedTrack(id="monza", name="Monza", has_ai_spline=True, ai_spline_valid=True),
+            ScannedTrack(id="spa", name="Spa Francorchamps", has_ai_spline=True, ai_spline_valid=True),
+            ScannedTrack(id="nurburgring", name="Nürburgring", has_ai_spline=True, ai_spline_valid=True),
+            ScannedTrack(id="silverstone", name="Silverstone", has_ai_spline=True, ai_spline_valid=True),
+            ScannedTrack(id="imola", name="Imola", has_ai_spline=True, ai_spline_valid=True),
+            ScannedTrack(id="mugello", name="Mugello", has_ai_spline=True, ai_spline_valid=True),
+            ScannedTrack(id="brands_hatch", name="Brands Hatch", has_ai_spline=True, ai_spline_valid=True),
         ]
 
     tracks: list[ScannedTrack] = []
@@ -366,11 +478,15 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
 
             base_ai_files = _inspect_dir_ai_files(track_path)
             base_has_ai = _has_spline_in_dir(track_path)
+            _, base_mismatch = _inspect_dir_aip_mismatch(track_path, entry)
+            base_ai_valid = base_has_ai and base_mismatch is None
             all_ai_files = list(base_ai_files)
 
             # Scan for track config variants inside the ui/ directory
             ui_dir = os.path.join(track_path, "ui")
             any_layout_has_ai = False
+            any_layout_ai_valid = False
+            first_layout_mismatch: str | None = None
             if os.path.isdir(ui_dir):
                 for sub in sorted(os.listdir(ui_dir)):
                     sub_ui_dir = os.path.join(ui_dir, sub)
@@ -391,22 +507,39 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
                         layout_dir = os.path.join(track_path, sub)
                         if os.path.isdir(layout_dir):
                             layout_ai_files = _inspect_dir_ai_files(layout_dir)
-                            layout_has_ai = _has_spline_in_dir(layout_dir) or base_has_ai
+                            layout_has_own_ai = _has_spline_in_dir(layout_dir)
+                            layout_has_ai = layout_has_own_ai or base_has_ai
+                            if layout_has_own_ai:
+                                _, layout_mismatch = _inspect_dir_aip_mismatch(layout_dir, entry)
+                                layout_ai_valid = layout_mismatch is None
+                            else:
+                                layout_mismatch = base_mismatch if base_has_ai else None
+                                layout_ai_valid = base_ai_valid
                             for rel in layout_ai_files:
                                 prefixed = f"{sub}/{rel}"
                                 if prefixed not in all_ai_files:
                                     all_ai_files.append(prefixed)
                         else:
                             layout_has_ai = base_has_ai
+                            layout_mismatch = base_mismatch if base_has_ai else None
+                            layout_ai_valid = base_ai_valid
 
                         if layout_has_ai:
                             any_layout_has_ai = True
+                        if layout_ai_valid:
+                            any_layout_ai_valid = True
+                        if layout_mismatch and first_layout_mismatch is None:
+                            first_layout_mismatch = layout_mismatch
                         layouts.append({
                             "id": sub,
                             "name": layout_name,
                             "has_ai_spline": layout_has_ai,
+                            "ai_spline_valid": layout_ai_valid,
+                            "ai_spline_mismatch": layout_mismatch,
                         })
 
+            track_ai_valid = base_ai_valid or any_layout_ai_valid
+            track_mismatch = None if track_ai_valid else (base_mismatch or first_layout_mismatch)
             tracks.append(
                 ScannedTrack(
                     id=entry,
@@ -414,6 +547,8 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
                     layouts=layouts,
                     has_ai_spline=base_has_ai or any_layout_has_ai,
                     ai_files=all_ai_files,
+                    ai_spline_valid=track_ai_valid,
+                    ai_spline_mismatch=track_mismatch,
                 )
             )
     except OSError as e:
