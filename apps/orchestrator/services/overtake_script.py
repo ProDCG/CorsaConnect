@@ -61,6 +61,7 @@ local REQUIRED_SPEED = __MIN_SPEED__
 local HUD_TITLE = "__HUD_TITLE__"
 local HUD_STYLE = "__HUD_STYLE__"
 local SHOW_LEADERBOARD = __SHOW_LEADERBOARD__
+local PENALTIES_ENABLED = __PENALTIES_ENABLED__
 local COMBO_DURATION = 8.0
 local SLOW_GRACE_TIME = 3.0
 local PASS_COOLDOWN = 2.5
@@ -115,6 +116,10 @@ local crashCooldown = 0.0
 local flashRed = 0.0
 local scorePulse = 0.0
 local simTime = 0.0
+local prevSpeed = 0.0
+local recentPeakSpeed = 0.0
+local peakDecayTimer = 0.0
+local cutTimer = 0.0
 local carStates = {}
 local popups = {}
 
@@ -241,6 +246,7 @@ local function bankScoreAndReset(endReasonText, endColor)
     comboTimer = 0.0
     slowTimer = 0.0
     runTimer = 0.0
+    cutTimer = 0.0
     overtakeCount = 0
     nearMissCount = 0
     broadcastScore(true)
@@ -429,6 +435,10 @@ local function updateInner(dt)
         else
             runTimer = 0.0
         end
+        cutTimer = 0.0
+        prevSpeed = 0.0
+        recentPeakSpeed = 0.0
+        peakDecayTimer = 0.0
         carStates = {}
         pitGrace = 1.5
         broadcastScore(false)
@@ -438,15 +448,49 @@ local function updateInner(dt)
     local speed = player.speedKmh or 0.0
     liveSpeedMult = math.min(2.25, 1.0 + math.max(0.0, (speed - 120.0) / 160.0))
 
-    -- Collision / crash reset
-    local collided = (player.collidedWith ~= nil and player.collidedWith >= 0)
-        or (player.collisionDepth ~= nil and player.collisionDepth > 0.02)
+    -- Rolling peak speed over a short window to distinguish real impacts from curb jitter
+    if speed > recentPeakSpeed then
+        recentPeakSpeed = speed
+        peakDecayTimer = 0.15
+    else
+        peakDecayTimer = peakDecayTimer - dt
+        if peakDecayTimer <= 0.0 then
+            recentPeakSpeed = math.max(speed, recentPeakSpeed - dt * 140.0)
+        end
+    end
+    local speedDrop = math.max(0.0, math.max(prevSpeed, recentPeakSpeed) - speed)
+    prevSpeed = speed
+
+    -- Collision / crash reset (filters out harmless curb/bollard taps)
+    local cw = player.collidedWith
+    local depth = player.collisionDepth or 0.0
+    local carImpact = (cw ~= nil and cw > 0) and (depth > 0.015 or speedDrop >= 8.0)
+    local wallImpact = (cw == 0 and (depth > 0.08 or (depth > 0.025 and speedDrop >= 15.0) or speedDrop >= 25.0))
+        or (cw == nil and depth > 0.08)
+    local collided = carImpact or wallImpact
     if pitGrace <= 0.0 and crashCooldown <= 0.0 and collided then
         if score > 0 then
             bankScoreAndReset("CRASHED! SCORE RESET", rgbm(1.0, 0.25, 0.25, 1.0))
             flashRed = 1.0
         end
         crashCooldown = 1.5
+    end
+
+    -- Corner-cut reset mirrors group penalties_enabled setting
+    if PENALTIES_ENABLED then
+        local outside = player.wheelsOutside or 0
+        if score > 0.0 and outside >= 3 then
+            cutTimer = cutTimer + dt
+            if cutTimer >= 0.45 then
+                bankScoreAndReset("CORNER CUT! SCORE RESET", rgbm(1.0, 0.55, 0.15, 1.0))
+                flashRed = 0.8
+                cutTimer = 0.0
+            end
+        else
+            cutTimer = 0.0
+        end
+    else
+        cutTimer = 0.0
     end
 
     -- Speed threshold, combo decay, and high-speed pace points
@@ -721,13 +765,13 @@ local function drawUIInner()
 
     local cardW = 440
     local cardH = 126
-    local cardY = 18
+    local cardY = 0
     local winW = SHOW_LEADERBOARD and 716 or 440
-    local winH = 290
+    local winH = 272
     -- Keep main score card centered over the steering wheel / horizon regardless of leaderboard toggle
     local winX = math.floor((screenW - cardW) * 0.5)
     winX = math.max(8, math.min(winX, math.max(8, screenW - winW - 8)))
-    local winY = 14
+    local winY = 20
 
     ui.beginTransparentWindow("corsaConnectOvertakeHUD", vec2(winX, winY), vec2(winW, winH), true)
 
@@ -735,10 +779,6 @@ local function drawUIInner()
     local cCol = comboColor(combo)
     local cardX1, cardY1 = 0, cardY
     local cardX2, cardY2 = cardW, cardY + cardH
-
-    -- Subtle PB & Near-Miss badge centered above the main card (matches reference top timer placement)
-    local metaText = string.format("%s   •   PB %s   •   NEAR %d", HUD_TITLE, formatNumber(pb), nearMissCount)
-    drawCenteredTextW(metaText, 10.5, cardW * 0.5, 1, THEME.pbCol, "Bold")
 
     -- Main obsidian card background
     local bgCol = THEME.cardBg
@@ -1003,6 +1043,7 @@ def render_overtake_lua(
     hud_title: str = "CORSA OVERTAKE",
     show_leaderboard: bool = True,
     style: str = "nohesi",
+    penalties_enabled: bool = False,
 ) -> str:
     """Render the self-hosted CSP online Lua overtake/near-miss script."""
     clamped_speed = max(30, min(200, int(min_speed_kph)))
@@ -1017,6 +1058,7 @@ def render_overtake_lua(
         .replace("__HUD_TITLE__", cleaned_title)
         .replace("__HUD_STYLE__", norm_style)
         .replace("__SHOW_LEADERBOARD__", "true" if show_leaderboard else "false")
+        .replace("__PENALTIES_ENABLED__", "true" if penalties_enabled else "false")
         .replace("__THEME_CARD_BG__", palette["cardBg"])
         .replace("__THEME_BORDER__", palette["border"])
         .replace("__THEME_TOP_ACCENT__", palette["topAccent"])

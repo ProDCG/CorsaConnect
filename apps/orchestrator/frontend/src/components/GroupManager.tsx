@@ -793,6 +793,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
             body: JSON.stringify({
                 group_id: groupId,
                 track: group.track,
+                track_layout: group.track_layout || null,
                 cars: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 race_laps: group.race_laps,
                 practice_time: group.practice_time,
@@ -925,6 +926,28 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
         )
         setFilterPreset(match ? match.id : '')
     }, [selectedGroup?.id, selectedGroup?.car_pool, carPresets])
+
+    // Keep track_layout valid and AI-capable when switching tracks or loading catalogs
+    useEffect(() => {
+        if (!selectedGroup || tracks.length === 0) return
+        const catTrack = tracks.find(t => t.id === selectedGroup.track)
+        if (!catTrack) return
+        const layouts = catTrack.layouts || []
+        const currentLayout = (selectedGroup.track_layout || '').trim()
+        if (layouts.length === 0) {
+            if (currentLayout) {
+                updateGroup(selectedGroup.id, { track_layout: '' })
+            }
+            return
+        }
+        const exists = Boolean(currentLayout && layouts.some(l => l.id === currentLayout))
+        if (!exists) {
+            const preferred = layouts.find(l => l.has_ai_spline !== false) ?? layouts[0]
+            if (preferred && preferred.id !== currentLayout) {
+                updateGroup(selectedGroup.id, { track_layout: preferred.id })
+            }
+        }
+    }, [selectedGroup?.id, selectedGroup?.track, selectedGroup?.track_layout, tracks])
 
     // Track AI spline validation for selected track + layout
     useEffect(() => {
@@ -1521,9 +1544,12 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             <Select value={selectedGroup.track} onChange={e => {
                                                 const trackId = e.target.value
                                                 const t = tracks.find(x => x.id === trackId)
+                                                const preferredLayout = t?.layouts && t.layouts.length > 0
+                                                    ? (t.layouts.find(l => l.has_ai_spline !== false) ?? t.layouts[0]).id
+                                                    : ""
                                                 updateGroup(selectedGroup.id, { 
                                                     track: trackId, 
-                                                    track_layout: t?.layouts && t.layouts.length > 0 ? t.layouts[0].id : "" 
+                                                    track_layout: preferredLayout,
                                                 })
                                             }}>
                                                 {(activeMapPool.length > 0

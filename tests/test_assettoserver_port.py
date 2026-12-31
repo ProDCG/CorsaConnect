@@ -647,6 +647,118 @@ class TestTrackAiSupport(unittest.TestCase):
             hung_proc.terminate.assert_called_once()
             self.assertNotIn("grp-fatal", manager._servers)
 
+    def test_ks_layout_resolution_and_root_ai_bridge(self) -> None:
+        from unittest.mock import patch
+        from apps.orchestrator.services.content_scanner import resolve_track_layout
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ac_root = root / "ac"
+            tracks = ac_root / "content" / "tracks"
+            (ac_root / "content" / "cars" / "valid_car" / "data").mkdir(parents=True)
+
+            # 1) ks_highlands: layout_drift (no AI) + layout_int (has AI)
+            (tracks / "ks_highlands" / "layout_drift" / "data").mkdir(parents=True)
+            (tracks / "ks_highlands" / "ui" / "layout_drift").mkdir(parents=True)
+            (tracks / "ks_highlands" / "ui" / "layout_drift" / "ui_track.json").write_text('{"name": "Drift"}', encoding="utf-8")
+            (tracks / "ks_highlands" / "layout_int" / "ai").mkdir(parents=True)
+            (tracks / "ks_highlands" / "layout_int" / "ai" / "fast_lane.ai").write_bytes(b"int-ai")
+            (tracks / "ks_highlands" / "ui" / "layout_int").mkdir(parents=True)
+            (tracks / "ks_highlands" / "ui" / "layout_int" / "ui_track.json").write_text('{"name": "Int"}', encoding="utf-8")
+
+            self.assertEqual(resolve_track_layout(str(ac_root), "ks_highlands", None, prefer_ai=True), "layout_int")
+            hl_support = check_track_ai_support(str(ac_root), "ks_highlands", None)
+            self.assertEqual(hl_support["layout_id"], "layout_int")
+            self.assertTrue(hl_support["has_ai_spline"])
+
+            # 2) ks_barcelona: disk has "gp" while DEFAULT_TRACK_LAYOUTS has "layout_gp"
+            (tracks / "ks_barcelona" / "gp" / "ai").mkdir(parents=True)
+            (tracks / "ks_barcelona" / "gp" / "ai" / "fast_lane.ai").write_bytes(b"bcn-gp-ai")
+            (tracks / "ks_barcelona" / "ui" / "gp").mkdir(parents=True)
+            (tracks / "ks_barcelona" / "ui" / "gp" / "ui_track.json").write_text('{"name": "GP"}', encoding="utf-8")
+            self.assertEqual(resolve_track_layout(str(ac_root), "ks_barcelona", "layout_gp", prefer_ai=True), "gp")
+
+            # 3) ks_laguna_seca: single-layout with root ai/ even when stale track_layout passed
+            (tracks / "ks_laguna_seca" / "ai").mkdir(parents=True)
+            (tracks / "ks_laguna_seca" / "ai" / "fast_lane.ai").write_bytes(b"ls-ai")
+            self.assertIsNone(resolve_track_layout(str(ac_root), "ks_laguna_seca", "layout_gp", prefer_ai=True))
+            ls_support = check_track_ai_support(str(ac_root), "ks_laguna_seca", "layout_gp")
+            self.assertIsNone(ls_support["layout_id"])
+            self.assertTrue(ls_support["has_ai_spline"])
+
+            # 4) Multi-layout track with AI spline only in root ai/ -> bridged into <layout>/ai/
+            (tracks / "ks_shared" / "ai").mkdir(parents=True)
+            (tracks / "ks_shared" / "ai" / "fast_lane.ai").write_bytes(b"shared-root-ai")
+            (tracks / "ks_shared" / "gp" / "data").mkdir(parents=True)
+            (tracks / "ks_shared" / "ui" / "gp").mkdir(parents=True)
+            (tracks / "ks_shared" / "ui" / "gp" / "ui_track.json").write_text('{"name": "GP"}', encoding="utf-8")
+
+            as_dir = root / "as_bin"
+            as_dir.mkdir(parents=True)
+            exe_name = "AssettoServer.exe" if os.name == "nt" else "AssettoServer"
+            exe_path = as_dir / exe_name
+            exe_path.write_bytes(b"exe")
+            work_dir = root / "servers"
+            work_dir.mkdir(parents=True)
+
+            state = MagicMock()
+            state.settings.content_folder = str(ac_root)
+            state.settings.server_backend = "assettoserver"
+            state.settings.assettoserver_path = str(exe_path)
+            state.settings.enable_csp = False
+            state.settings.udp_plugin_base_port = 11000
+            group = MagicMock()
+            group.rig_ids = []
+            group.track_layout = "layout_gp"
+            group.ai_mode = "race"
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 100
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.traffic_car_pool = []
+            group.weather_fx_enabled = True
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = True
+            group.qualy_enabled = False
+            group.race_enabled = True
+            group.penalties_enabled = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.allow_wrong_way = False
+            state.get_group.return_value = group
+
+            manager = ACServerManager(state=state, ac_server_path=str(exe_path))
+            manager._work_dir = str(work_dir)
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 6543
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res_bcn = manager.start_server(
+                    group_id="grp-bcn",
+                    group_name="BCN",
+                    track="ks_barcelona",
+                    cars=["valid_car"],
+                    ai_count=4,
+                )
+            self.assertEqual(res_bcn["status"], "success")
+            bcn_cfg = (work_dir / "grp-bcn" / "cfg" / "server_cfg.ini").read_text(encoding="utf-8")
+            bcn_extra = (work_dir / "grp-bcn" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
+            self.assertIn("CONFIG_TRACK=gp\n", bcn_cfg)
+            self.assertIn("EnableAi: true", bcn_extra)
+            self.assertEqual(manager._servers["grp-bcn"].track_layout, "gp")
+
+            # Verify _sync_server_content bridges root ai/ into layout/ai/
+            shared_srv = work_dir / "grp-shared"
+            manager._sync_server_content(
+                str(shared_srv), ["valid_car"], "ks_shared", enable_csp=False, patch_surfaces=False, track_layout="gp"
+            )
+            self.assertTrue((shared_srv / "content" / "tracks" / "ks_shared" / "gp" / "ai" / "fast_lane.ai").is_file())
+
 
 class TestUDPPluginBridge(unittest.TestCase):
     def test_encoders_and_incoming_packet_handlers(self) -> None:
@@ -1564,38 +1676,48 @@ class TestOvertakeHudAndScript(unittest.TestCase):
         distinct_mults: set[str] = set()
         for style in VALID_HUD_STYLES:
             for show_lb in (True, False):
-                lua = render_overtake_lua(min_speed_kph=95, show_leaderboard=show_lb, style=style)
-                for token in (
-                    "function script.update(dt)",
-                    "function script.drawUI()",
-                    "ac.getCar(0)",
-                    "REQUIRED_SPEED = 95",
-                    "NO HESI!",
-                    "NEAR MISS!",
-                    "CLOSE CALL!",
-                    "ONCOMING",
-                    "PTS",
-                    "Weight=",
-                    "Black",
-                    "ac.OnlineEvent",
-                    f"SHOW_LEADERBOARD = {'true' if show_lb else 'false'}",
-                    f'HUD_STYLE = "{style}"',
-                ):
-                    self.assertIn(token, lua, msg=f"style={style} lb={show_lb} missing {token}")
-
-                # Track multBg line so we prove all 3 themes have distinct colors
-                mult_line = next(line.strip() for line in lua.splitlines() if line.strip().startswith("multBg = "))
-                distinct_mults.add(mult_line)
-
-                if shutil.which("luac"):
-                    proc = subprocess.run(
-                        ["luac", "-p", "-"],
-                        input=lua,
-                        text=True,
-                        capture_output=True,
-                        check=False,
+                for penalties_on in (False, True):
+                    lua = render_overtake_lua(
+                        min_speed_kph=95,
+                        show_leaderboard=show_lb,
+                        style=style,
+                        penalties_enabled=penalties_on,
                     )
-                    self.assertEqual(proc.returncode, 0, msg=f"style={style} lb={show_lb}: {proc.stderr}")
+                    for token in (
+                        "function script.update(dt)",
+                        "function script.drawUI()",
+                        "ac.getCar(0)",
+                        "REQUIRED_SPEED = 95",
+                        "NO HESI!",
+                        "NEAR MISS!",
+                        "CLOSE CALL!",
+                        "ONCOMING",
+                        "PTS",
+                        "Weight=",
+                        "Black",
+                        "ac.OnlineEvent",
+                        "CORNER CUT! SCORE RESET",
+                        "wheelsOutside",
+                        f"SHOW_LEADERBOARD = {'true' if show_lb else 'false'}",
+                        f"PENALTIES_ENABLED = {'true' if penalties_on else 'false'}",
+                        f'HUD_STYLE = "{style}"',
+                    ):
+                        self.assertIn(token, lua, msg=f"style={style} lb={show_lb} pen={penalties_on} missing {token}")
+                    self.assertNotIn("CORSA OVERTAKE   •   PB", lua)
+
+                    # Track multBg line so we prove all 3 themes have distinct colors
+                    mult_line = next(line.strip() for line in lua.splitlines() if line.strip().startswith("multBg = "))
+                    distinct_mults.add(mult_line)
+
+                    if shutil.which("luac"):
+                        proc = subprocess.run(
+                            ["luac", "-p", "-"],
+                            input=lua,
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 0, msg=f"style={style} lb={show_lb} pen={penalties_on}: {proc.stderr}")
 
         self.assertEqual(len(distinct_mults), 3)
 
@@ -1698,7 +1820,7 @@ class TestOvertakeHudAndScript(unittest.TestCase):
             self.assertEqual(res["status"], "success")
             csp_opts = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
             self.assertIn(
-                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_nohesi_lb1.lua'\nREQUIRED = 0",
+                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_nohesi_lb1_p0.lua'\nREQUIRED = 0",
                 csp_opts,
             )
             extra_yml = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
@@ -1706,7 +1828,8 @@ class TestOvertakeHudAndScript(unittest.TestCase):
             self.assertIn("EnableClientMessages: true", extra_yml)
             self.assertIn("[SCRIPT_1]", str(preview["csp_extra_options"]))
 
-            # Custom style + leaderboard disabled emits variant URL
+            # Custom style + leaderboard disabled + penalties enabled emits variant URL
+            group.penalties_enabled = True
             with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
                 "apps.orchestrator.services.acserver.time.sleep"
             ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False), patch(
@@ -1724,9 +1847,10 @@ class TestOvertakeHudAndScript(unittest.TestCase):
             self.assertEqual(res_ridge["status"], "success")
             csp_ridge = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
             self.assertIn(
-                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_ridge_lb0.lua'\nREQUIRED = 0",
+                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_ridge_lb0_p1.lua'\nREQUIRED = 0",
                 csp_ridge,
             )
+            group.penalties_enabled = False
 
             # Disabling overtake_enabled removes [SCRIPT_1] and EnableClientMessages
             with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(

@@ -23,7 +23,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from apps.orchestrator.services.content_scanner import check_track_ai_support
+from apps.orchestrator.services.content_scanner import (
+    _has_spline_in_dir,
+    check_track_ai_support,
+    resolve_track_layout,
+)
 from apps.orchestrator.services.overtake_script import normalize_hud_style
 from apps.orchestrator.services.udp_plugin import ACServerUDPBridge
 from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS, UI_PORT
@@ -253,6 +257,7 @@ class ACServerInstance:
     process: subprocess.Popen[bytes] | None = None
     config_dir: str = ""
     track: str = "monza"
+    track_layout: str = ""
     cars: list[str] = field(default_factory=list)
     max_clients: int = 10
     ai_count: int = 0
@@ -432,6 +437,7 @@ class ACServerManager:
         group_name: str,
         track: str,
         cars: list[str],
+        track_layout: str | None = None,
         race_laps: int = 10,
         practice_time: int = 0,
         qualy_time: int = 10,
@@ -513,7 +519,8 @@ class ACServerManager:
 
         group = self.state.get_group(group_id)
         rig_ids = group.rig_ids if group else []
-        track_layout = group.track_layout if group else None
+        raw_tl = track_layout if track_layout is not None else (getattr(group, "track_layout", None) if group else None)
+        raw_track_layout = raw_tl if isinstance(raw_tl, str) else None
 
         # Resolve effective AI & WeatherFX configuration from args or group settings
         eff_ai_mode = (ai_mode or (getattr(group, "ai_mode", "race") if group else "race") or "race").lower()
@@ -595,8 +602,13 @@ class ACServerManager:
             eff_ai_count = max(0, ai_count)
 
         # Resolve effective track layout and validate track AI spline support before spawning AI/traffic
-        effective_track_layout = track_layout or DEFAULT_TRACK_LAYOUTS.get(track)
         ac_root = self._resolve_ac_root()
+        effective_track_layout = resolve_track_layout(
+            ac_root,
+            track,
+            raw_track_layout,
+            prefer_ai=(eff_ai_mode in ("race", "traffic") and eff_ai_count > 0),
+        )
         ac_content_cars = os.path.join(ac_root, "content", "cars")
         ai_warning: str | None = None
         if eff_ai_mode in ("race", "traffic") and eff_ai_count > 0:
@@ -772,9 +784,11 @@ class ACServerManager:
             if is_assettoserver and eff_overtake:
                 from shared.utils import get_local_ip
 
+                raw_pen = getattr(group, "penalties_enabled", False) if group else False
+                eff_penalties = bool(raw_pen) if isinstance(raw_pen, (bool, int)) else False
                 overtake_url = (
                     f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
-                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}.lua"
+                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}_p{1 if eff_penalties else 0}.lua"
                 )
             csp_ext_content = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
@@ -813,6 +827,7 @@ class ACServerManager:
             track,
             enable_csp=use_csp_track_hack,
             patch_surfaces=use_csp_track_hack,
+            track_layout=effective_track_layout,
         )
 
         # Copy/link companion DLLs/plugins required by the selected server binary
@@ -932,6 +947,7 @@ class ACServerManager:
                 process=proc,
                 config_dir=config_dir,
                 track=track,
+                track_layout=effective_track_layout or "",
                 cars=all_cars_list,
                 max_clients=total_slots,
                 ai_count=eff_ai_count,
@@ -1118,6 +1134,7 @@ class ACServerManager:
                 "server_name": f"Ridge - {server.group_name}",
                 "backend": server.backend,
                 "is_assettoserver": server.backend == "assettoserver",
+                "track_layout": server.track_layout,
                 "csp_features": list(server.csp_features) if server.backend == "assettoserver" else [],
             }
         return None
@@ -1196,7 +1213,13 @@ class ACServerManager:
         raw_base = getattr(self.state.settings, "udp_plugin_base_port", DEFAULT_UDP_PLUGIN_BASE_PORT)
         plugin_base = int(raw_base) if isinstance(raw_base, (int, str)) and str(raw_base).isdigit() else DEFAULT_UDP_PLUGIN_BASE_PORT
 
-        effective_track_layout = group.track_layout or DEFAULT_TRACK_LAYOUTS.get(group.track)
+        raw_group_tl = getattr(group, "track_layout", None)
+        effective_track_layout = resolve_track_layout(
+            self._resolve_ac_root(),
+            group.track,
+            raw_group_tl if isinstance(raw_group_tl, str) else None,
+            prefer_ai=(ai_mode in ("race", "traffic") and eff_ai_count > 0),
+        )
 
         # Generate in-memory previews dynamically when configs haven't been created on disk yet
         if not server_cfg:
@@ -1281,9 +1304,11 @@ class ACServerManager:
             if is_assettoserver and eff_overtake:
                 from shared.utils import get_local_ip
 
+                raw_pen = getattr(group, "penalties_enabled", False)
+                eff_penalties = bool(raw_pen) if isinstance(raw_pen, (bool, int)) else False
                 overtake_url = (
                     f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
-                    f"overtake_{eff_style}_lb{1 if eff_ov_lb else 0}.lua"
+                    f"overtake_{eff_style}_lb{1 if eff_ov_lb else 0}_p{1 if eff_penalties else 0}.lua"
                 )
             csp_extra_options = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
@@ -1311,6 +1336,7 @@ class ACServerManager:
         enable_csp: bool = False,
         *,
         patch_surfaces: bool | None = None,
+        track_layout: str | None = None,
     ) -> None:
         """Copy car/track data from main AC install into the server's content dir."""
         main_content = self._resolve_ac_content_dir()
@@ -1413,6 +1439,18 @@ class ACServerManager:
                             shutil.copytree(src_layout_ai, dst_layout_ai, dirs_exist_ok=True)
                 except Exception:
                     pass
+            # Bridge root ai/ into layout/ai/ when AssettoServer expects a layout-scoped spline
+            if track_layout:
+                src_root_ai = os.path.join(src, "ai")
+                dst_layout_dir = os.path.join(dst, track_layout)
+                dst_layout_ai = os.path.join(dst_layout_dir, "ai")
+                if os.path.isdir(src_root_ai) and not _has_spline_in_dir(dst_layout_dir) and _has_spline_in_dir(src):
+                    try:
+                        os.makedirs(dst_layout_ai, exist_ok=True)
+                        shutil.copytree(src_root_ai, dst_layout_ai, dirs_exist_ok=True)
+                        logger.info("Copied root AI spline into layout dir: %s/%s/ai", track_base, track_layout)
+                    except Exception as e:
+                        logger.warning("Failed to bridge root AI spline into %s/%s/ai: %s", track_base, track_layout, e)
         else:
             logger.warning("Track '%s' not found in main AC content: %s", track_base, src)
 

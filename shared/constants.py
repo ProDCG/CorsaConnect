@@ -193,11 +193,14 @@ CSP_WEATHER_FX_NAMES: dict[str, str] = {
 
 DEFAULT_TRACK_LAYOUTS: dict[str, str] = {
     "ks_nordschleife": "nordschleife",
+    "ks_nurburgring": "layout_gp_a",
     "ks_silverstone": "gp",
     "ks_brands_hatch": "gp",
     "ks_red_bull_ring": "layout_gp",
-    "ks_vallelunga": "extended",
-    "highlands": "highlands",
+    "ks_vallelunga": "extended_circuit",
+    "ks_highlands": "layout_int",
+    "ks_black_cat_county": "layout_int",
+    "ks_monza66": "full",
     "ks_barcelona": "layout_gp",
 }
 
