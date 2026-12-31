@@ -259,13 +259,17 @@ def create_router(state: AppState) -> APIRouter:
         interval: int = 15,
     ) -> PlainTextResponse:
         """Serve the self-hosted Ghost Spectator Auto-Director Lua script."""
+        from shared.utils import get_local_ip
+
         d_mode = normalize_director_mode(director_mode)
         c_mode = normalize_camera_mode(camera_mode)
+        pos_url = f"http://{get_local_ip()}:{UI_PORT}/api/leaderboard/position"
         return PlainTextResponse(
             content=render_director_lua(
                 director_mode=d_mode,
                 camera_mode=c_mode,
                 switch_interval_sec=interval,
+                position_report_url=pos_url,
             ),
             media_type="text/plain; charset=utf-8",
             headers={"Cache-Control": "no-store"},
@@ -278,11 +282,15 @@ def create_router(state: AppState) -> APIRouter:
         interval: int = 15,
     ) -> PlainTextResponse:
         """Serve default Ghost Spectator Auto-Director Lua script."""
+        from shared.utils import get_local_ip
+
+        pos_url = f"http://{get_local_ip()}:{UI_PORT}/api/leaderboard/position"
         return PlainTextResponse(
             content=render_director_lua(
                 director_mode=normalize_director_mode(mode),
                 camera_mode=normalize_camera_mode(cam),
                 switch_interval_sec=interval,
+                position_report_url=pos_url,
             ),
             media_type="text/plain; charset=utf-8",
             headers={"Cache-Control": "no-store"},

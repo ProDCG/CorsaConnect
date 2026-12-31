@@ -17,12 +17,14 @@ _DIRECTOR_LUA_TEMPLATE = r"""-- CorsaConnect Smart Auto-Director (CSP Online Ser
 local DIRECTOR_MODE = "__DIRECTOR_MODE__"
 local CAMERA_MODE = "__CAMERA_MODE__"
 local SWITCH_INTERVAL = __SWITCH_INTERVAL__
+local POSITION_REPORT_URL = "__POSITION_REPORT_URL__"
 local CAM_SWITCH_INTERVAL = 18.0
 local LEADER_MIN_HOLD = 10.0
 
 local elapsed = 0.0
 local switchTimer = 0.0
 local camTimer = 0.0
+local posReportTimer = 0.0
 local focusedIdx = -1
 local cycleCursor = 0
 local camStep = 1
@@ -274,11 +276,70 @@ local function drawTextW(text, fontSize, x, y, color, weight)
     popFont(pushed)
 end
 
-local function updateDirector(dt)
-    if not checkIsSpectator() then
+local function jsonEscape(str)
+    local s = tostring(str or "")
+    s = string.gsub(s, "\\", "\\\\")
+    s = string.gsub(s, '"', '\\"')
+    s = string.gsub(s, "\r", "")
+    s = string.gsub(s, "\n", " ")
+    return s
+end
+
+local function reportPlayerPosition(dt)
+    if POSITION_REPORT_URL == "" or not web or not web.post or not ac or not ac.getSim or not ac.getCar then
         return
     end
+    posReportTimer = posReportTimer + dt
+    if posReportTimer < 0.5 then
+        return
+    end
+    local sim = ac.getSim()
+    if not sim then
+        return
+    end
+    local okMenu, inMenu = pcall(function() return sim.isInMainMenu end)
+    local okRep, inReplay = pcall(function() return sim.isReplayActive end)
+    if (okMenu and inMenu) or (okRep and inReplay) then
+        return
+    end
+    local okCar, pCar = pcall(ac.getCar, 0)
+    if not okCar or not pCar then
+        return
+    end
+    local okPos, pos = pcall(function() return pCar.position end)
+    if not okPos or not pos then
+        return
+    end
+    local px = tonumber(pos.x) or 0.0
+    local py = tonumber(pos.y) or 0.0
+    local pz = tonumber(pos.z) or 0.0
+    if math.abs(px) < 0.01 and math.abs(py) < 0.01 and math.abs(pz) < 0.01 then
+        return
+    end
+    posReportTimer = 0.0
+    local selfName = getCarName(0, pCar)
+    if isAiOrTrafficName(selfName) then
+        return
+    end
+    local okSpd, rawSpd = pcall(function() return pCar.speedKmh end)
+    local spd = (okSpd and tonumber(rawSpd)) or 0.0
+    local okSpl, rawSpl = pcall(function() return pCar.splinePosition end)
+    local normPos = (okSpl and tonumber(rawSpl)) and math.max(0.0, math.min(1.0, tonumber(rawSpl))) or 0.0
+    local body = string.format(
+        '{"driver_name":"%s","world_pos":[%.2f,%.2f,%.2f],"speed_kph":%.1f,"normalized_pos":%.4f}',
+        jsonEscape(selfName),
+        px, py, pz, spd, normPos
+    )
+    pcall(web.post, POSITION_REPORT_URL, { ["Content-Type"] = "application/json" }, body, function() end)
+end
+
+local function updateDirector(dt)
     if not dt or dt <= 0 or dt > 0.5 then
+        return
+    end
+    if not checkIsSpectator() then
+        -- Regular player rigs do zero camera/UI work; only share live map coordinates
+        reportPlayerPosition(dt)
         return
     end
     if DIRECTOR_MODE == "manual" then
@@ -425,14 +486,19 @@ def render_director_lua(
     director_mode: str = "auto",
     camera_mode: str = "mix",
     switch_interval_sec: int = 15,
+    position_report_url: str = "",
 ) -> str:
     """Render the self-hosted CSP online Auto-Director Lua script."""
+    import re
+
     d_mode = normalize_director_mode(director_mode)
     c_mode = normalize_camera_mode(camera_mode)
     interval = max(5, min(60, int(switch_interval_sec)))
+    cleaned_pos_url = re.sub(r'["\\\r\n]+', "", str(position_report_url or "")).strip()
     return (
         _DIRECTOR_LUA_TEMPLATE
         .replace("__DIRECTOR_MODE__", d_mode)
         .replace("__CAMERA_MODE__", c_mode)
         .replace("__SWITCH_INTERVAL__", str(interval))
+        .replace("__POSITION_REPORT_URL__", cleaned_pos_url)
     )

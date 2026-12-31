@@ -4,6 +4,7 @@ import {
     PlaySquare,
     Layers,
     Car,
+    Map,
     Gauge,
     Trophy,
     UserCheck,
@@ -39,8 +40,9 @@ export const Sidebar: React.FC<{
     const navItems: NavItem[] = [
         { id: 'dashboard', label: 'Dashboard', path: '/', icon: LayoutDashboard },
         { id: 'launcher', label: 'Launcher', path: '/launcher', icon: PlaySquare, badge: activeRigs.length > 0 ? activeRigs.length : undefined },
-        { id: 'groups', label: 'Groups & Lineups', path: '/groups', icon: Layers, badge: groups.length > 0 ? groups.length : undefined },
+        { id: 'groups', label: 'Session Management', path: '/groups', icon: Layers, badge: groups.length > 0 ? groups.length : undefined },
         { id: 'cars', label: 'Fleet & Cars', path: '/cars', icon: Car },
+        { id: 'maps', label: 'Maps', path: '/maps', icon: Map },
         { id: 'monitor', label: 'Telemetry Monitor', path: '/monitor', icon: Gauge },
         { id: 'leaderboard', label: 'Leaderboard', path: '/leaderboard', icon: Trophy },
         { id: 'drivers', label: 'Drivers & Check-in', path: '/drivers', icon: UserCheck },
@@ -164,9 +166,8 @@ export const Sidebar: React.FC<{
                         <div className="flex items-center justify-between text-[11px] text-white/50 px-1 pt-1">
                             <span className="flex items-center gap-2">
                                 <span className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
-                                <span>{isConnected ? 'Live Stream' : 'Offline'}</span>
+                                <span>{isConnected ? 'Connected' : 'Offline'}</span>
                             </span>
-                            <span className="font-mono text-[10px] text-white/30">1 Hz</span>
                         </div>
                     </>
                 ) : (

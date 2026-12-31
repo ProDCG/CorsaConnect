@@ -205,7 +205,10 @@ export function projectWorldToFittedPercent(
         return null
     }
 
-    const [wx, , wz] = worldPos
+    const [wx, wy, wz] = worldPos
+    if (Math.abs(wx) < 0.001 && Math.abs(wy) < 0.001 && Math.abs(wz) < 0.001) {
+        return null
+    }
     const rawPx = (wx + mapInfo.x_offset) / mapInfo.scale_factor
     const rawPy = (wz + mapInfo.z_offset) / mapInfo.scale_factor
 

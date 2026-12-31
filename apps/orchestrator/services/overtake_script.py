@@ -123,6 +123,7 @@ local lbLastSentScore = -1
 local lbLastSentPB = -1
 local lbLastSentCombo10 = -1
 local reportTimer = 0.0
+local posReportTimer = 0.0
 local reportLastScore = -1
 local reportLastPB = -1
 
@@ -217,27 +218,60 @@ local function reportScoreToOrchestrator(force)
     if isSpectatorName(selfName) then
         return
     end
+    local posJson = ""
+    local speedKmh = 0.0
+    local normPos = 0.0
+    local hasValidPos = false
+    if ac and ac.getCar then
+        local okP, pCar = pcall(ac.getCar, 0)
+        if okP and pCar then
+            local okPos, pos = pcall(function() return pCar.position end)
+            if okPos and pos then
+                local px = tonumber(pos.x) or 0.0
+                local py = tonumber(pos.y) or 0.0
+                local pz = tonumber(pos.z) or 0.0
+                if math.abs(px) >= 0.01 or math.abs(py) >= 0.01 or math.abs(pz) >= 0.01 then
+                    hasValidPos = true
+                    posJson = string.format(',"world_pos":[%.2f,%.2f,%.2f]', px, py, pz)
+                end
+            end
+            local okSpd, sVal = pcall(function() return pCar.speedKmh end)
+            if okSpd and tonumber(sVal) then
+                speedKmh = tonumber(sVal)
+            end
+            local okSpl, spVal = pcall(function() return pCar.splinePosition end)
+            if okSpl and tonumber(spVal) then
+                normPos = math.max(0.0, math.min(1.0, tonumber(spVal)))
+            end
+        end
+    end
     local curScore = math.max(0, math.floor(score))
     local curPB = math.max(0, math.floor(pb))
     local changed = (curScore ~= reportLastScore) or (curPB ~= reportLastPB)
-    if not force and not (changed and reportTimer >= 1.0) and not (curScore > 0 and reportTimer >= 3.0) then
+    local shouldScoreSend = force or (changed and reportTimer >= 1.0) or (curScore > 0 and reportTimer >= 3.0)
+    local shouldPosSend = hasValidPos and posReportTimer >= 0.5
+    if not shouldScoreSend and not shouldPosSend then
         return
     end
-    if curScore == 0 and curPB == 0 and not force then
+    if curScore == 0 and curPB == 0 and not hasValidPos and not force then
         return
     end
     reportTimer = 0.0
+    posReportTimer = 0.0
     reportLastScore = curScore
     reportLastPB = curPB
     local body = string.format(
-        '{"driver_name":"%s","score":%d,"best_score":%d,"combo":%.2f,"overtakes":%d,"near_misses":%d,"session_id":"%s"}',
+        '{"driver_name":"%s","score":%d,"best_score":%d,"combo":%.2f,"overtakes":%d,"near_misses":%d,"session_id":"%s","speed_kph":%.1f,"normalized_pos":%.4f%s}',
         jsonEscape(selfName),
         curScore,
         curPB,
         combo,
         overtakeCount,
         nearMissCount,
-        jsonEscape(SESSION_ID)
+        jsonEscape(SESSION_ID),
+        speedKmh,
+        normPos,
+        posJson
     )
     pcall(web.post, REPORT_URL, { ["Content-Type"] = "application/json" }, body, function() end)
 end
@@ -476,6 +510,7 @@ local function updateInner(dt)
     simTime = simTime + dt
     lbBroadcastTimer = lbBroadcastTimer + dt
     reportTimer = reportTimer + dt
+    posReportTimer = posReportTimer + dt
 
     -- Advance visual timers and popups even while waiting between events
     if pitGrace > 0 then

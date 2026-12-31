@@ -292,12 +292,24 @@ class ACServerUDPBridge:
         logger.info("UDP plugin bridge stopped for '%s'", self.group_name)
 
     def _listen_loop(self) -> None:
+        last_retry_at = 0.0
         while self._running and self._sock:
             try:
                 data, _ = self._sock.recvfrom(4096)
                 if data:
                     self.handle_packet(data)
             except socket.timeout:
+                now = time.time()
+                if now - last_retry_at >= 5.0:
+                    with self._lock:
+                        has_cars = bool(self.connected_cars)
+                        newest_pos = max(
+                            (float(p.get("updated_at") or 0) for p in self.car_positions.values()),
+                            default=0.0,
+                        )
+                    if has_cars and (now - newest_pos) >= 5.0:
+                        self.request_realtime_pos(200)
+                        last_retry_at = now
                 continue
             except OSError:
                 if self._running:
@@ -377,6 +389,10 @@ class ACServerUDPBridge:
 
     def restart_session(self) -> bool:
         return self._send_packet(encode_restart_session())
+
+    def request_realtime_pos(self, interval_ms: int = 200) -> bool:
+        """Ask the server to stream ACSP_CAR_UPDATE packets at interval_ms."""
+        return self._send_packet(encode_realtimepos_interval(interval_ms))
 
     # ------------------------------------------------------------------
     # Incoming packet parser
@@ -493,6 +509,7 @@ class ACServerUDPBridge:
             with self._lock:
                 self.connected_cars[car_id] = conn
                 self.recent_events.append({"event": "connect", **conn, "timestamp": now})
+            self.request_realtime_pos(200)
             return {"type": "ACSP_NEW_CONNECTION", **conn}
 
         if packet_id == ACSP_CONNECTION_CLOSED:
@@ -533,6 +550,7 @@ class ACServerUDPBridge:
             with self._lock:
                 if car_id in self.connected_cars:
                     self.connected_cars[car_id]["loaded"] = True
+            self.request_realtime_pos(200)
             return {"type": "ACSP_CLIENT_LOADED", "car_id": car_id}
 
         if packet_id == ACSP_LAP_COMPLETED:

@@ -365,17 +365,17 @@ export const DriversModule: React.FC = () => {
                         disabled={isBusy}
                         onClick={handleSyncAllDatabases}
                         className="px-3.5 py-2 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 rounded-xl text-xs font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1.5 transition-all disabled:opacity-50"
-                        title="Sync local SQLite database with remote Ridge VPS database"
+                        title="Sync local records with cloud"
                     >
                         <UploadCloud size={15} className={isBusy ? 'animate-bounce' : ''} />
-                        Sync Local &amp; Remote DB
+                        Sync Local &amp; Cloud
                     </button>
                     <button
                         onClick={() => setShowExplorer(!showExplorer)}
                         className="px-3.5 py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-xs font-bold uppercase tracking-wider text-white/80 flex items-center gap-1.5 transition-all"
                     >
                         <Globe size={15} className="text-indigo-400" />
-                        {showExplorer ? 'Hide VPS Explorer' : 'VPS Leaderboard & Driver Lookup'}
+                        {showExplorer ? 'Hide Cloud Lookup' : 'Cloud Leaderboard & Driver Lookup'}
                     </button>
                     <button
                         onClick={() => {
@@ -571,7 +571,7 @@ export const DriversModule: React.FC = () => {
                                         disabled={isBusy}
                                         onClick={() => handlePollCheckins(activeSessionObj.session_id)}
                                         className="px-3 py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-xs font-bold text-white flex items-center gap-1.5"
-                                        title="Poll index.php?r=api/session-checkins"
+                                        title="Check for new driver check-ins"
                                     >
                                         <RefreshCw size={13} className={isBusy ? 'animate-spin' : ''} />
                                         Poll Claims
@@ -694,7 +694,7 @@ export const DriversModule: React.FC = () => {
             {showExplorer && (
                 <div className="bg-ridge-panel/80 border border-white/15 rounded-2xl p-5 space-y-4">
                     <h4 className="text-xs font-black uppercase tracking-wider text-indigo-300 flex items-center gap-2">
-                        <Globe size={15} /> Ridge VPS Public API Explorer (`api/leaderboard` &amp; `api/driver`)
+                        <Globe size={15} /> Cloud Leaderboard &amp; Driver Lookup
                     </h4>
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                         <div className="bg-black/30 p-4 rounded-xl border border-white/10 space-y-3">
@@ -735,7 +735,7 @@ export const DriversModule: React.FC = () => {
                                 }}
                                 className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold"
                             >
-                                Fetch VPS Leaderboard
+                                Fetch Cloud Leaderboard
                             </button>
                         </div>
 
@@ -835,7 +835,7 @@ export const DriversModule: React.FC = () => {
                                                         setShowExplorer(true)
                                                     }}
                                                     className="hover:text-indigo-400 underline decoration-dotted"
-                                                    title="Inspect driver in VPS Explorer"
+                                                    title="Inspect driver in cloud lookup"
                                                 >
                                                     {d.driver_uuid}
                                                 </button>

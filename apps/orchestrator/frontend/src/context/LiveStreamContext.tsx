@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react'
-import { Rig, RigGroup, LeaderboardEntry, StreamSnapshot } from '../types'
+import { Rig, RigGroup, LeaderboardEntry, StreamSnapshot, AdminCommsStatus } from '../types'
 
 interface LiveStreamContextType {
     snapshot: StreamSnapshot | null
@@ -10,6 +10,7 @@ interface LiveStreamContextType {
     activeSession: any
     top10Today: LeaderboardEntry[]
     top10AllTime: LeaderboardEntry[]
+    adminComms: AdminCommsStatus | null
     refresh: () => void
 }
 
@@ -22,6 +23,7 @@ const LiveStreamContext = createContext<LiveStreamContextType>({
     activeSession: null,
     top10Today: [],
     top10AllTime: [],
+    adminComms: null,
     refresh: () => {},
 })
 
@@ -32,10 +34,11 @@ export const LiveStreamProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     // Fallback manual fetch
     const fetchState = useCallback(async () => {
         try {
-            const [rigsRes, groupsRes, serverRes] = await Promise.all([
+            const [rigsRes, groupsRes, serverRes, commsRes] = await Promise.all([
                 fetch('/rigs').then(r => r.ok ? r.json() : []).catch(() => []),
                 fetch('/groups').then(r => r.ok ? r.json() : []).catch(() => []),
                 fetch('/server/status').then(r => r.ok ? r.json() : { status: 'offline' }).catch(() => ({ status: 'offline' })),
+                fetch('/api/mumble/admin/status').then(r => r.ok ? r.json() : null).catch(() => null),
             ])
             setSnapshot(prev => ({
                 timestamp: Date.now() / 1000,
@@ -50,6 +53,7 @@ export const LiveStreamProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 active_session: prev?.active_session || null,
                 top_10_today: prev?.top_10_today || [],
                 top_10_all_time: prev?.top_10_all_time || [],
+                admin_comms: commsRes || prev?.admin_comms || null,
                 health: {
                     heartbeats_ok: true,
                     telemetry_ok: true,
@@ -122,6 +126,7 @@ export const LiveStreamProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const activeSession = snapshot?.active_session || null
     const top10Today = snapshot?.top_10_today || []
     const top10AllTime = snapshot?.top_10_all_time || []
+    const adminComms = snapshot?.admin_comms || null
 
     return (
         <LiveStreamContext.Provider
@@ -134,6 +139,7 @@ export const LiveStreamProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                 activeSession,
                 top10Today,
                 top10AllTime,
+                adminComms,
                 refresh: fetchState,
             }}
         >

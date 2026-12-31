@@ -224,7 +224,7 @@ export const CarsModule: React.FC = () => {
                             Fleet Authorization & Vehicle Pool
                         </h2>
                         <p className="text-xs text-white/50">
-                            Enable or disable cars available across all racing groups and manage class subtype presets.
+                            Select available cars and manage car presets.
                         </p>
                     </div>
                 </div>
@@ -379,7 +379,7 @@ export const CarsModule: React.FC = () => {
                 {isLoading ? (
                     <div className="col-span-full py-16 text-center text-white/40">
                         <RefreshCw size={24} className="animate-spin mx-auto mb-2 text-indigo-400" />
-                        Scanning master content car catalogs...
+                        Loading cars...
                     </div>
                 ) : filteredCars.length === 0 ? (
                     <div className="col-span-full py-16 text-center text-white/40">

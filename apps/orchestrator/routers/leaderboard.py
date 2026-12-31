@@ -163,13 +163,22 @@ def create_router(state: AppState) -> APIRouter:
         state.clear_active_session(session_id=sid)
         return {"status": "success"}
 
-    @router.post("/leaderboard/overtake")
-    async def record_overtake_score(payload: dict[str, object], request: Request = None) -> dict[str, object]:
-        """Ingest live No Hesi / overtake score updates from rigs or tests."""
-        driver_name = str(payload.get("driver_name") or "").strip()
-        if _is_excluded_driver(driver_name):
-            return {"status": "ignored", "reason": "bot_or_spectator"}
+    def _parse_world_pos(raw: object) -> list[float] | None:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 3:
+            return None
+        try:
+            x, y, z = float(raw[0]), float(raw[1]), float(raw[2])
+        except (ValueError, TypeError):
+            return None
+        if abs(x) < 0.001 and abs(y) < 0.001 and abs(z) < 0.001:
+            return None
+        return [round(x, 2), round(y, 2), round(z, 2)]
 
+    def _resolve_rig_and_group(
+        payload: dict[str, object],
+        request: Request | None,
+    ) -> tuple[str, dict[str, object] | None, str, str, list[str]]:
+        driver_name = str(payload.get("driver_name") or "").strip()
         client_ip = ""
         if request is not None:
             client = getattr(request, "client", None)
@@ -223,8 +232,77 @@ def create_router(state: AppState) -> APIRouter:
         if not group_id and len(running_srv_ids) == 1:
             group_id = running_srv_ids[0]
 
-        group = state.get_group(group_id) if group_id else None
         resolved_driver = driver_name or str((rig_obj or {}).get("driver_name") or rig_id)
+        return rig_id, rig_obj, group_id, resolved_driver, running_srv_ids
+
+    @router.post("/leaderboard/position")
+    async def record_live_position(payload: dict[str, object], request: Request = None) -> dict[str, object]:
+        """Ingest lightweight live world coordinates from Lua server scripts for the /lobby map."""
+        driver_name = str(payload.get("driver_name") or "").strip()
+        if _is_excluded_driver(driver_name):
+            return {"status": "ignored", "reason": "bot_or_spectator"}
+        world_pos = _parse_world_pos(payload.get("world_pos"))
+        if world_pos is None:
+            return {"status": "ignored", "reason": "missing_world_pos"}
+
+        rig_id, _rig_obj, group_id, resolved_driver, _running = _resolve_rig_and_group(payload, request)
+        speed_kph = None
+        if payload.get("speed_kph") is not None:
+            try:
+                speed_kph = round(float(str(payload["speed_kph"])), 1)
+            except (ValueError, TypeError):
+                speed_kph = None
+        norm_pos = None
+        if payload.get("normalized_pos") is not None:
+            try:
+                norm_pos = round(max(0.0, min(1.0, float(str(payload["normalized_pos"])))), 4)
+            except (ValueError, TypeError):
+                norm_pos = None
+
+        state.update_live_position(
+            rig_id,
+            driver_name=resolved_driver,
+            group_id=group_id or None,
+            world_pos=world_pos,
+            speed_kph=speed_kph,
+            normalized_pos=norm_pos,
+            source=str(payload.get("source") or "lua"),
+        )
+        return {"status": "success", "rig_id": rig_id}
+
+    @router.post("/leaderboard/overtake")
+    async def record_overtake_score(payload: dict[str, object], request: Request = None) -> dict[str, object]:
+        """Ingest live No Hesi / overtake score updates from rigs or tests."""
+        driver_name = str(payload.get("driver_name") or "").strip()
+        if _is_excluded_driver(driver_name):
+            return {"status": "ignored", "reason": "bot_or_spectator"}
+
+        rig_id, rig_obj, group_id, resolved_driver, running_srv_ids = _resolve_rig_and_group(payload, request)
+        group = state.get_group(group_id) if group_id else None
+
+        world_pos = _parse_world_pos(payload.get("world_pos"))
+        if world_pos is not None:
+            speed_val = None
+            if payload.get("speed_kph") is not None:
+                try:
+                    speed_val = round(float(str(payload["speed_kph"])), 1)
+                except (ValueError, TypeError):
+                    speed_val = None
+            norm_val = None
+            if payload.get("normalized_pos") is not None:
+                try:
+                    norm_val = round(max(0.0, min(1.0, float(str(payload["normalized_pos"])))), 4)
+                except (ValueError, TypeError):
+                    norm_val = None
+            state.update_live_position(
+                rig_id,
+                driver_name=resolved_driver,
+                group_id=group_id or None,
+                world_pos=world_pos,
+                speed_kph=speed_val,
+                normalized_pos=norm_val,
+                source=str(payload.get("source") or "lua"),
+            )
 
         all_sessions = state.get_all_sessions()
         known_sids = {str(s.get("session_id")) for s in all_sessions if s.get("session_id")}
@@ -327,6 +405,12 @@ def create_router(state: AppState) -> APIRouter:
         overtake_all_time = state.leaderboard_db.get_overtake_all_time(limit=10)
         overtake_today = state.leaderboard_db.get_overtake_today(limit=10)
         live_overtakes = state.get_all_live_overtakes()
+        now_ts = time.time()
+        live_positions = {
+            rid: pos
+            for rid, pos in state.get_all_live_positions().items()
+            if (now_ts - float(pos.get("updated_at") or 0)) <= 15.0
+        }
 
         def _is_spectator_name(name: object) -> bool:
             return _is_excluded_driver(name)
@@ -398,20 +482,39 @@ def create_router(state: AppState) -> APIRouter:
             world_pos = None
             speed_kph = None
             norm_pos = None
-            if group_id and group_id in udp_positions_by_group:
-                d_low = d_name.lower()
-                r_low = rid.lower()
+            d_low = d_name.lower()
+            r_low = rid.lower()
+            # 1) Direct live Lua position feed (works immediately on both No Hesi and regular races)
+            lp = live_positions.get(rid)
+            if lp is None and d_low:
+                for cand_pos in live_positions.values():
+                    cp_name = str(cand_pos.get("driver_name") or "").strip().lower()
+                    if cp_name and (cp_name == d_low or (r_low and cp_name.endswith(r_low))):
+                        lp = cand_pos
+                        break
+            if lp is not None:
+                parsed_lp = _parse_world_pos(lp.get("world_pos"))
+                if parsed_lp is not None:
+                    world_pos = parsed_lp
+                    speed_kph = lp.get("speed_kph")
+                    norm_pos = lp.get("normalized_pos")
+            # 2) Dedicated server ACSP_CAR_UPDATE position feed
+            if world_pos is None and group_id and group_id in udp_positions_by_group:
                 for p in udp_positions_by_group[group_id]:
                     p_name = str(p.get("driver_name") or "").strip()
                     p_low = p_name.lower()
                     if p_low and (p_low == d_low or p_low == r_low or (r_low and p_low.endswith(r_low))):
-                        world_pos = p.get("world_pos")
-                        speed_kph = p.get("speed_kph")
-                        norm_pos = p.get("normalized_pos")
-                        break
+                        parsed_udp = _parse_world_pos(p.get("world_pos"))
+                        if parsed_udp is not None:
+                            world_pos = parsed_udp
+                            speed_kph = p.get("speed_kph")
+                            norm_pos = p.get("normalized_pos")
+                            break
+            # 3) Rig shared-memory telemetry fallback
             if world_pos is None and isinstance(telem, dict):
-                if isinstance(telem.get("world_pos"), list) and len(telem["world_pos"]) >= 3:
-                    world_pos = telem["world_pos"]
+                parsed_tel = _parse_world_pos(telem.get("world_pos"))
+                if parsed_tel is not None:
+                    world_pos = parsed_tel
                 if telem.get("normalized_pos") is not None:
                     norm_pos = telem.get("normalized_pos")
                 vel = telem.get("velocity")
@@ -508,6 +611,32 @@ def create_router(state: AppState) -> APIRouter:
                     "rig_id": rid,
                     "car": ot.get("car"),
                     "track": ot.get("track") or track,
+                    "group_name": group_name,
+                    "best_lap_time_ms": None,
+                    "gap_ms": 0,
+                    "total_laps": 0,
+                    "last_lap_time_ms": None,
+                    "timestamp": None,
+                })
+                existing_rids.add(rid)
+                if d_name:
+                    existing_names.add(d_name.lower())
+            for rid, lp in live_positions.items():
+                lp_gid = str(lp.get("group_id") or "")
+                if not (group_id and lp_gid == group_id):
+                    continue
+                d_name = str(lp.get("driver_name") or "").strip()
+                if _is_excluded_driver(d_name):
+                    continue
+                if rid in existing_rids or (d_name and d_name.lower() in existing_names):
+                    continue
+                rig_lp = state.get_rig(rid)
+                raw_drivers.append({
+                    "position": len(raw_drivers) + 1,
+                    "driver_name": d_name or rid,
+                    "rig_id": rid,
+                    "car": (rig_lp or {}).get("selected_car"),
+                    "track": track,
                     "group_name": group_name,
                     "best_lap_time_ms": None,
                     "gap_ms": 0,
@@ -801,7 +930,7 @@ def create_router(state: AppState) -> APIRouter:
             "active_rigs": active_rigs,
             "active_servers": active_servers_payload,
             "total_rigs": len(state.get_rigs()),
-            "server_status": state.server_status,
+            "server_status": "online" if running_servers else "offline",
             "sessions": sessions_data,
             "current_session": sessions_data[0] if sessions_data else None,
         }

@@ -35,6 +35,7 @@ class AppState:
         self._groups: dict[str, RigGroup] = {}
         self._car_pool: list[str] = list(DEFAULT_CAR_POOL)
         self._map_pool: list[str] = []  # Default: empty (all deselected)
+        self._map_categories: dict[str, list[str]] = {"racing": [], "nohesi": []}
         self._branding: Branding = Branding()
         self._settings: GlobalSettings = GlobalSettings()
         self._leaderboard: list[LeaderboardEntry] = []
@@ -51,6 +52,7 @@ class AppState:
         self._finalized_sessions: set[str] = set()
         self._notified_start_sessions: set[str] = set()
         self.live_overtake_scores: dict[str, dict[str, object]] = {}
+        self.live_positions: dict[str, dict[str, object]] = {}
         self.ac_server_manager: object | None = None
 
         # Persistence
@@ -65,6 +67,7 @@ class AppState:
         self._groups_file = os.path.join(self._data_dir, "groups.json")
         self._car_pool_file = os.path.join(self._data_dir, "car_pool.json")
         self._map_pool_file = os.path.join(self._data_dir, "map_pool.json")
+        self._map_categories_file = os.path.join(self._data_dir, "map_categories.json")
         self._settings_file = os.path.join(self._data_dir, "settings.json")
         self._branding_file = os.path.join(self._data_dir, "branding.json")
         self._mumble_assignments_file = os.path.join(self._data_dir, "mumble_assignments.json")
@@ -108,7 +111,7 @@ class AppState:
             try:
                 with open(self._groups_file) as f:
                     raw = json.load(f)
-                # Migrate old car IDs
+                # Migrate old car IDs and legacy multiplayer/solo group modes
                 for g in raw:
                     if "car_pool" in g:
                         g["car_pool"] = [
@@ -116,6 +119,17 @@ class AppState:
                             if c == "ks_porsche_911_gt3_r" else c
                             for c in g["car_pool"]
                         ]
+                    raw_mode = str(g.get("mode") or "").strip().lower()
+                    raw_ai_mode = str(g.get("ai_mode") or "").strip().lower()
+                    if raw_mode in ("nohesi", "no_hesi", "traffic") or (
+                        raw_mode == "multiplayer" and raw_ai_mode == "traffic"
+                    ):
+                        g["mode"] = "nohesi"
+                        g["ai_mode"] = "traffic"
+                    else:
+                        g["mode"] = "racing"
+                        if raw_ai_mode == "traffic":
+                            g["ai_mode"] = "off"
                 self._groups = {g["id"]: RigGroup(**g) for g in raw}
                 self._save_groups()  # persist the migration
             except Exception:
@@ -140,6 +154,20 @@ class AppState:
                     logger.info("Loaded map pool: %d maps", len(self._map_pool))
             except Exception:
                 logger.warning("Could not load map pool, starting empty")
+
+        if os.path.exists(self._map_categories_file):
+            try:
+                with open(self._map_categories_file) as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self._map_categories = self._normalize_map_categories(data)
+                    logger.info(
+                        "Loaded map categories: %d racing, %d nohesi",
+                        len(self._map_categories["racing"]),
+                        len(self._map_categories["nohesi"]),
+                    )
+            except Exception:
+                logger.warning("Could not load map categories, starting empty")
 
         if os.path.exists(self._settings_file):
             try:
@@ -200,6 +228,26 @@ class AppState:
 
     def _save_map_pool(self) -> None:
         self._atomic_save_json(self._map_pool_file, self._map_pool)
+
+    @staticmethod
+    def _normalize_map_categories(raw: dict[str, object]) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {"racing": [], "nohesi": []}
+        for key in ("racing", "nohesi"):
+            items = raw.get(key, [])
+            if not isinstance(items, list):
+                continue
+            seen: set[str] = set()
+            clean: list[str] = []
+            for item in items:
+                val = str(item or "").strip()
+                if val and val not in seen:
+                    seen.add(val)
+                    clean.append(val)
+            out[key] = clean
+        return out
+
+    def _save_map_categories(self) -> None:
+        self._atomic_save_json(self._map_categories_file, self._map_categories)
 
     def _save_settings(self) -> None:
         self._atomic_save_json(self._settings_file, self._settings.model_dump())
@@ -333,8 +381,40 @@ class AppState:
         with self._lock:
             return self._groups.get(group_id)
 
-    def create_group(self, name: str, mode: str = "multiplayer", voice_channel: str | None = None) -> RigGroup:
-        group = RigGroup(name=name, mode=mode, voice_channel=voice_channel)
+    def create_group(self, name: str, mode: str = "racing", voice_channel: str | None = None) -> RigGroup:
+        raw_mode = str(mode or "racing").strip().lower()
+        if raw_mode == "solo":
+            group = RigGroup(name=name, mode="solo", voice_channel=voice_channel)
+        elif raw_mode in ("nohesi", "no_hesi", "traffic"):
+            default_track = self._map_categories["nohesi"][0] if self._map_categories["nohesi"] else "monza"
+            group = RigGroup(
+                name=name,
+                mode="nohesi",
+                voice_channel=voice_channel,
+                track=default_track,
+                ai_mode="traffic",
+                ai_count=30,
+                traffic_density=10,
+                traffic_max_speed_kph=110,
+                traffic_aggression=0.5,
+                overtake_enabled=True,
+                freeplay=True,
+                practice_enabled=True,
+                qualy_enabled=False,
+                race_enabled=False,
+            )
+        else:
+            default_track = self._map_categories["racing"][0] if self._map_categories["racing"] else "monza"
+            group = RigGroup(
+                name=name,
+                mode="racing",
+                voice_channel=voice_channel,
+                track=default_track,
+                ai_mode="off",
+                overtake_enabled=False,
+                race_enabled=True,
+                race_laps=10,
+            )
         with self._lock:
             self._groups[group.id] = group
             self._save_groups()
@@ -345,6 +425,7 @@ class AppState:
             group = self._groups.get(group_id)
             if not group:
                 return None
+            prev_mode = group.mode
             for field in ("name", "mode", "track", "track_layout", "weather", "car_pool",
                           "ai_count", "ai_difficulty",
                           "ai_mode", "traffic_density", "traffic_max_speed_kph",
@@ -361,8 +442,30 @@ class AppState:
                           "ambient_temp", "track_grip", "freeplay", "voice_channel"):
                 value = kwargs.get(field)
                 if value is not None:
+                    if field == "mode":
+                        m = str(value).strip().lower()
+                        if m in ("nohesi", "no_hesi", "traffic"):
+                            value = "nohesi"
+                        elif m == "solo":
+                            value = "solo"
+                        else:
+                            value = "racing"
                     # Allow empty string to clear voice_channel
                     setattr(group, field, None if (field == "voice_channel" and value == "") else value)
+
+            # Enforce mode invariants
+            if group.mode == "nohesi":
+                group.ai_mode = "traffic"
+                if prev_mode != "nohesi":
+                    if group.ai_count == 0 and kwargs.get("ai_count") is None:
+                        group.ai_count = 30
+                    if kwargs.get("traffic_density") is None:
+                        group.traffic_density = max(1, int(group.traffic_density or 10))
+                    if kwargs.get("overtake_enabled") is None:
+                        group.overtake_enabled = True
+            elif group.mode == "racing" and group.ai_mode == "traffic":
+                group.ai_mode = "off"
+
             self._save_groups()
             return group
 
@@ -437,6 +540,20 @@ class AppState:
         with self._lock:
             self._map_pool = list(value)
             self._save_map_pool()
+
+    @property
+    def map_categories(self) -> dict[str, list[str]]:
+        with self._lock:
+            return {
+                "racing": list(self._map_categories["racing"]),
+                "nohesi": list(self._map_categories["nohesi"]),
+            }
+
+    @map_categories.setter
+    def map_categories(self, value: dict[str, list[str]]) -> None:
+        with self._lock:
+            self._map_categories = self._normalize_map_categories(value)
+            self._save_map_categories()
 
     @property
     def branding(self) -> Branding:
@@ -545,6 +662,45 @@ class AppState:
             else:
                 for rid in [k for k, v in self.live_overtake_scores.items() if v.get("group_id") == group_id]:
                     self.live_overtake_scores.pop(rid, None)
+
+    def update_live_position(
+        self,
+        rig_id: str,
+        *,
+        driver_name: str | None = None,
+        group_id: str | None = None,
+        world_pos: list[float] | None = None,
+        speed_kph: float | None = None,
+        normalized_pos: float | None = None,
+        source: str = "lua",
+    ) -> dict[str, object]:
+        now = time.time()
+        with self._lock:
+            existing = self.live_positions.get(rig_id, {})
+            entry: dict[str, object] = {
+                "rig_id": rig_id,
+                "driver_name": driver_name or existing.get("driver_name"),
+                "group_id": group_id or existing.get("group_id"),
+                "world_pos": world_pos if world_pos is not None else existing.get("world_pos"),
+                "speed_kph": speed_kph if speed_kph is not None else existing.get("speed_kph"),
+                "normalized_pos": normalized_pos if normalized_pos is not None else existing.get("normalized_pos"),
+                "updated_at": now,
+                "source": source,
+            }
+            self.live_positions[rig_id] = entry
+            return dict(entry)
+
+    def get_all_live_positions(self) -> dict[str, dict[str, object]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self.live_positions.items()}
+
+    def clear_live_positions(self, group_id: str | None = None) -> None:
+        with self._lock:
+            if group_id is None:
+                self.live_positions.clear()
+            else:
+                for rid in [k for k, v in self.live_positions.items() if v.get("group_id") == group_id]:
+                    self.live_positions.pop(rid, None)
 
     def upsert_session_best(self, entry: LeaderboardEntry) -> None:
         """Insert or update the session-best table (keeps only fastest lap per driver per session)."""
@@ -744,9 +900,12 @@ class AppState:
                 if group_id:
                     for rid in [k for k, v in self.live_overtake_scores.items() if v.get("group_id") == group_id]:
                         self.live_overtake_scores.pop(rid, None)
+                    for rid in [k for k, v in self.live_positions.items() if v.get("group_id") == group_id]:
+                        self.live_positions.pop(rid, None)
                 if rig_ids:
                     for rid in rig_ids:
                         self.live_overtake_scores.pop(rid, None)
+                        self.live_positions.pop(rid, None)
             self._latest_session_id = session_id
             session_obj = {
                 "session_id": session_id,

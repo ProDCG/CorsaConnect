@@ -3676,12 +3676,17 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
             self.assertNotIn("abarth500", ini_text)
             self.assertIn("DRIVER_NAME=Spectator", ini_text)
 
-        lua_code = render_director_lua(director_mode="auto", camera_mode="mix", switch_interval_sec=5)
+        lua_code = render_director_lua(
+            director_mode="auto",
+            camera_mode="mix",
+            switch_interval_sec=5,
+            position_report_url="http://192.168.108.100:8000/api/leaderboard/position",
+        )
         luac_bin = shutil.which("luac")
         if luac_bin:
             proc = subprocess.run([luac_bin, "-l", "-p", "-"], input=lua_code, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            allowed = {"ac", "ipairs", "math", "pcall", "rgbm", "script", "string", "table", "tonumber", "tostring", "type", "ui", "vec2"}
+            allowed = {"ac", "ipairs", "math", "pcall", "rgbm", "script", "string", "table", "tonumber", "tostring", "type", "ui", "vec2", "web"}
             used = set(_re.findall(r"(?:GETTABUP|SETTABUP)[^\n]*;\s*_ENV\s+\"([^\"]+)\"", proc.stdout))
             self.assertEqual(used - allowed, set(), msg=f"Unexpected globals in director lua: {sorted(used - allowed)}")
 
@@ -3694,6 +3699,7 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
 local focused = {{}}
 local cams = {{}}
 local logs = {{}}
+local posts = {{}}
 function vec2(x, y) return {{ x = x or 0, y = y or 0 }} end
 function rgbm(r, g, b, mult) return {{ r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 }} end
 local function strict(t, label)
@@ -3709,7 +3715,7 @@ local teams = {{
     [6] = "Traffic",
 }}
 local cars = {{
-    [0] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 120, isInPit = false, racePosition = 1, position = {{ x = 0, y = 0, z = 0 }}, gear = 3, driverName = "{self_driver}" }}, "car0"),
+    [0] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 120, isInPit = false, racePosition = 1, position = {{ x = 120.5, y = 1.2, z = -340.8 }}, splinePosition = 0.42, gear = 3, driverName = "{self_driver}" }}, "car0"),
     [1] = strict({{ isConnected = true, isAIControlled = true, speedKmh = 95, isInPit = false, racePosition = 2, position = {{ x = 5, y = 0, z = 5 }}, gear = 3, driverName = "Traffic Car 1" }}, "car1"),
     [2] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 210, isInPit = false, racePosition = 1, position = {{ x = 10, y = 0, z = 10 }}, gear = 5, driverName = "Mason" }}, "car2"),
     [3] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 195, isInPit = false, racePosition = 2, position = {{ x = 14, y = 0, z = 14 }}, gear = 4, driverName = "Alex" }}, "car3"),
@@ -3719,7 +3725,7 @@ local cars = {{
 }}
 ac = {{
     CameraMode = {{ Track = 1, Drivable = 2, OnBoardFree = 3 }},
-    getSim = function() return strict({{ carsCount = 7, isInMainMenu = false }}, "sim") end,
+    getSim = function() return strict({{ carsCount = 7, isInMainMenu = false, isReplayActive = false }}, "sim") end,
     getCar = function(i) return cars[i] end,
     getDriverName = function(i) return cars[i] and cars[i].driverName or "" end,
     getDriverTeam = function(i) return teams[i] or "" end,
@@ -3727,6 +3733,9 @@ ac = {{
     focusCar = function(i) table.insert(focused, i) end,
     setCurrentCamera = function(m) table.insert(cams, m) end,
     log = function(msg) table.insert(logs, tostring(msg)) end,
+}}
+web = {{
+    post = function(url, headers, body, cb) table.insert(posts, url .. "|" .. tostring(body)) end,
 }}
 ui = {{
     beginTransparentWindow = function() end,
@@ -3747,21 +3756,25 @@ script.drawUI()
 assert(#logs == 0, "Unexpected log errors: " .. table.concat(logs, "; "))
 local fStr = {}
 for _, v in ipairs(focused) do table.insert(fStr, tostring(v)) end
-print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
+print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams) .. " POSTS=" .. tostring(#posts) .. " LAST=" .. (posts[#posts] or ""))
 """
             p = subprocess.run([lua_bin, "-"], input=harness + "\n" + lua_code + "\n" + runner, text=True, capture_output=True, check=False)
             self.assertEqual(p.returncode, 0, msg=f"Lua error ({self_driver}):\n{p.stdout}\n{p.stderr}")
             return p.stdout.strip()
 
-        # Regular rig must never switch focus or cameras
+        # Regular rig must never switch focus or cameras, and DOES post live map coordinates
         out_rig = _run_case("Mason")
-        self.assertEqual(out_rig, "FOCUSED= CAMS=0")
+        self.assertTrue(out_rig.startswith("FOCUSED= CAMS=0 POSTS="), msg=out_rig)
+        self.assertIn('"world_pos":[120.50,1.20,-340.80]', out_rig)
+        self.assertIn('"normalized_pos":0.4200', out_rig)
+        self.assertNotIn("POSTS=0", out_rig)
 
-        # Spectator focuses human cars (2 and 3) only, never AI/traffic cars 1, 4, 5, or 6
+        # Spectator focuses human cars (2 and 3) only, never AI/traffic cars 1, 4, 5, or 6, and never posts its own pos
         out_spec = _run_case("Spectator")
         focused_part = out_spec.split("CAMS=")[0]
         self.assertIn("2", focused_part)
         self.assertIn("3", focused_part)
+        self.assertIn("POSTS=0", out_spec)
         for bot_idx in ("1", "4", "5", "6"):
             self.assertNotIn(bot_idx, focused_part)
 
@@ -3891,6 +3904,643 @@ print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
                 self.assertEqual(cur2["drivers"][0]["driver_name"], "Alex")
                 self.assertEqual(cur2["drivers"][0]["overtake_score"], 11_200)
                 self.assertEqual(cur2["drivers"][0]["overtake_best"], 15_600)
+
+    def test_live_map_dots_bom_map_ini_and_lua_position_pipeline(self) -> None:
+        import asyncio
+        import shutil
+        import struct
+        import subprocess
+        import sys
+        import types
+        from unittest.mock import patch
+        from apps.orchestrator.services.overtake_script import render_overtake_lua
+        from apps.orchestrator.services.udp_plugin import (
+            ACSP_CLIENT_LOADED,
+            ACSP_NEW_CONNECTION,
+            ACServerUDPBridge,
+            encode_realtimepos_interval,
+            encode_utf32_string,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stubs = TestDiscordDeduplication._ensure_framework_modules()
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+            with patch.dict(sys.modules, stubs):
+                from apps.orchestrator.routers.leaderboard import create_router as create_lb_router
+                from apps.orchestrator.routers.settings import create_router as create_settings_router
+                from apps.orchestrator.state import AppState
+
+                state = AppState(data_dir=tmpdir)
+                # 1) map-info parses UTF-8 BOM map.ini with inline comments, PNG IHDR fallback, and default scale=1.0
+                ac_root = Path(tmpdir) / "ac"
+                tdir = ac_root / "content" / "tracks" / "bom_track"
+                (tdir / "data").mkdir(parents=True)
+                ihdr_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", 1024, 512)
+                (tdir / "map.png").write_bytes(ihdr_png)
+                (tdir / "data" / "map.ini").write_bytes(
+                    "\ufeff[PARAMETERS]\nX_OFFSET = 512.0 ; center x\nZ_OFFSET = -256.5 # center z\nMARGIN=20 // pad\n".encode("utf-8")
+                )
+                state.settings.content_folder = str(ac_root)
+                s_router = create_settings_router(state)
+                info = asyncio.run(s_router.routes["/tracks/{track_id}/map-info"]("bom_track"))
+                self.assertTrue(info["has_map"])
+                self.assertTrue(info["has_map_ini"])
+                self.assertEqual(info["width"], 1024.0)
+                self.assertEqual(info["height"], 512.0)
+                self.assertEqual(info["x_offset"], 512.0)
+                self.assertEqual(info["z_offset"], -256.5)
+                self.assertEqual(info["scale_factor"], 1.0)
+                self.assertEqual(info["margin"], 20.0)
+
+                # 2) POST /leaderboard/position (LAN IP match) & POST /leaderboard/overtake (score=0 + world_pos) feed /lobby
+                grp = state.create_group(name="LiveDots", mode="multiplayer")
+                grp.track = "bom_track"
+                grp.overtake_enabled = True
+                state.upsert_rig("SR1", {"ip": "192.168.108.101", "driver_name": None, "status": "racing"})
+                state.upsert_rig("SR2", {"ip": "192.168.108.102", "driver_name": "Alex", "status": "racing"})
+                state.add_rig_to_group(grp.id, "SR1")
+                state.add_rig_to_group(grp.id, "SR2")
+                state.start_race_session(track="bom_track", group_name=grp.name, group_id=grp.id, rig_ids=["SR1", "SR2"], session_id="dots-1")
+
+                lb_router = create_lb_router(state)
+                post_pos = lb_router.method_routes[("POST", "/leaderboard/position")]
+                post_ot = lb_router.method_routes[("POST", "/leaderboard/overtake")]
+                get_lobby = lb_router.method_routes[("GET", "/lobby")]
+
+                res_pos = asyncio.run(
+                    post_pos(
+                        {"driver_name": "DriverOne", "world_pos": [10.5, 2.0, -44.2], "speed_kph": 165.4, "normalized_pos": 0.31},
+                        types.SimpleNamespace(client=types.SimpleNamespace(host="192.168.108.101")),
+                    )
+                )
+                self.assertEqual(res_pos["status"], "success")
+                self.assertEqual(res_pos["rig_id"], "SR1")
+
+                asyncio.run(
+                    post_ot(
+                        {
+                            "driver_name": "Alex",
+                            "score": 0,
+                            "best_score": 0,
+                            "world_pos": [125.5, 1.2, -310.4],
+                            "speed_kph": 140.0,
+                            "normalized_pos": 0.55,
+                        },
+                        None,
+                    )
+                )
+                lobby = asyncio.run(get_lobby())
+                drivers = {d["rig_id"]: d for d in lobby["current_session"]["drivers"]}  # type: ignore[index]
+                self.assertEqual(drivers["SR1"]["world_pos"], [10.5, 2.0, -44.2])
+                self.assertEqual(drivers["SR1"]["speed_kph"], 165.4)
+                self.assertEqual(drivers["SR2"]["world_pos"], [125.5, 1.2, -310.4])
+                self.assertEqual(drivers["SR2"]["normalized_pos"], 0.55)
+
+                # 3) UDP bridge requests ACSP_REALTIMEPOS_INTERVAL(200) on connect, client loaded, and explicit request
+                sent_packets: list[bytes] = []
+                bridge = ACServerUDPBridge(
+                    group_id=grp.id,
+                    group_name="LiveDots",
+                    track="bom_track",
+                    track_layout=None,
+                    weather="15",
+                    server_plugin_port=13000,
+                    listen_port=13001,
+                    state=state,
+                )
+                with patch.object(bridge, "_send_packet", side_effect=lambda pkt: (sent_packets.append(pkt), True)[1]):
+                    conn_pkt = (
+                        bytes([ACSP_NEW_CONNECTION])
+                        + encode_utf32_string("Alex")
+                        + encode_utf32_string("guid-0")
+                        + bytes([0, 2])
+                        + b"m4"
+                        + bytes([7])
+                        + b"default"
+                    )
+                    bridge.handle_packet(conn_pkt)
+                    bridge.handle_packet(bytes([ACSP_CLIENT_LOADED, 0]))
+                    bridge.request_realtime_pos(200)
+                expected = encode_realtimepos_interval(200)
+                self.assertEqual(sent_packets, [expected, expected, expected])
+
+        # 4) overtake_script.py reports world_pos even when score == 0
+        lua_bin = shutil.which("lua")
+        if lua_bin:
+            ot_lua = render_overtake_lua(
+                min_speed_kph=80,
+                show_leaderboard=True,
+                style="nohesi",
+                penalties_enabled=False,
+                session_id="abcd1234",
+                report_url="http://192.168.108.100:8000/api/leaderboard/overtake",
+            )
+            harness = r"""
+local posts = {}
+local logs = {}
+function vec2(x, y) return { x = x or 0, y = y or 0 } end
+function rgbm(r, g, b, mult) return { r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 } end
+local player = {
+    isInPit = false, isInPitlane = false, speedKmh = 90.0,
+    collidedWith = -1, collisionDepth = 0.0, wheelsOutside = 0,
+    position = { x = 88.25, y = 3.5, z = -199.75 },
+    look = { x = 0.0, y = 0.0, z = 1.0 },
+    aabbSize = { x = 1.85 }, splinePosition = 0.67, driverName = "Alex",
+}
+ac = {
+    getSim = function() return { carsCount = 1, isInMainMenu = false, isPaused = false, isReplayActive = false, currentSessionIndex = 0, raceSessionType = 1, windowWidth = 1920 } end,
+    getCar = function(i) return i == 0 and player or nil end,
+    getDriverName = function() return "Alex" end,
+    getDriverTeam = function() return "" end,
+    log = function(m) table.insert(logs, tostring(m)) end,
+    StructItem = { key = function(k) return k end, int32 = function() return "i32" end, int16 = function() return "i16" end },
+    OnlineEvent = function() return function() end end,
+}
+web = { post = function(_, _, body) table.insert(posts, tostring(body)) end }
+ui = {}
+script = {}
+"""
+            runner = r"""
+script.update(0.3)
+script.update(0.3)
+assert(#logs == 0, table.concat(logs, "; "))
+assert(#posts > 0, "Expected world_pos post even at score 0")
+assert(string.find(posts[#posts], '"world_pos":[88.25,3.50,-199.75]', 1, true), "Missing world_pos: " .. posts[#posts])
+assert(string.find(posts[#posts], '"normalized_pos":0.6700', 1, true), "Missing normalized_pos: " .. posts[#posts])
+print("OVERTAKE_POS_OK")
+"""
+            proc = subprocess.run([lua_bin, "-"], input=harness + "\n" + ot_lua + "\n" + runner, text=True, capture_output=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
+            self.assertIn("OVERTAKE_POS_OK", proc.stdout)
+
+
+class TestAdminMumbleComms(unittest.TestCase):
+    """Tests for shared Mumble client helpers, MumbleService admin comms, and routes."""
+
+    @staticmethod
+    def _make_fake_mumble():
+        class _FakeChannel:
+            def __init__(self, cid: int, name: str, parent: int = 0) -> None:
+                self.cid = cid
+                self.name = name
+                self.parent = parent
+                self.moves: list[int] = []
+
+            def get(self, key: str, default: object = None) -> object:
+                return getattr(self, key, default)
+
+            def move_in(self, session_id: int) -> None:
+                self.moves.append(session_id)
+                owner = self._users.get(session_id)
+                if owner is not None:
+                    owner.channel_id = self.cid
+
+        class _FakeUser:
+            def __init__(self, sid: int, name: str, channel_id: int = 0) -> None:
+                self.sid = sid
+                self.name = name
+                self.channel_id = channel_id
+                self.mute_flag = False
+                self.self_mute = False
+                self.deaf = False
+                self.self_deaf = False
+                self.mute_calls = 0
+                self.unmute_calls = 0
+
+            def get(self, key: str, default: object = None) -> object:
+                if key == "mute":
+                    return self.mute_flag
+                return getattr(self, key, default)
+
+            def mute(self) -> None:
+                self.mute_flag = True
+                self.mute_calls += 1
+
+            def unmute(self) -> None:
+                self.mute_flag = False
+                self.unmute_calls += 1
+
+        class _FakeMumble:
+            def __init__(self) -> None:
+                self.users: dict[int, _FakeUser] = {}
+                self.channels: dict[int, _FakeChannel] = {
+                    0: _FakeChannel(0, "Root", 0),
+                    1: _FakeChannel(1, "Ridge-Link", 0),
+                    2: _FakeChannel(2, "Room 1", 1),
+                    3: _FakeChannel(3, "Room 2", 1),
+                }
+                for ch in self.channels.values():
+                    ch._users = self.users
+
+            def add_user(self, sid: int, name: str, channel_id: int = 0) -> _FakeUser:
+                u = _FakeUser(sid, name, channel_id)
+                self.users[sid] = u
+                return u
+
+        return _FakeMumble()
+
+    def _make_service(self, tmpdir: str):
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401 — keep in sys.modules across patch.dict exit
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.mumble_service import MumbleService
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            svc = MumbleService(state)
+            return state, svc
+
+    def test_build_mumble_url_and_username_sanitization(self) -> None:
+        from shared.mumble_client import build_mumble_url, sanitize_mumble_username
+
+        self.assertEqual(sanitize_mumble_username("  @:/#  "), "Admin")
+        self.assertEqual(sanitize_mumble_username("Race@Control:1"), "RaceControl1")
+        self.assertEqual(
+            build_mumble_url("Admin", "127.0.0.1", 64738, "Room 1"),
+            "mumble://Admin@127.0.0.1:64738/Ridge-Link/Room%201",
+        )
+        self.assertEqual(
+            build_mumble_url("Admin", "192.168.108.100", 64738, "Ridge-Link"),
+            "mumble://Admin@192.168.108.100:64738/Ridge-Link",
+        )
+        self.assertEqual(
+            build_mumble_url("Race Control", "10.0.0.5", 64738, None),
+            "mumble://Race%20Control@10.0.0.5:64738",
+        )
+
+    def test_trust_mumble_server_cert_upserts_hosts(self) -> None:
+        import hashlib
+        import sqlite3
+        from unittest import mock
+        from shared.mumble_client import trust_mumble_server_cert
+
+        der_bytes_v1 = b"test-cert-v1"
+        der_bytes_v2 = b"test-cert-v2"
+
+        class _FakeSock:
+            def __init__(self, cert_bytes: bytes) -> None:
+                self._cert_bytes = cert_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def getpeercert(self, binary_form: bool = False):
+                return self._cert_bytes if binary_form else {}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "mumble.sqlite")
+            for cert_bytes in (der_bytes_v1, der_bytes_v2):
+                fake_ctx = mock.MagicMock()
+                fake_ctx.wrap_socket.return_value = _FakeSock(cert_bytes)
+                with mock.patch("shared.mumble_client.ssl.create_default_context", return_value=fake_ctx), \
+                     mock.patch("shared.mumble_client.socket.create_connection", return_value=_FakeSock(cert_bytes)):
+                    ok = trust_mumble_server_cert(
+                        "127.0.0.1",
+                        64738,
+                        extra_hosts=["192.168.108.100", "127.0.0.1"],
+                        db_path=db_path,
+                    )
+                    self.assertTrue(ok)
+
+            conn = sqlite3.connect(db_path)
+            rows = conn.execute("SELECT hostname, port, digest FROM cert ORDER BY hostname").fetchall()
+            conn.close()
+            expected_digest = hashlib.sha1(der_bytes_v2).hexdigest()
+            self.assertEqual(
+                rows,
+                [
+                    ("127.0.0.1", 64738, expected_digest),
+                    ("192.168.108.100", 64738, expected_digest),
+                ],
+            )
+
+    def test_join_when_client_missing_returns_not_installed(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state, svc = self._make_service(tmpdir)
+            svc._server_running = True
+            with mock.patch("apps.orchestrator.services.mumble_service.find_mumble_client", return_value=None), \
+                 mock.patch("apps.orchestrator.services.mumble_service.is_mumble_client_running", return_value=False), \
+                 mock.patch("apps.orchestrator.services.mumble_service.get_local_ip", return_value="192.168.108.100"):
+                resp = svc.join_admin_comms(channel="Room 2")
+
+            self.assertEqual(resp["status"], "not_installed")
+            self.assertIn("mumble://Admin@192.168.108.100:64738/Ridge-Link/Room%202", str(resp["mumble_url"]))
+            self.assertEqual(resp["download_url"], "https://www.mumble.info/downloads/")
+            self.assertEqual(state.get_mumble_assignments(), {})
+
+    def test_join_move_mute_leave_and_no_redundant_moves(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state, svc = self._make_service(tmpdir)
+            svc._server_running = True
+            svc._connected = True
+            fake_mumble = self._make_fake_mumble()
+            svc._mumble = fake_mumble
+            fake_mumble.add_user(10, "SR1", channel_id=2)
+            fake_mumble.add_user(11, "SR2", channel_id=2)
+
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+
+            with mock.patch("apps.orchestrator.services.mumble_service.find_mumble_client", return_value=r"C:\Mumble\mumble.exe"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.trust_mumble_server_cert", return_value=True) as trust_mock, \
+                 mock.patch("apps.orchestrator.services.mumble_service.subprocess.Popen", return_value=fake_proc) as popen_mock, \
+                 mock.patch("apps.orchestrator.services.mumble_service.is_mumble_client_running", return_value=True), \
+                 mock.patch("apps.orchestrator.services.mumble_service.get_local_ip", return_value="192.168.108.100"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.stop_mumble_client", return_value=True) as stop_mock:
+                # 1. Join launches client and queues placement without polluting rig assignments
+                resp = svc.join_admin_comms(channel="Room 2")
+                self.assertEqual(resp["status"], "launching")
+                trust_mock.assert_called_once()
+                popen_mock.assert_called_once_with(
+                    [r"C:\Mumble\mumble.exe", "mumble://Admin@127.0.0.1:64738/Ridge-Link/Room%202"]
+                )
+                self.assertTrue(svc._admin_move_pending)
+                self.assertEqual(state.get_mumble_assignments(), {})
+
+                # 2. Admin connects and pending placement moves Admin once into Room 2
+                admin_user = fake_mumble.add_user(99, "Admin", channel_id=0)
+                svc._apply_pending_assignments()
+                self.assertEqual(admin_user.channel_id, 3)
+                self.assertFalse(svc._admin_move_pending)
+                self.assertEqual(fake_mumble.channels[3].moves, [99])
+
+                # 3. Calling _move_user when already in Room 2 must NOT call move_in again
+                self.assertTrue(svc._move_user("Admin", "Room 2"))
+                self.assertEqual(fake_mumble.channels[3].moves, [99])
+
+                # 4. Switching rooms & joining while already connected must NOT respawn client
+                move_resp = svc.move_admin_comms("Room 1")
+                self.assertEqual(move_resp["status"], "success")
+                self.assertEqual(admin_user.channel_id, 2)
+                join_again = svc.join_admin_comms("Lobby")
+                self.assertEqual(join_again["status"], "connected")
+                self.assertEqual(admin_user.channel_id, 1)
+                self.assertEqual(popen_mock.call_count, 1)
+
+                # 5. Mute/unmute toggles user state and status payload
+                mute_resp = svc.set_admin_mute(True)
+                self.assertEqual(mute_resp["status"], "success")
+                self.assertTrue(mute_resp["admin_comms"]["is_muted"])
+                self.assertEqual(admin_user.mute_calls, 1)
+
+                unmute_resp = svc.set_admin_mute(False)
+                self.assertEqual(unmute_resp["status"], "success")
+                self.assertFalse(unmute_resp["admin_comms"]["is_muted"])
+                self.assertEqual(admin_user.unmute_calls, 1)
+
+                # Room counts exclude Admin and bot
+                counts = unmute_resp["admin_comms"]["room_counts"]
+                self.assertEqual(counts["Room 1"], 2)
+                self.assertEqual(counts["Lobby"], 0)
+
+                # 6. Leave stops client and clears state
+                fake_mumble.users.pop(99)
+                leave_resp = svc.leave_admin_comms()
+                self.assertEqual(leave_resp["status"], "disconnected")
+                stop_mock.assert_called_once_with(fake_proc)
+                self.assertIsNone(svc._admin_target_channel)
+                self.assertFalse(svc._admin_move_pending)
+
+    def test_mumble_admin_routes_and_stream_snapshot(self) -> None:
+        import asyncio
+        import json
+        import sys
+        import types
+        from unittest import mock
+
+        import shared.utils  # noqa: F401 — keep in sys.modules across patch.dict exit
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "starlette.responses" not in sys.modules:
+            starlette_mod = types.ModuleType("starlette")
+            starlette_resp = types.ModuleType("starlette.responses")
+
+            class _StreamingResponse:
+                def __init__(self, body_iterator, media_type: str = "", headers=None) -> None:
+                    self.body_iterator = body_iterator
+                    self.media_type = media_type
+                    self.headers = headers or {}
+
+            starlette_resp.StreamingResponse = _StreamingResponse  # type: ignore[attr-defined]
+            stubs["starlette"] = starlette_mod
+            stubs["starlette.responses"] = starlette_resp
+
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers import mumble as mumble_router_mod
+            from apps.orchestrator.routers import stream as stream_router_mod
+            from apps.orchestrator.services.mumble_service import MumbleService
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            svc = MumbleService(state)
+            svc._server_running = True
+            svc._connected = True
+            fake_mumble = self._make_fake_mumble()
+            fake_mumble.add_user(42, "Admin", channel_id=2)
+            svc._mumble = fake_mumble
+
+            with mock.patch("apps.orchestrator.services.mumble_service.find_mumble_client", return_value=r"C:\Mumble\mumble.exe"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.is_mumble_client_running", return_value=True), \
+                 mock.patch("apps.orchestrator.services.mumble_service.get_local_ip", return_value="192.168.108.100"), \
+                 mock.patch("apps.orchestrator.services.mumble_service.stop_mumble_client", return_value=True):
+                m_router = mumble_router_mod.create_router(state, svc)
+                m_routes = m_router.method_routes
+
+                status_data = asyncio.run(m_routes[("GET", "/mumble/status")]())
+                self.assertIn("admin_comms", status_data)
+                admin_status = asyncio.run(m_routes[("GET", "/mumble/admin/status")]())
+                self.assertTrue(admin_status["connected"])
+                self.assertEqual(admin_status["channel"], "Room 1")
+
+                join_data = asyncio.run(m_routes[("POST", "/mumble/admin/join")](mumble_router_mod.AdminJoinRequest(channel="Room 2")))
+                self.assertEqual(join_data["status"], "connected")
+                self.assertEqual(join_data["channel"], "Room 2")
+
+                ch_data = asyncio.run(m_routes[("POST", "/mumble/admin/channel")](mumble_router_mod.AdminChannelRequest(channel="Lobby")))
+                self.assertEqual(ch_data["status"], "success")
+                self.assertEqual(ch_data["channel"], "Lobby")
+
+                mute_data = asyncio.run(m_routes[("POST", "/mumble/admin/mute")](mumble_router_mod.AdminMuteRequest(muted=True)))
+                self.assertTrue(mute_data["muted"])
+
+                # SSE stream snapshot includes admin_comms
+                s_router = stream_router_mod.create_router(state, svc)
+                s_routes = s_router.method_routes
+
+                class _FakeReq:
+                    async def is_disconnected(self) -> bool:
+                        return False
+
+                async def _read_first_event() -> str:
+                    resp = await s_routes[("GET", "/stream/live")](_FakeReq())
+                    return await resp.body_iterator.__anext__()
+
+                raw_event = asyncio.run(_read_first_event())
+                payload_line = [ln for ln in raw_event.splitlines() if ln.startswith("data: ")][0]
+                snap = json.loads(payload_line[6:])
+                self.assertIn("admin_comms", snap)
+                self.assertEqual(snap["admin_comms"]["channel"], "Lobby")
+
+                leave_data = asyncio.run(m_routes[("POST", "/mumble/admin/leave")]())
+                self.assertEqual(leave_data["status"], "disconnected")
+
+
+class TestSessionModesAndMapCategories(unittest.TestCase):
+    """Tests for Racing/No Hesi modes, legacy migration, map categories, presets, and /lobby status."""
+
+    def test_create_update_invariants_and_legacy_migration(self) -> None:
+        import json
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            # Seed legacy groups.json before creating AppState
+            legacy_groups = [
+                {"id": "g_mp_tr", "name": "Old SRP", "mode": "multiplayer", "ai_mode": "traffic"},
+                {"id": "g_mp_rc", "name": "Old GT3", "mode": "multiplayer", "ai_mode": "race"},
+                {"id": "g_solo", "name": "Old Solo", "mode": "solo", "ai_mode": "traffic"},
+            ]
+            with open(os.path.join(tmpdir, "groups.json"), "w", encoding="utf-8") as f:
+                json.dump(legacy_groups, f)
+
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            self.assertEqual(state.get_group("g_mp_tr").mode, "nohesi")
+            self.assertEqual(state.get_group("g_mp_tr").ai_mode, "traffic")
+            self.assertEqual(state.get_group("g_mp_rc").mode, "racing")
+            self.assertEqual(state.get_group("g_mp_rc").ai_mode, "race")
+            self.assertEqual(state.get_group("g_solo").mode, "racing")
+            self.assertEqual(state.get_group("g_solo").ai_mode, "off")
+
+            # Categorized default track selection
+            state.map_categories = {
+                "racing": ["spa", "monza", "spa"],
+                "nohesi": ["shuto_revival_project_beta", "shuto_revival_project_beta"],
+            }
+            self.assertEqual(state.map_categories["racing"], ["spa", "monza"])
+            self.assertEqual(state.map_categories["nohesi"], ["shuto_revival_project_beta"])
+
+            nh = state.create_group("Highway", mode="nohesi")
+            self.assertEqual(nh.mode, "nohesi")
+            self.assertEqual(nh.ai_mode, "traffic")
+            self.assertTrue(nh.overtake_enabled)
+            self.assertTrue(nh.freeplay)
+            self.assertEqual(nh.track, "shuto_revival_project_beta")
+
+            rc = state.create_group("GT3 Cup", mode="racing")
+            self.assertEqual(rc.mode, "racing")
+            self.assertEqual(rc.ai_mode, "off")
+            self.assertFalse(rc.overtake_enabled)
+            self.assertEqual(rc.track, "spa")
+
+            # Mode invariants on update_group
+            state.update_group(nh.id, ai_mode="off")
+            self.assertEqual(state.get_group(nh.id).ai_mode, "traffic")
+            state.update_group(nh.id, ai_mode="race")
+            self.assertEqual(state.get_group(nh.id).ai_mode, "traffic")
+            state.update_group(rc.id, ai_mode="traffic")
+            self.assertEqual(state.get_group(rc.id).ai_mode, "off")
+
+    def test_map_categories_presets_and_server_dispatch(self) -> None:
+        import asyncio
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+            from apps.orchestrator.routers import server as server_router
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.routers.leaderboard import create_router as create_leaderboard_router
+            from apps.orchestrator.routers.settings import create_router as create_settings_router
+            from apps.orchestrator.state import AppState
+            from shared.models import Command, MapCategoriesUpdate, Preset
+
+            state = AppState(data_dir=tmpdir)
+            s_router = create_settings_router(state)
+            s_routes = s_router.method_routes
+
+            res = asyncio.run(
+                s_routes[("POST", "/map_categories")](
+                    MapCategoriesUpdate(racing=["monza", "spa", "monza"], nohesi=["srp"])
+                )
+            )
+            self.assertEqual(res["status"], "success")
+            fetched = asyncio.run(s_routes[("GET", "/map_categories")]())
+            self.assertEqual(fetched, {"racing": ["monza", "spa"], "nohesi": ["srp"]})
+
+            # Extended Preset fields round-trip cleanly
+            p = Preset(
+                id="p1",
+                name="SRP Heavy",
+                mode="nohesi",
+                track="srp",
+                weather="15",
+                practice_time=10,
+                qualy_time=0,
+                race_laps=10,
+                race_time=30,
+                allow_drs=True,
+                car_pool=["car_a"],
+                ai_mode="traffic",
+                ai_count=36,
+                traffic_density=14,
+                traffic_max_speed_kph=110,
+                traffic_aggression=0.6,
+                overtake_enabled=True,
+                freeplay=True,
+            )
+            asyncio.run(s_routes[("POST", "/presets")]([p]))
+            saved = asyncio.run(s_routes[("GET", "/presets")]())
+            self.assertEqual(saved[0].mode, "nohesi")
+            self.assertEqual(saved[0].traffic_density, 14)
+            self.assertTrue(saved[0].overtake_enabled)
+
+            # Both racing and nohesi dispatch with use_server=True
+            state.upsert_rig("SR1", {"ip": "10.0.0.10", "status": "idle", "selected_car": "abarth500"})
+            cmd_router = create_commands_router(state)
+            send_group_cmd = cmd_router.method_routes[("POST", "/command/group/{group_id}")]
+
+            for mode in ("racing", "nohesi"):
+                grp = state.create_group(f"Test {mode}", mode=mode)
+                state.add_rig_to_group(grp.id, "SR1")
+                bg = BackgroundTasks()
+                with mock.patch("apps.orchestrator.routers.commands.dispatch_command") as mock_dispatch:
+                    asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="LAUNCH_RACE"), bg))
+                    bg.run_all()
+                    payload = mock_dispatch.call_args[0][2]
+                    self.assertTrue(payload["use_server"], msg=f"{mode} must use dedicated server")
+
+            # GET /lobby reflects offline when no server processes are running (even if stale state says online)
+            state.server_status = "online"
+            prev_mgr = server_router._manager
+            try:
+                fake_mgr = mock.MagicMock()
+                fake_mgr._servers = {}
+                state.ac_server_manager = fake_mgr
+                lb_router = create_leaderboard_router(state)
+                lobby_data = asyncio.run(lb_router.method_routes[("GET", "/lobby")]())
+                self.assertEqual(lobby_data["server_status"], "offline")
+            finally:
+                server_router._manager = prev_mgr
 
 
 if __name__ == "__main__":

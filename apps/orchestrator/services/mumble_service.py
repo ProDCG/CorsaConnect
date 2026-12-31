@@ -15,15 +15,26 @@ from typing import Any
 
 from apps.orchestrator.state import AppState
 from shared.constants import (
+    MUMBLE_ADMIN_USER,
     MUMBLE_BOT_USER,
     MUMBLE_CHANNELS,
     MUMBLE_PORT,
     MUMBLE_ROOT_CHANNEL,
 )
+from shared.mumble_client import (
+    build_mumble_url,
+    find_mumble_client,
+    is_mumble_client_running,
+    sanitize_mumble_username,
+    stop_mumble_client,
+    trust_mumble_server_cert,
+)
+from shared.utils import get_local_ip
 
 logger = logging.getLogger("ridge.mumble")
 
 IS_WINDOWS = os.name == "nt"
+MUMBLE_DOWNLOAD_URL = "https://www.mumble.info/downloads/"
 
 
 class MumbleService:
@@ -49,6 +60,21 @@ class MumbleService:
         self._channels_ready: bool = False
         self._lock = threading.Lock()
         self._superuser_pw: str = "RidgeLinkAdmin2024"
+
+        # Dedicated Admin PC voice comms state (never stored in rig assignments)
+        self._admin_username: str = MUMBLE_ADMIN_USER
+        self._admin_target_channel: str | None = None
+        self._admin_move_pending: bool = False
+        self._admin_client_proc: subprocess.Popen[bytes] | None = None
+        self._admin_last_launch_ts: float = 0.0
+
+        # Lightweight TTL caches so 1 Hz SSE polling avoids blocking checks
+        self._cached_client_exe: str | None = None
+        self._cached_client_exe_ts: float = 0.0
+        self._cached_client_running: bool = False
+        self._cached_client_running_ts: float = 0.0
+        self._cached_lan_ip: str = "127.0.0.1"
+        self._cached_lan_ip_ts: float = 0.0
 
         # Check if pymumble is available
         # We mock opuslib first since we don't use audio — only channel mgmt
@@ -485,27 +511,36 @@ class MumbleService:
             return
 
         assignments = self.state.get_mumble_assignments()
-        if not assignments:
-            return
-
-        # Log connected users for visibility
         connected_users: list[str] = []
-        if self._mumble:
+        if assignments:
             try:
                 for _sid, user in self._mumble.users.items():
-                    uname = user.get("name", "?") if isinstance(user, dict) else getattr(user, "name", "?")
+                    uname = self._get_name(user)
                     if uname != MUMBLE_BOT_USER:
                         connected_users.append(uname)
             except Exception:
                 pass
 
-        for rig_id, channel_name in assignments.items():
+            for rig_id, channel_name in assignments.items():
+                try:
+                    moved = self._move_user(rig_id, channel_name)
+                    if not moved and rig_id not in connected_users:
+                        logger.debug("Rig '%s' assigned to '%s' but not connected to Mumble yet", rig_id, channel_name)
+                except Exception as e:
+                    logger.warning("Could not apply assignment %s -> %s: %s", rig_id, channel_name, e)
+
+        # Move Admin into the requested room once on connect, then respect manual moves
+        if self._admin_move_pending and self._admin_target_channel:
             try:
-                moved = self._move_user(rig_id, channel_name)
-                if not moved and rig_id not in connected_users:
-                    logger.debug("Rig '%s' assigned to '%s' but not connected to Mumble yet", rig_id, channel_name)
+                moved = self._move_admin_to_target(self._admin_target_channel)
+                if moved:
+                    self._admin_move_pending = False
             except Exception as e:
-                logger.warning("Could not apply assignment %s -> %s: %s", rig_id, channel_name, e)
+                logger.warning(
+                    "Could not apply admin comms channel '%s': %s",
+                    self._admin_target_channel,
+                    e,
+                )
 
     # ------------------------------------------------------------------
     # User management
@@ -517,6 +552,129 @@ class MumbleService:
         if isinstance(obj, dict):
             return str(obj.get("name", ""))
         return str(getattr(obj, "name", getattr(obj, "get", lambda k, d="": d)("name", "")))
+
+    @staticmethod
+    def _get_user_field(user: Any, key: str, default: Any = None) -> Any:
+        """Safely extract a field from a pymumble User object or dict."""
+        if isinstance(user, dict):
+            return user.get(key, default)
+        if hasattr(user, "get"):
+            try:
+                return user.get(key, default)
+            except Exception:
+                pass
+        return getattr(user, key, default)
+
+    @staticmethod
+    def _normalize_admin_channel(channel: str | None) -> str | None:
+        """Map UI room input to a canonical Mumble channel name, or None if invalid."""
+        if channel is None:
+            return MUMBLE_ROOT_CHANNEL
+        raw = str(channel).strip()
+        if not raw or raw.lower() in ("lobby", "root", MUMBLE_ROOT_CHANNEL.lower()):
+            return MUMBLE_ROOT_CHANNEL
+        for room in MUMBLE_CHANNELS:
+            if raw.lower() == room.lower():
+                return room
+        return None
+
+    @staticmethod
+    def _display_channel_name(channel_name: str | None) -> str | None:
+        """Format a Mumble channel name for UI display."""
+        if not channel_name:
+            return None
+        if channel_name in MUMBLE_CHANNELS:
+            return channel_name
+        if channel_name in (MUMBLE_ROOT_CHANNEL, "Root", "Lobby"):
+            return "Lobby"
+        return channel_name
+
+    def _get_cached_client_exe(self, force: bool = False) -> str | None:
+        """Return cached Mumble client executable path (30s TTL)."""
+        now = time.time()
+        if force or self._cached_client_exe_ts == 0.0 or (now - self._cached_client_exe_ts) >= 30.0:
+            self._cached_client_exe = find_mumble_client()
+            self._cached_client_exe_ts = now
+        return self._cached_client_exe
+
+    def _get_cached_client_running(self, force: bool = False) -> bool:
+        """Return whether the local Mumble desktop client is running (3s TTL)."""
+        if self._admin_client_proc is not None and self._admin_client_proc.poll() is None:
+            self._cached_client_running = True
+            self._cached_client_running_ts = time.time()
+            return True
+        now = time.time()
+        if force or self._cached_client_running_ts == 0.0 or (now - self._cached_client_running_ts) >= 3.0:
+            self._cached_client_running = is_mumble_client_running()
+            self._cached_client_running_ts = now
+        return self._cached_client_running
+
+    def _get_cached_lan_ip(self) -> str:
+        """Return cached LAN IP address (60s TTL)."""
+        now = time.time()
+        if self._cached_lan_ip_ts == 0.0 or (now - self._cached_lan_ip_ts) >= 60.0:
+            try:
+                self._cached_lan_ip = get_local_ip()
+            except Exception:
+                self._cached_lan_ip = "127.0.0.1"
+            self._cached_lan_ip_ts = now
+        return self._cached_lan_ip
+
+    def _get_admin_live_info(self) -> tuple[int | None, str | None, bool, bool, bool]:
+        """Return ``(session_id, display_channel, server_muted, self_muted, deafened)`` for Admin."""
+        if not self._connected or not self._mumble:
+            return (None, None, False, False, False)
+
+        session_id = self._find_user_session(self._admin_username)
+        if session_id is None:
+            return (None, None, False, False, False)
+
+        try:
+            user = self._mumble.users[session_id]
+        except Exception:
+            return (None, None, False, False, False)
+
+        ch_id = self._get_user_field(user, "channel_id", 0)
+        ch_name: str | None = None
+        try:
+            if ch_id in self._mumble.channels:
+                ch_name = self._get_name(self._mumble.channels[ch_id])
+        except Exception:
+            ch_name = None
+
+        is_server_muted = bool(self._get_user_field(user, "mute", False))
+        is_self_muted = bool(self._get_user_field(user, "self_mute", False))
+        is_deafened = bool(
+            self._get_user_field(user, "deaf", False)
+            or self._get_user_field(user, "self_deaf", False)
+        )
+        return (
+            session_id,
+            self._display_channel_name(ch_name),
+            is_server_muted,
+            is_self_muted,
+            is_deafened,
+        )
+
+    def _move_admin_to_target(self, target_channel: str) -> bool:
+        """Move the connected Admin user to *target_channel*, falling back to channel 0 for Lobby."""
+        moved = self._move_user(self._admin_username, target_channel)
+        if moved:
+            return True
+
+        if target_channel == MUMBLE_ROOT_CHANNEL and self._connected and self._mumble:
+            session_id = self._find_user_session(self._admin_username)
+            if session_id is not None and 0 in self._mumble.channels:
+                try:
+                    user = self._mumble.users[session_id]
+                    if self._get_user_field(user, "channel_id", None) == 0:
+                        return True
+                    self._mumble.channels[0].move_in(session_id)
+                    logger.info("Moved user '%s' to server root channel (0)", self._admin_username)
+                    return True
+                except Exception as e:
+                    logger.error("Failed to move user '%s' to root channel: %s", self._admin_username, e)
+        return False
 
     def _find_user_session(self, username: str) -> int | None:
         """Find a Mumble user's session ID by username."""
@@ -545,7 +703,7 @@ class MumbleService:
         return None
 
     def _move_user(self, username: str, channel_name: str) -> bool:
-        """Move a user to a channel by name."""
+        """Move a user to a channel by name unless they are already there."""
         if not self._connected or not self._mumble:
             return False
 
@@ -565,6 +723,13 @@ class MumbleService:
                 pass
             logger.warning("Channel '%s' not found. Known channels: %s", channel_name, ", ".join(known))
             return False
+
+        try:
+            user = self._mumble.users[session_id]
+            if self._get_user_field(user, "channel_id", None) == channel_id:
+                return True
+        except Exception:
+            pass
 
         try:
             self._mumble.channels[channel_id].move_in(session_id)
@@ -616,6 +781,242 @@ class MumbleService:
 
         return {"status": "success", "message": f"{rig_id} unassigned"}
 
+    def get_admin_comms_status(self, force_refresh: bool = False) -> dict[str, object]:
+        """Return Admin PC voice comms status, room counts, and connection links."""
+        server_running = self._server_running or self._is_server_running()
+        client_exe = self._get_cached_client_exe(force=force_refresh)
+        client_running = self._get_cached_client_running(force=force_refresh)
+        lan_ip = self._get_cached_lan_ip()
+
+        session_id, live_channel, is_server_muted, is_self_muted, is_deafened = self._get_admin_live_info()
+        connected = session_id is not None
+        connecting = (not connected) and client_running and (time.time() - self._admin_last_launch_ts < 15.0)
+
+        room_counts: dict[str, int] = {"Lobby": 0}
+        for room in MUMBLE_CHANNELS:
+            room_counts[room] = 0
+
+        if self._connected and self._mumble:
+            ignored = {MUMBLE_BOT_USER.lower(), "superuser", self._admin_username.lower()}
+            try:
+                for _sid, user in self._mumble.users.items():
+                    uname = self._get_name(user)
+                    if uname.lower() in ignored:
+                        continue
+                    ch_id = self._get_user_field(user, "channel_id", 0)
+                    raw_name: str | None = None
+                    if ch_id in self._mumble.channels:
+                        raw_name = self._get_name(self._mumble.channels[ch_id])
+                    display = self._display_channel_name(raw_name) or "Lobby"
+                    if display not in room_counts:
+                        room_counts[display] = 0
+                    room_counts[display] += 1
+            except Exception as e:
+                logger.debug("Error counting Mumble users by room: %s", e)
+
+        target_for_url = self._admin_target_channel or MUMBLE_ROOT_CHANNEL
+        return {
+            "username": self._admin_username,
+            "server_running": server_running,
+            "bot_connected": self._connected,
+            "client_installed": bool(client_exe),
+            "client_running": client_running,
+            "connected": connected,
+            "connecting": connecting,
+            "channel": live_channel,
+            "target_channel": self._display_channel_name(self._admin_target_channel),
+            "is_muted": is_server_muted or is_self_muted,
+            "is_server_muted": is_server_muted,
+            "is_self_muted": is_self_muted,
+            "is_deafened": is_deafened,
+            "host": lan_ip,
+            "port": MUMBLE_PORT,
+            "mumble_url": build_mumble_url(self._admin_username, lan_ip, MUMBLE_PORT, target_for_url),
+            "local_mumble_url": build_mumble_url(self._admin_username, "127.0.0.1", MUMBLE_PORT, target_for_url),
+            "channels": list(MUMBLE_CHANNELS),
+            "room_counts": room_counts,
+            "download_url": MUMBLE_DOWNLOAD_URL,
+        }
+
+    def join_admin_comms(
+        self,
+        channel: str | None = None,
+        username: str | None = None,
+    ) -> dict[str, object]:
+        """Connect the Admin PC Mumble client and place it in *channel*."""
+        target_channel = self._normalize_admin_channel(channel)
+        if target_channel is None:
+            return {
+                "status": "error",
+                "message": f"Invalid voice room: {channel}",
+                "admin_comms": self.get_admin_comms_status(),
+            }
+
+        if username is not None:
+            self._admin_username = sanitize_mumble_username(username)
+
+        display_ch = self._display_channel_name(target_channel) or "Lobby"
+        server_running = self._server_running or self._is_server_running()
+        if not server_running:
+            return {
+                "status": "server_offline",
+                "message": "Voice server is not running on the Admin PC.",
+                "admin_comms": self.get_admin_comms_status(force_refresh=True),
+            }
+
+        with self._lock:
+            self._admin_target_channel = target_channel
+            self._admin_move_pending = True
+
+            session_id, _live_ch, _sm, _selfm, _deaf = self._get_admin_live_info()
+            if session_id is not None:
+                moved = self._move_admin_to_target(target_channel)
+                if moved:
+                    self._admin_move_pending = False
+                return {
+                    "status": "connected",
+                    "channel": display_ch,
+                    "message": f"Joined {display_ch}",
+                    "admin_comms": self.get_admin_comms_status(),
+                }
+
+            lan_ip = self._get_cached_lan_ip()
+            local_url = build_mumble_url(self._admin_username, "127.0.0.1", MUMBLE_PORT, target_channel)
+            lan_url = build_mumble_url(self._admin_username, lan_ip, MUMBLE_PORT, target_channel)
+
+            client_exe = self._get_cached_client_exe(force=True)
+            if not client_exe:
+                self._admin_move_pending = False
+                return {
+                    "status": "not_installed",
+                    "message": (
+                        "Mumble client was not found on the Admin PC. Install the Mumble "
+                        "client or open the voice link from a computer with Mumble installed."
+                    ),
+                    "mumble_url": lan_url,
+                    "download_url": MUMBLE_DOWNLOAD_URL,
+                    "admin_comms": self.get_admin_comms_status(force_refresh=True),
+                }
+
+            trust_mumble_server_cert("127.0.0.1", MUMBLE_PORT, extra_hosts=[lan_ip])
+
+            recently_launched = (
+                self._admin_client_proc is not None
+                and self._admin_client_proc.poll() is None
+                and (time.time() - self._admin_last_launch_ts) < 5.0
+            )
+            if not recently_launched:
+                try:
+                    self._admin_client_proc = subprocess.Popen([client_exe, local_url])
+                    self._admin_last_launch_ts = time.time()
+                    self._cached_client_running_ts = 0.0
+                    logger.info("Launched Admin Mumble client (%s): %s", client_exe, local_url)
+                except Exception as exc:
+                    self._admin_move_pending = False
+                    logger.error("Failed to launch Admin Mumble client: %s", exc)
+                    return {
+                        "status": "error",
+                        "message": f"Could not launch Mumble client: {exc}",
+                        "mumble_url": lan_url,
+                        "download_url": MUMBLE_DOWNLOAD_URL,
+                        "admin_comms": self.get_admin_comms_status(force_refresh=True),
+                    }
+
+            return {
+                "status": "launching",
+                "channel": display_ch,
+                "mumble_url": lan_url,
+                "message": f"Joining {display_ch}...",
+                "admin_comms": self.get_admin_comms_status(force_refresh=True),
+            }
+
+    def move_admin_comms(self, channel: str | None) -> dict[str, object]:
+        """Switch the Admin Mumble user to another voice room without relaunching."""
+        target_channel = self._normalize_admin_channel(channel)
+        if target_channel is None:
+            return {
+                "status": "error",
+                "message": f"Invalid voice room: {channel}",
+                "admin_comms": self.get_admin_comms_status(),
+            }
+
+        display_ch = self._display_channel_name(target_channel) or "Lobby"
+        with self._lock:
+            self._admin_target_channel = target_channel
+            self._admin_move_pending = True
+
+            if self._connected and self._find_user_session(self._admin_username) is not None:
+                if self._move_admin_to_target(target_channel):
+                    self._admin_move_pending = False
+                return {
+                    "status": "success",
+                    "channel": display_ch,
+                    "message": f"Switched to {display_ch}",
+                    "admin_comms": self.get_admin_comms_status(),
+                }
+
+        return {
+            "status": "queued",
+            "channel": display_ch,
+            "message": f"Room set to {display_ch}",
+            "admin_comms": self.get_admin_comms_status(),
+        }
+
+    def set_admin_mute(self, muted: bool) -> dict[str, object]:
+        """Mute or unmute the connected Admin Mumble user via the bot."""
+        if not self._connected or not self._mumble:
+            return {
+                "status": "error",
+                "message": "Not connected to voice comms",
+                "admin_comms": self.get_admin_comms_status(),
+            }
+
+        session_id = self._find_user_session(self._admin_username)
+        if session_id is None:
+            return {
+                "status": "error",
+                "message": "Not connected to voice comms",
+                "admin_comms": self.get_admin_comms_status(),
+            }
+
+        try:
+            user = self._mumble.users[session_id]
+            if muted:
+                user.mute()
+            else:
+                user.unmute()
+        except Exception as exc:
+            logger.warning("Failed to update Admin mute state (%s): %s", muted, exc)
+            return {
+                "status": "error",
+                "message": "Could not update microphone mute state",
+                "admin_comms": self.get_admin_comms_status(),
+            }
+
+        return {
+            "status": "success",
+            "muted": bool(muted),
+            "message": "Microphone muted" if muted else "Microphone live",
+            "admin_comms": self.get_admin_comms_status(),
+        }
+
+    def leave_admin_comms(self) -> dict[str, object]:
+        """Close the Admin Mumble client and clear pending channel placement."""
+        with self._lock:
+            self._admin_target_channel = None
+            self._admin_move_pending = False
+            self._admin_last_launch_ts = 0.0
+            proc = self._admin_client_proc
+            self._admin_client_proc = None
+            self._cached_client_running_ts = 0.0
+
+        stop_mumble_client(proc)
+        return {
+            "status": "disconnected",
+            "message": "Left voice comms",
+            "admin_comms": self.get_admin_comms_status(force_refresh=True),
+        }
+
     def get_status(self) -> dict[str, object]:
         """Return the current Mumble service status."""
         result: dict[str, object] = {
@@ -625,6 +1026,7 @@ class MumbleService:
             "channels_ready": self._channels_ready,
             "channels": list(MUMBLE_CHANNELS),
             "users": {},
+            "admin_comms": self.get_admin_comms_status(),
         }
 
         if self._connected and self._mumble:
@@ -634,7 +1036,7 @@ class MumbleService:
                     user_name = self._get_name(user)
                     if user_name in (MUMBLE_BOT_USER, "SuperUser"):
                         continue
-                    ch_id = user.get("channel_id", 0) if isinstance(user, dict) else getattr(user, "channel_id", 0)
+                    ch_id = self._get_user_field(user, "channel_id", 0)
                     ch_name = "Unknown"
                     if ch_id in self._mumble.channels:
                         ch_name = self._get_name(self._mumble.channels[ch_id])
@@ -695,11 +1097,22 @@ class MumbleService:
             # Periodically re-apply assignments for newly connected users
             self._apply_pending_assignments()
 
-            time.sleep(5.0)
+            self._stop_event.wait(timeout=1.0 if self._admin_move_pending else 5.0)
 
     def stop(self) -> None:
         """Gracefully stop the service."""
         self._stop_event.set()
+
+        if self._admin_client_proc is not None and self._admin_client_proc.poll() is None:
+            try:
+                self._admin_client_proc.terminate()
+                self._admin_client_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._admin_client_proc.kill()
+                except Exception:
+                    pass
+        self._admin_client_proc = None
 
         if self._mumble:
             try:

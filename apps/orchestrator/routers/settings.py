@@ -9,7 +9,15 @@ from fastapi import APIRouter, BackgroundTasks
 from apps.orchestrator.services.dispatcher import dispatch_command
 from apps.orchestrator.state import AppState
 from shared.constants import COMMAND_PORT
-from shared.models import Branding, CarPoolUpdate, GlobalSettings, MapPoolUpdate, Preset, TelemetryConfig
+from shared.models import (
+    Branding,
+    CarPoolUpdate,
+    GlobalSettings,
+    MapCategoriesUpdate,
+    MapPoolUpdate,
+    Preset,
+    TelemetryConfig,
+)
 
 router = APIRouter(tags=["settings"])
 logger = logging.getLogger("ridge.settings")
@@ -86,6 +94,15 @@ def create_router(state: AppState) -> APIRouter:
     async def update_mappool(update: MapPoolUpdate) -> dict[str, object]:
         state.map_pool = update.maps
         return {"status": "success", "map_pool": update.maps}
+
+    @router.get("/map_categories")
+    async def get_map_categories() -> dict[str, list[str]]:
+        return state.map_categories
+
+    @router.post("/map_categories")
+    async def update_map_categories(update: MapCategoriesUpdate) -> dict[str, object]:
+        state.map_categories = {"racing": update.racing, "nohesi": update.nohesi}
+        return {"status": "success", "map_categories": state.map_categories}
 
     @router.get("/branding")
     async def get_branding() -> Branding:
@@ -294,8 +311,9 @@ def create_router(state: AppState) -> APIRouter:
     @router.get("/tracks/{track_id}/{layout_id}/map-info")
     async def get_track_map_info(track_id: str, layout_id: str | None = None) -> dict[str, object]:
         """Return parsed data/map.ini projection parameters and map.png availability."""
-        import configparser
         import os
+        import re
+        import struct
         from shared.constants import DEFAULT_AC_FOLDER
 
         content_folder = state.settings.content_folder or DEFAULT_AC_FOLDER
@@ -326,57 +344,106 @@ def create_router(state: AppState) -> APIRouter:
                 os.path.join(track_dir, "ui", layout_id, "map.png"),
                 os.path.join(track_dir, layout_id, "map.png"),
             ])
-            ini_candidates.extend([
-                os.path.join(track_dir, layout_id, "data", "map.ini"),
-            ])
+            ini_candidates.append(os.path.join(track_dir, layout_id, "data", "map.ini"))
         map_candidates.extend([
             os.path.join(track_dir, "map.png"),
             os.path.join(track_dir, "ui", "map.png"),
         ])
-        ini_candidates.append(os.path.join(track_dir, "data", "map.ini"))
 
-        has_map = any(os.path.isfile(p) for p in map_candidates)
-        if not has_map:
+        map_path = next((p for p in map_candidates if os.path.isfile(p)), None)
+        if not map_path:
             for root, dirs, files in os.walk(track_dir):
                 if "map.png" in files:
-                    has_map = True
+                    map_path = os.path.join(root, "map.png")
                     break
-                if root.count(os.sep) - track_dir.count(os.sep) >= 2:
+                if root.count(os.sep) - track_dir.count(os.sep) >= 3:
                     del dirs[:]
 
+        # If layout_id was omitted and map.png lives inside a layout folder, check that layout's data/map.ini first
+        if not layout_id and map_path:
+            rel_parts = os.path.relpath(map_path, track_dir).split(os.sep)
+            inferred_layout: str | None = None
+            if len(rel_parts) == 3 and rel_parts[0].lower() == "ui" and rel_parts[2].lower() == "map.png":
+                inferred_layout = rel_parts[1]
+            elif len(rel_parts) == 2 and rel_parts[0].lower() != "ui" and rel_parts[1].lower() == "map.png":
+                inferred_layout = rel_parts[0]
+            if inferred_layout:
+                ini_candidates.insert(0, os.path.join(track_dir, inferred_layout, "data", "map.ini"))
+
+        ini_candidates.append(os.path.join(track_dir, "data", "map.ini"))
         ini_path = next((p for p in ini_candidates if os.path.isfile(p)), None)
         if not ini_path:
             for root, dirs, files in os.walk(track_dir):
                 if "map.ini" in files:
                     ini_path = os.path.join(root, "map.ini")
                     break
-                if root.count(os.sep) - track_dir.count(os.sep) >= 2:
+                if root.count(os.sep) - track_dir.count(os.sep) >= 3:
                     del dirs[:]
 
         params: dict[str, float] = {}
         if ini_path:
             try:
-                parser = configparser.ConfigParser(strict=False)
-                with open(ini_path, encoding="utf-8", errors="replace") as f:
-                    parser.read_string(f.read())
-                if parser.has_section("PARAMETERS"):
-                    for k in ("WIDTH", "HEIGHT", "X_OFFSET", "Z_OFFSET", "SCALE_FACTOR", "MARGIN"):
-                        if parser.has_option("PARAMETERS", k):
-                            params[k] = float(parser.get("PARAMETERS", k).strip())
+                in_parameters = False
+                kv_re = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*([+-]?\d+(?:\.\d+)?)")
+                with open(ini_path, encoding="utf-8-sig", errors="replace") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        if line.startswith("[") and "]" in line:
+                            sec = line[1 : line.index("]")].strip().upper()
+                            in_parameters = sec == "PARAMETERS"
+                            continue
+                        if not in_parameters:
+                            continue
+                        for comment_tok in (";", "#", "//"):
+                            if comment_tok in line:
+                                line = line.split(comment_tok, 1)[0].strip()
+                        m = kv_re.match(line)
+                        if m:
+                            key = m.group(1).upper()
+                            if key in ("WIDTH", "HEIGHT", "X_OFFSET", "Z_OFFSET", "SCALE_FACTOR", "MARGIN"):
+                                try:
+                                    params[key] = float(m.group(2))
+                                except ValueError:
+                                    pass
             except Exception:
                 params = {}
 
-        has_ini = bool(params.get("WIDTH") and params.get("HEIGHT") and params.get("SCALE_FACTOR"))
+        width = params.get("WIDTH")
+        height = params.get("HEIGHT")
+        if (not width or not height) and map_path:
+            try:
+                with open(map_path, "rb") as pf:
+                    hdr = pf.read(24)
+                if len(hdr) == 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR":
+                    pw, ph = struct.unpack(">II", hdr[16:24])
+                    if not width and pw > 0:
+                        width = float(pw)
+                    if not height and ph > 0:
+                        height = float(ph)
+            except Exception:
+                pass
+
+        raw_scale = params.get("SCALE_FACTOR")
+        scale_factor = raw_scale if (raw_scale is not None and raw_scale > 0) else 1.0
+        has_ini = bool(
+            ini_path
+            and width
+            and height
+            and scale_factor > 0
+            and ("X_OFFSET" in params or "Z_OFFSET" in params)
+        )
         return {
             "track_id": track_id,
             "layout_id": layout_id,
-            "has_map": has_map,
+            "has_map": bool(map_path),
             "has_map_ini": has_ini,
-            "width": params.get("WIDTH"),
-            "height": params.get("HEIGHT"),
+            "width": width,
+            "height": height,
             "x_offset": params.get("X_OFFSET", 0.0),
             "z_offset": params.get("Z_OFFSET", 0.0),
-            "scale_factor": params.get("SCALE_FACTOR", 1.0),
+            "scale_factor": scale_factor,
             "margin": params.get("MARGIN", 0.0),
         }
 

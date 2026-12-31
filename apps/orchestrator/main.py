@@ -106,7 +106,7 @@ _routers = [
     mumble.create_router(state, mumble_svc),
     drivers.create_router(state),
     ridge.create_router(state, ridge_svc),
-    stream.create_router(state),
+    stream.create_router(state, mumble_svc),
 ]
 for r in _routers:
     app.include_router(r)
