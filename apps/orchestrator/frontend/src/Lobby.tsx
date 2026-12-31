@@ -1,5 +1,13 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
-import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, MapPin } from 'lucide-react'
+import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, MapPin, RotateCw } from 'lucide-react'
+import {
+    computeTightBounds,
+    computeOptimalMapTransform,
+    projectWorldToFittedPercent,
+    type MapOrientationMode,
+    type MapTransform,
+    type TrackBounds,
+} from './utils/trackMapFit'
 
 interface DriverSessionStats {
     position: number
@@ -155,6 +163,16 @@ export default function Lobby() {
     const [manualScreenOverride, setManualScreenOverride] = useState<boolean>(false)
     const [countdown, setCountdown] = useState<number>(18)
     const [mapInfo, setMapInfo] = useState<TrackMapInfo | null>(null)
+    const [orientationMode, setOrientationMode] = useState<MapOrientationMode>('auto')
+    const [mapBoxSize, setMapBoxSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
+    const [rawMapAsset, setRawMapAsset] = useState<{
+        url: string
+        img: HTMLImageElement
+        natW: number
+        natH: number
+        bounds: TrackBounds | null
+    } | null>(null)
+    const mapContainerRef = useRef<HTMLDivElement | null>(null)
     const prevLiveRef = useRef<boolean>(false)
 
     const ROTATION_INTERVAL = 18
@@ -270,6 +288,133 @@ export default function Lobby() {
         }
     }, [activeSession?.track, activeSession?.track_layout])
 
+    const activeMapImgUrl = useMemo(() => {
+        if (!activeSession?.track || !mapInfo?.has_map) return ''
+        const trackId = activeSession.track
+        const layoutId = activeSession.track_layout || ''
+        return layoutId
+            ? `/api/tracks/${encodeURIComponent(trackId)}/${encodeURIComponent(layoutId)}/map`
+            : `/api/tracks/${encodeURIComponent(trackId)}/map`
+    }, [activeSession?.track, activeSession?.track_layout, mapInfo?.has_map])
+
+    // Reset manual orientation preference when switching tracks
+    useEffect(() => {
+        setOrientationMode('auto')
+    }, [activeSession?.track, activeSession?.track_layout])
+
+    // Track inner map panel dimensions so auto-crop & orientation fit the live viewport cleanly
+    useEffect(() => {
+        if (activeScreen !== 'sessions' || !activeSession?.track) return
+        const el = mapContainerRef.current
+        if (!el) return
+
+        const updateSize = () => {
+            const rect = el.getBoundingClientRect()
+            const w = Math.max(0, Math.floor(rect.width - 24))
+            const h = Math.max(0, Math.floor(rect.height - 24))
+            setMapBoxSize(prev => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+        }
+        updateSize()
+
+        if (typeof ResizeObserver !== 'undefined') {
+            const observer = new ResizeObserver(updateSize)
+            observer.observe(el)
+            return () => observer.disconnect()
+        }
+        window.addEventListener('resize', updateSize)
+        return () => window.removeEventListener('resize', updateSize)
+    }, [activeScreen, activeSession?.track, mapInfo?.has_map])
+
+    // Load map PNG once per track and detect tight non-empty bounds for seamless auto-crop
+    useEffect(() => {
+        if (!activeMapImgUrl) {
+            setRawMapAsset(null)
+            return
+        }
+        let cancelled = false
+        const img = new Image()
+        img.onload = () => {
+            if (cancelled) return
+            const natW = img.naturalWidth || img.width
+            const natH = img.naturalHeight || img.height
+            let bounds: TrackBounds | null = null
+            if (natW > 0 && natH > 0) {
+                try {
+                    const scanCanvas = document.createElement('canvas')
+                    scanCanvas.width = natW
+                    scanCanvas.height = natH
+                    const sCtx = scanCanvas.getContext('2d')
+                    if (sCtx) {
+                        sCtx.drawImage(img, 0, 0)
+                        const data = sCtx.getImageData(0, 0, natW, natH).data
+                        bounds = computeTightBounds(data, natW, natH)
+                    }
+                } catch {
+                    bounds = null
+                }
+            }
+            setRawMapAsset({ url: activeMapImgUrl, img, natW, natH, bounds })
+        }
+        img.onerror = () => {
+            if (!cancelled) setRawMapAsset(null)
+        }
+        img.src = activeMapImgUrl
+        return () => {
+            cancelled = true
+        }
+    }, [activeMapImgUrl])
+
+    // Produce cropped, padded, and optionally 90°-rotated image matching container aspect
+    const fittedMap = useMemo<{ dataUrl: string; transform: MapTransform } | null>(() => {
+        if (!rawMapAsset || rawMapAsset.url !== activeMapImgUrl || rawMapAsset.natW <= 0 || rawMapAsset.natH <= 0) {
+            return null
+        }
+        const boxW = mapBoxSize.width > 0 ? mapBoxSize.width : 840
+        const boxH = mapBoxSize.height > 0 ? mapBoxSize.height : 640
+        const transform = computeOptimalMapTransform({
+            natW: rawMapAsset.natW,
+            natH: rawMapAsset.natH,
+            bounds: rawMapAsset.bounds,
+            boxW,
+            boxH,
+            orientationMode,
+        })
+        try {
+            const maxDim = Math.max(transform.outW, transform.outH, 1)
+            const canvasScale = maxDim > 1600 ? 1600 / maxDim : 1
+            const canvasW = Math.max(1, Math.round(transform.outW * canvasScale))
+            const canvasH = Math.max(1, Math.round(transform.outH * canvasScale))
+            const canvas = document.createElement('canvas')
+            canvas.width = canvasW
+            canvas.height = canvasH
+            const ctx = canvas.getContext('2d')
+            if (!ctx) return { dataUrl: rawMapAsset.url, transform }
+            ctx.imageSmoothingEnabled = true
+            ctx.imageSmoothingQuality = 'high'
+            if (transform.rotated) {
+                ctx.translate(canvasW, 0)
+                ctx.rotate(Math.PI / 2)
+            }
+            const padS = transform.pad * canvasScale
+            const cropWS = transform.cropW * canvasScale
+            const cropHS = transform.cropH * canvasScale
+            ctx.drawImage(
+                rawMapAsset.img,
+                transform.cropX,
+                transform.cropY,
+                transform.cropW,
+                transform.cropH,
+                padS,
+                padS,
+                cropWS,
+                cropHS
+            )
+            return { dataUrl: canvas.toDataURL('image/png'), transform }
+        } catch {
+            return { dataUrl: rawMapAsset.url, transform }
+        }
+    }, [rawMapAsset, activeMapImgUrl, mapBoxSize, orientationMode])
+
     // Auto-rotation across Live Session -> No Hesi -> Records (paused while live activity is open)
     useEffect(() => {
         if (!autoRotate || hasLiveActivity) return
@@ -325,22 +470,18 @@ export default function Lobby() {
     const overtakeAllTime = data.overtake_all_time || []
 
     const projectDriverDot = (drv: DriverSessionStats) => {
-        if (
-            !drv.world_pos ||
-            !mapInfo?.has_map_ini ||
-            !mapInfo.width ||
-            !mapInfo.height ||
-            !mapInfo.scale_factor
-        ) {
+        if (!drv.world_pos || !mapInfo?.has_map_ini) {
             return null
         }
-        const [wx, , wz] = drv.world_pos
-        const px = (wx + mapInfo.x_offset) / mapInfo.scale_factor
-        const py = (wz + mapInfo.z_offset) / mapInfo.scale_factor
-        const leftPct = Math.max(3, Math.min(97, (px / mapInfo.width) * 100))
-        const topPct = Math.max(3, Math.min(97, (py / mapInfo.height) * 100))
-        return { leftPct, topPct }
+        return projectWorldToFittedPercent(drv.world_pos, mapInfo, fittedMap?.transform ?? null)
     }
+
+    const cycleOrientationMode = () => {
+        setOrientationMode(prev => (prev === 'auto' ? 'rotated' : prev === 'rotated' ? 'normal' : 'auto'))
+    }
+
+    const orientationLabel =
+        orientationMode === 'auto' ? 'Auto' : orientationMode === 'rotated' ? '90°' : '0°'
 
     const renderMapPanel = (session: RaceSession) => {
         const trackId = session.track || ''
@@ -366,20 +507,42 @@ export default function Lobby() {
                             </p>
                         </div>
                     </div>
-                    <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 border border-white/10 text-white/60">
-                        {session.drivers.length} {session.drivers.length === 1 ? 'Driver' : 'Drivers'}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                        {mapInfo?.has_map && (
+                            <button
+                                type="button"
+                                onClick={cycleOrientationMode}
+                                title="Switch map orientation (Auto / 90° / 0°)"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 hover:bg-white/10 border border-white/10 text-white/65 hover:text-white transition-all"
+                            >
+                                <RotateCw size={11} />
+                                <span>{orientationLabel}</span>
+                            </button>
+                        )}
+                        <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 border border-white/10 text-white/60">
+                            {session.drivers.length} {session.drivers.length === 1 ? 'Driver' : 'Drivers'}
+                        </span>
+                    </div>
                 </div>
 
                 {/* Map Canvas */}
-                <div className="flex-1 flex items-center justify-center min-h-[260px] rounded-2xl bg-[#07070b] border border-white/5 overflow-hidden p-4 relative">
+                <div
+                    ref={mapContainerRef}
+                    className="flex-1 flex items-center justify-center min-h-[260px] rounded-2xl bg-[#07070b] border border-white/5 overflow-hidden p-3 relative"
+                >
                     {mapInfo?.has_map ? (
-                        <div className="relative max-w-full max-h-full flex items-center justify-center">
-                            <div className="relative inline-block leading-none">
+                        fittedMap ? (
+                            <div
+                                className="relative shrink-0 leading-none"
+                                style={{
+                                    width: `${fittedMap.transform.renderW}px`,
+                                    height: `${fittedMap.transform.renderH}px`,
+                                }}
+                            >
                                 <img
-                                    src={mapImgUrl}
+                                    src={fittedMap.dataUrl}
                                     alt={formatTrack(trackId)}
-                                    className="block max-h-[58vh] max-w-full w-auto h-auto opacity-90 drop-shadow-[0_0_24px_rgba(255,255,255,0.08)]"
+                                    className="w-full h-full block select-none opacity-95 drop-shadow-[0_0_24px_rgba(255,255,255,0.10)]"
                                 />
                                 {hasProjectedDots &&
                                     session.drivers.map((drv, idx) => {
@@ -410,7 +573,17 @@ export default function Lobby() {
                                         )
                                     })}
                             </div>
-                        </div>
+                        ) : (
+                            <div className="relative max-w-full max-h-full flex items-center justify-center">
+                                <div className="relative inline-block leading-none">
+                                    <img
+                                        src={mapImgUrl}
+                                        alt={formatTrack(trackId)}
+                                        className="block max-h-[58vh] max-w-full w-auto h-auto opacity-90 drop-shadow-[0_0_24px_rgba(255,255,255,0.08)]"
+                                    />
+                                </div>
+                            </div>
+                        )
                     ) : (
                         <div className="text-center text-white/25 space-y-2">
                             <MapPin size={34} className="mx-auto opacity-30" />
