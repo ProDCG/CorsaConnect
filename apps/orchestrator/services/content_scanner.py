@@ -82,11 +82,117 @@ def _inspect_dir_ai_files(base_dir: str) -> list[str]:
     return found
 
 
+_NON_LAYOUT_DIRS: frozenset[str] = frozenset({
+    "ai",
+    "data",
+    "ui",
+    "skins",
+    "sfx",
+    "extension",
+    "models",
+})
+
+
+def _has_spline_in_dir(base_dir: str) -> bool:
+    """Return True if base_dir/{ai,data} contains fast_lane.ai or fast_lane.aip."""
+    basenames = {os.path.basename(f).lower() for f in _inspect_dir_ai_files(base_dir)}
+    return "fast_lane.ai" in basenames or "fast_lane.aip" in basenames
+
+
+def _is_non_race_layout(layout_name: str) -> bool:
+    """Return True for drift, drag, or tourist layouts when auto-picking a race layout."""
+    low = layout_name.lower()
+    return any(token in low for token in ("drift", "drag", "touristenfahrten"))
+
+
+def _discover_track_layouts(track_dir: str) -> list[str]:
+    """Discover real layout subdirectory names inside a track directory."""
+    layouts: list[str] = []
+    ui_dir = os.path.join(track_dir, "ui")
+    if os.path.isdir(ui_dir):
+        try:
+            for sub in sorted(os.listdir(ui_dir)):
+                sub_ui_json = os.path.join(ui_dir, sub, "ui_track.json")
+                sub_track_dir = os.path.join(track_dir, sub)
+                if os.path.isfile(sub_ui_json) and os.path.isdir(sub_track_dir):
+                    if sub not in layouts:
+                        layouts.append(sub)
+        except OSError:
+            pass
+
+    try:
+        for sub in sorted(os.listdir(track_dir)):
+            if sub in layouts or sub.lower() in _NON_LAYOUT_DIRS:
+                continue
+            sub_dir = os.path.join(track_dir, sub)
+            if not os.path.isdir(sub_dir):
+                continue
+            if os.path.isdir(os.path.join(sub_dir, "ai")) or os.path.isdir(os.path.join(sub_dir, "data")):
+                layouts.append(sub)
+    except OSError:
+        pass
+
+    return layouts
+
+
+def resolve_track_layout(
+    content_folder: str,
+    track_id: str,
+    layout_id: str | None = None,
+    *,
+    prefer_ai: bool = False,
+) -> str | None:
+    """Resolve the effective track layout folder name for a track on disk."""
+    cleaned_layout = (layout_id or "").strip() or None
+    tracks_dir = _resolve_tracks_dir(content_folder)
+    if not tracks_dir:
+        return cleaned_layout or DEFAULT_TRACK_LAYOUTS.get(track_id)
+
+    track_dir = os.path.join(tracks_dir, track_id)
+    if not os.path.isdir(track_dir):
+        return cleaned_layout or DEFAULT_TRACK_LAYOUTS.get(track_id)
+
+    if cleaned_layout and os.path.isdir(os.path.join(track_dir, cleaned_layout)):
+        return cleaned_layout
+
+    layouts = _discover_track_layouts(track_dir)
+    if not layouts:
+        return None
+
+    default_layout = DEFAULT_TRACK_LAYOUTS.get(track_id)
+    if default_layout and (default_layout in layouts or os.path.isdir(os.path.join(track_dir, default_layout))):
+        default_dir = os.path.join(track_dir, default_layout)
+        if not prefer_ai or _has_spline_in_dir(default_dir):
+            return default_layout
+        any_other_ai = any(_has_spline_in_dir(os.path.join(track_dir, lay)) for lay in layouts)
+        if not any_other_ai:
+            return default_layout
+
+    if prefer_ai:
+        for lay in layouts:
+            if not _is_non_race_layout(lay) and _has_spline_in_dir(os.path.join(track_dir, lay)):
+                return lay
+        for lay in layouts:
+            if _has_spline_in_dir(os.path.join(track_dir, lay)):
+                return lay
+
+    for lay in layouts:
+        if not _is_non_race_layout(lay):
+            return lay
+    return layouts[0]
+
+
 def check_track_ai_support(
     content_folder: str, track_id: str, layout_id: str | None = None
 ) -> dict[str, object]:
     """Check whether a track (and optional layout) contains AI spline files."""
-    effective_layout = layout_id or DEFAULT_TRACK_LAYOUTS.get(track_id)
+    explicit_layout = (layout_id or "").strip() or None
+    effective_layout = resolve_track_layout(
+        content_folder,
+        track_id,
+        explicit_layout,
+        prefer_ai=(explicit_layout is None),
+    )
     tracks_dir = _resolve_tracks_dir(content_folder)
     if not tracks_dir:
         fallback_ai = track_id in _DEFAULT_AI_TRACKS
@@ -115,9 +221,7 @@ def check_track_ai_support(
         layout_dir = os.path.join(track_dir, effective_layout)
         if os.path.isdir(layout_dir):
             inspect_dirs.append(layout_dir)
-        if layout_id is None and (not os.path.isdir(layout_dir) or not _inspect_dir_ai_files(layout_dir)):
-            inspect_dirs.append(track_dir)
-        elif not inspect_dirs and layout_id is not None:
+        if not _has_spline_in_dir(layout_dir) and _has_spline_in_dir(track_dir):
             inspect_dirs.append(track_dir)
     else:
         inspect_dirs.append(track_dir)

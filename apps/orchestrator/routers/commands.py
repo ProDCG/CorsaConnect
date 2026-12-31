@@ -327,6 +327,7 @@ def create_router(state: AppState) -> APIRouter:
         server_backend: str = ""
         is_assettoserver: bool = False
         csp_features: list[str] = []
+        server_track_layout: str | None = None
         if command.action == "LAUNCH_RACE" and group.mode == "multiplayer":
             # Import the server manager to look up the running server's port
             from apps.orchestrator.routers.server import _manager as srv_mgr
@@ -340,6 +341,8 @@ def create_router(state: AppState) -> APIRouter:
                     server_name = str(conn_info.get("server_name") or server_name)
                     server_backend = str(conn_info.get("backend") or "")
                     is_assettoserver = bool(conn_info.get("is_assettoserver", server_backend == "assettoserver"))
+                    if "track_layout" in conn_info and isinstance(conn_info.get("track_layout"), str):
+                        server_track_layout = str(conn_info.get("track_layout") or "")
                     raw_feats = conn_info.get("csp_features")
                     if isinstance(raw_feats, (list, tuple)):
                         csp_features = [str(f).strip() for f in raw_feats if str(f).strip()]
@@ -470,6 +473,18 @@ def create_router(state: AppState) -> APIRouter:
                         )
                         payload["server_backend"] = server_backend
                         payload["csp_features"] = csp_features
+                        if server_track_layout is not None:
+                            payload["track_layout"] = server_track_layout
+                    elif group.mode == "solo":
+                        from apps.orchestrator.services.content_scanner import resolve_track_layout
+                        resolved_solo = resolve_track_layout(
+                            str(getattr(state.settings, "content_folder", "") or ""),
+                            str(payload["track"]),
+                            payload.get("track_layout") if isinstance(payload.get("track_layout"), str) else None,
+                            prefer_ai=bool(payload.get("ai_count", 0)),
+                        )
+                        if resolved_solo != (payload.get("track_layout") or None):
+                            payload["track_layout"] = resolved_solo or ""
                 if command.action == "LAUNCH_RACE" and group.mode == "multiplayer" and mp_rig_idx > 0:
                     background_tasks.add_task(
                         _dispatch_command_delayed,
