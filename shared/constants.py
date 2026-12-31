@@ -30,6 +30,11 @@ DEFAULT_CM_PATH: str = r"C:\Program Files (x86)\Steam\steamapps\common\assettoco
 DEFAULT_ADMIN_SHARE: str = r"\\ADMIN-PC\RidgeContent"
 DEFAULT_CONTENT_FOLDER: str = r"C:\Program Files (x86)\Steam\steamapps\common\assettocorsa"
 
+# --- Graphics / Pure Post-Processing ---
+
+DEFAULT_PP_FILTER: str = "CDimagined"
+FALLBACK_PP_FILTER: str = "pureHDR"
+
 # --- Firewall Ports ---
 
 FIREWALL_PORTS: list[dict[str, str]] = [

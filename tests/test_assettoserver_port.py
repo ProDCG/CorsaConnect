@@ -4761,5 +4761,156 @@ class TestSessionModesAndMapCategories(unittest.TestCase):
                 self.assertNotIn("SR4", f["name"])
 
 
+class TestPurePPFilterSelection(unittest.TestCase):
+    """Tests for Pure PP filter resolution (CDimagined default + pureHDR fallback)."""
+
+    def test_resolve_pp_filter_rules(self) -> None:
+        from shared.utils import resolve_pp_filter
+
+        self.assertEqual(resolve_pp_filter(None), "CDimagined")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Missing system/cfg/ppfilters directory defaults to CDimagined
+            self.assertEqual(resolve_pp_filter(tmpdir), "CDimagined")
+
+            pp_dir = Path(tmpdir) / "system" / "cfg" / "ppfilters"
+            pp_dir.mkdir(parents=True)
+
+            # Empty directory defaults to CDimagined
+            self.assertEqual(resolve_pp_filter(tmpdir), "CDimagined")
+
+            # Exact case-insensitive match preserves on-disk casing
+            exact_file = pp_dir / "CDimagined.ini"
+            exact_file.write_text("", encoding="utf-8")
+            (pp_dir / "pureHDR.ini").write_text("", encoding="utf-8")
+            self.assertEqual(resolve_pp_filter(tmpdir), "CDimagined")
+            exact_file.unlink()
+
+            lower_file = pp_dir / "cdimagined.ini"
+            lower_file.write_text("", encoding="utf-8")
+            self.assertEqual(resolve_pp_filter(tmpdir), "cdimagined")
+            lower_file.unlink()
+
+            # Prefix variant match prefers Pure variant over other variants
+            (pp_dir / "CDimagined_Sol.ini").write_text("", encoding="utf-8")
+            (pp_dir / "CDimagined_Pure.ini").write_text("", encoding="utf-8")
+            self.assertEqual(resolve_pp_filter(tmpdir), "CDimagined_Pure")
+            (pp_dir / "CDimagined_Sol.ini").unlink()
+            (pp_dir / "CDimagined_Pure.ini").unlink()
+
+            # Safe fallback to pureHDR when no CDimagined* file is installed
+            self.assertEqual(resolve_pp_filter(tmpdir), "pureHDR")
+
+            # Neither CDimagined* nor pureHDR installed returns preferred default
+            (pp_dir / "pureHDR.ini").unlink()
+            (pp_dir / "default.ini").write_text("", encoding="utf-8")
+            self.assertEqual(resolve_pp_filter(tmpdir), "CDimagined")
+
+    def test_launcher_ensure_pure_video_ini_uses_cdimagined_and_fallback(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        import shared.utils  # noqa: F401 — ensure module loaded before patch.dict
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.sled.launcher import _ensure_pure_video_ini
+
+            ac_dir = Path(tmpdir) / "ac"
+            pp_dir = ac_dir / "system" / "cfg" / "ppfilters"
+            pp_dir.mkdir(parents=True)
+            cfg_dir = Path(tmpdir) / "Documents" / "Assetto Corsa" / "cfg"
+            cfg_dir.mkdir(parents=True)
+            video_ini = cfg_dir / "video.ini"
+
+            # 1) CDimagined.ini present -> switches FILTER=pureHDR to CDimagined, preserves [VIDEO] & extra key
+            (pp_dir / "CDimagined.ini").write_text("", encoding="utf-8")
+            (pp_dir / "pureHDR.ini").write_text("", encoding="utf-8")
+            video_ini.write_text(
+                "[VIDEO]\n"
+                "WIDTH=2560\n"
+                "HEIGHT=1440\n"
+                "FULLSCREEN=1\n"
+                "\n"
+                "[POST_PROCESS]\n"
+                "ENABLED=0\n"
+                "FILTER=pureHDR\n"
+                "CUSTOM_KEY=keep_me\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                chosen = _ensure_pure_video_ini(ac_dir=str(ac_dir))
+            self.assertEqual(chosen, "CDimagined")
+            text = video_ini.read_text(encoding="utf-8")
+            self.assertIn("FILTER=CDimagined\n", text)
+            self.assertIn("ENABLED=1\n", text)
+            self.assertIn("CUSTOM_KEY=keep_me\n", text)
+            self.assertIn("DISABLE_LEGACY_HDR=1\n", text)
+            self.assertIn("WIDTH=2560\n", text)
+            self.assertIn("HEIGHT=1440\n", text)
+            self.assertIn("FULLSCREEN=1\n", text)
+
+            # 2) Only pureHDR.ini present -> safe fallback to pureHDR
+            (pp_dir / "CDimagined.ini").unlink()
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                chosen_fb = _ensure_pure_video_ini(ac_dir=str(ac_dir))
+            self.assertEqual(chosen_fb, "pureHDR")
+            self.assertIn("FILTER=pureHDR\n", video_ini.read_text(encoding="utf-8"))
+
+            # 3) Missing [POST_PROCESS] section is appended cleanly with FILTER=CDimagined
+            (pp_dir / "CDimagined.ini").write_text("", encoding="utf-8")
+            video_ini.write_text("[VIDEO]\nWIDTH=1920\nHEIGHT=1080", encoding="utf-8")
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                chosen_new = _ensure_pure_video_ini(ac_dir=str(ac_dir))
+            self.assertEqual(chosen_new, "CDimagined")
+            appended = video_ini.read_text(encoding="utf-8")
+            self.assertIn("DISABLE_LEGACY_HDR=1\n", appended)
+            self.assertIn("[POST_PROCESS]\n", appended)
+            self.assertIn("FILTER=CDimagined\n", appended)
+            self.assertIn("WIDTH=1920\n", appended)
+
+    def test_spectator_write_low_quality_video_ini_uses_cdimagined_and_fallback(self) -> None:
+        from unittest.mock import patch
+
+        from apps.orchestrator.services.spectator import _write_low_quality_video_ini
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ac_dir = Path(tmpdir) / "ac"
+            pp_dir = ac_dir / "system" / "cfg" / "ppfilters"
+            pp_dir.mkdir(parents=True)
+            cfg_dir = Path(tmpdir) / "Documents" / "Assetto Corsa" / "cfg"
+            cfg_dir.mkdir(parents=True)
+            video_ini = cfg_dir / "video.ini"
+            video_ini.write_text(
+                "[VIDEO]\n"
+                "WIDTH=2560\n"
+                "FULLSCREEN=1\n"
+                "\n"
+                "[POST_PROCESS]\n"
+                "FILTER=pureHDR\n",
+                encoding="utf-8",
+            )
+
+            # 1) CDimagined.ini present -> writes FILTER=CDimagined + spectator overrides + backup
+            (pp_dir / "CDimagined.ini").write_text("", encoding="utf-8")
+            (pp_dir / "pureHDR.ini").write_text("", encoding="utf-8")
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                out = _write_low_quality_video_ini(str(ac_dir))
+            self.assertEqual(out, str(video_ini))
+            self.assertTrue((cfg_dir / "video.ini.spectator_backup").exists())
+            text = video_ini.read_text(encoding="utf-8")
+            self.assertIn("FILTER=CDimagined\n", text)
+            self.assertIn("WIDTH=1920\n", text)
+            self.assertIn("FULLSCREEN=0\n", text)
+            self.assertIn("DISABLE_LEGACY_HDR=1\n", text)
+
+            # 2) Only pureHDR.ini present -> safe fallback to pureHDR
+            (pp_dir / "CDimagined.ini").unlink()
+            with patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                out_fb = _write_low_quality_video_ini(str(ac_dir))
+            self.assertEqual(out_fb, str(video_ini))
+            self.assertIn("FILTER=pureHDR\n", video_ini.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

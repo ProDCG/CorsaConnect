@@ -1,4 +1,9 @@
+from __future__ import annotations
+
+import os
 import socket
+
+from shared.constants import DEFAULT_PP_FILTER, FALLBACK_PP_FILTER
 
 def get_local_ip() -> str:
     """Best-effort local IP discovery, including when offline.
@@ -51,3 +56,63 @@ def get_local_ip() -> str:
         pass
 
     return "127.0.0.1"
+
+
+def resolve_pp_filter(
+    ac_folder: str | None,
+    preferred: str = DEFAULT_PP_FILTER,
+    fallback: str = FALLBACK_PP_FILTER,
+) -> str:
+    """Resolve the active Assetto Corsa PP filter stem from system/cfg/ppfilters.
+
+    Rules:
+    1. Return preferred if ac_folder is missing, ppfilters dir does not exist,
+       or ppfilters dir contains no .ini files.
+    2. Return the exact on-disk stem for a case-insensitive exact match.
+    3. Return the best prefix match (preferring variants containing "pure",
+       then shortest stem, then lexicographical order).
+    4. Fall back to the exact on-disk stem for fallback if present.
+    5. Otherwise return preferred.
+    """
+    preferred = (preferred or DEFAULT_PP_FILTER).strip()
+    fallback = (fallback or FALLBACK_PP_FILTER).strip()
+    if not ac_folder:
+        return preferred
+
+    ppfilters_dir = os.path.join(ac_folder, "system", "cfg", "ppfilters")
+    if not os.path.isdir(ppfilters_dir):
+        return preferred
+
+    try:
+        entries = os.listdir(ppfilters_dir)
+    except OSError:
+        return preferred
+
+    stems: list[str] = []
+    for entry in entries:
+        if not entry.lower().endswith(".ini"):
+            continue
+        if os.path.isfile(os.path.join(ppfilters_dir, entry)):
+            stems.append(entry[:-4])
+
+    if not stems:
+        return preferred
+
+    pref_lower = preferred.lower()
+    for stem in stems:
+        if stem.lower() == pref_lower:
+            return stem
+
+    prefix_matches = [stem for stem in stems if stem.lower().startswith(pref_lower)]
+    if prefix_matches:
+        return sorted(
+            prefix_matches,
+            key=lambda s: (0 if "pure" in s.lower() else 1, len(s), s.lower()),
+        )[0]
+
+    fallback_lower = fallback.lower()
+    for stem in stems:
+        if stem.lower() == fallback_lower:
+            return stem
+
+    return preferred

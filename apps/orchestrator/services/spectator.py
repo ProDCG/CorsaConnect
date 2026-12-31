@@ -16,6 +16,9 @@ import subprocess
 import threading
 import time
 
+from shared.constants import DEFAULT_PP_FILTER, FALLBACK_PP_FILTER
+from shared.utils import resolve_pp_filter
+
 logger = logging.getLogger("ridge.spectator")
 
 IS_WINDOWS = os.name == "nt"
@@ -143,7 +146,8 @@ def _generate_spectator_race_ini(
         "__TRACK_TIMEZONE_OFFSET=3600\n"
         "__TRACK_TIMEZONE_DTS=0\n"
         # NOTE: __CM_WEATHER_CONTROLLER / __CM_WEATHER_TYPE intentionally omitted.
-        # Pure activates via CONTROLLER=pure in [WEATHER] + FILTER=pureHDR in video.ini.
+        # Pure activates via CONTROLLER=pure in [WEATHER] + a Pure-compatible
+        # FILTER (default CDimagined) in video.ini.
         "\n[WEATHER]\n"
         "NAME=sol_42_thunderstorm\n"
         "GRAPHICS=sol_42_thunderstorm\n"
@@ -204,12 +208,28 @@ def _write_low_quality_video_ini(ac_folder: str) -> str | None:
                 f.writelines(lines)
             logger.info("Backed up video.ini -> %s", backup)
 
+        active_filter = resolve_pp_filter(
+            ac_folder,
+            preferred=DEFAULT_PP_FILTER,
+            fallback=FALLBACK_PP_FILTER,
+        )
+        if (
+            active_filter.lower() != DEFAULT_PP_FILTER.lower()
+            and not active_filter.lower().startswith(DEFAULT_PP_FILTER.lower())
+        ):
+            logger.warning(
+                "Spectator PP filter '%s' not found in %s — falling back to '%s'",
+                DEFAULT_PP_FILTER,
+                os.path.join(ac_folder, "system", "cfg", "ppfilters"),
+                active_filter,
+            )
+
         # Pure's required [POST_PROCESS] values — all keys are enforced wholesale
         # so the shader initialises correctly regardless of what was in the file.
         _pure_pp: dict[str, str] = {
             "DOF":          "5",
             "ENABLED":      "1",
-            "FILTER":       "pureHDR",
+            "FILTER":       active_filter,
             "FXAA":         "1",
             "GLARE":        "5",
             "HEAT_SHIMMER": "1",
@@ -236,8 +256,14 @@ def _write_low_quality_video_ini(ac_folder: str) -> str | None:
 
         new_lines: list[str] = []
         current_section = ""
+        pp_section_seen = False
+        video_section_seen = False
         pp_written: set[str] = set()
         video_written: set[str] = set()
+
+        def _ensure_trailing_newline() -> None:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
 
         for line in lines:
             stripped = line.strip()
@@ -245,15 +271,21 @@ def _write_low_quality_video_ini(ac_folder: str) -> str | None:
             if stripped.startswith("[") and stripped.endswith("]"):
                 # Flush any unwritten POST_PROCESS keys before leaving that section
                 if current_section == "POST_PROCESS":
+                    _ensure_trailing_newline()
                     for k, v in _pure_pp.items():
                         if k not in pp_written:
                             new_lines.append(f"{k}={v}\n")
                 # Flush any unwritten VIDEO overrides before leaving that section
                 if current_section == "VIDEO":
+                    _ensure_trailing_newline()
                     for k, v in _video_overrides.items():
                         if k not in video_written:
                             new_lines.append(f"{k}={v}\n")
-                current_section = stripped[1:-1].upper()
+                current_section = stripped[1:-1].strip().upper()
+                if current_section == "POST_PROCESS":
+                    pp_section_seen = True
+                elif current_section == "VIDEO":
+                    video_section_seen = True
                 new_lines.append(line)
                 continue
 
@@ -278,18 +310,36 @@ def _write_low_quality_video_ini(ac_folder: str) -> str | None:
 
         # Handle files that end without a trailing section transition
         if current_section == "POST_PROCESS":
+            _ensure_trailing_newline()
             for k, v in _pure_pp.items():
                 if k not in pp_written:
                     new_lines.append(f"{k}={v}\n")
         if current_section == "VIDEO":
+            _ensure_trailing_newline()
             for k, v in _video_overrides.items():
                 if k not in video_written:
                     new_lines.append(f"{k}={v}\n")
 
+        if not pp_section_seen:
+            _ensure_trailing_newline()
+            if new_lines and new_lines[-1].strip():
+                new_lines.append("\n")
+            new_lines.append("[POST_PROCESS]\n")
+            for k, v in _pure_pp.items():
+                new_lines.append(f"{k}={v}\n")
+
+        if not video_section_seen:
+            _ensure_trailing_newline()
+            if new_lines and new_lines[-1].strip():
+                new_lines.append("\n")
+            new_lines.append("[VIDEO]\n")
+            for k, v in _video_overrides.items():
+                new_lines.append(f"{k}={v}\n")
+
         with open(video_ini, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
 
-        logger.info("Wrote low-quality spectator video.ini overrides")
+        logger.info("Wrote low-quality spectator video.ini overrides (FILTER=%s)", active_filter)
         return video_ini
 
     except Exception as e:

@@ -8,6 +8,8 @@ import random
 import subprocess
 
 from apps.sled.config import SledConfig
+from shared.constants import DEFAULT_PP_FILTER, FALLBACK_PP_FILTER
+from shared.utils import resolve_pp_filter
 
 logger = logging.getLogger("ridge.launcher")
 
@@ -526,7 +528,8 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         )
         # NOTE: __CM_WEATHER_CONTROLLER and __CM_WEATHER_TYPE are intentionally
         # omitted — the reference Pure race.ini does not include them.  Pure
-        # activates via CONTROLLER=pure in [WEATHER] + FILTER=pureHDR in video.ini.
+        # activates via CONTROLLER=pure in [WEATHER] + a Pure-compatible FILTER
+        # (default CDimagined) in video.ini.
         
         # Calculate time_seconds for GRAPHICS string
         time_seconds = _sun_angle_to_seconds(sun_angle)
@@ -681,7 +684,7 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
 _PURE_POST_PROCESS_KEYS: dict[str, str] = {
     "DOF":          "5",
     "ENABLED":      "1",
-    "FILTER":       "pureHDR",
+    "FILTER":       DEFAULT_PP_FILTER,
     "FXAA":         "1",
     "GLARE":        "5",
     "HEAT_SHIMMER": "1",
@@ -690,17 +693,41 @@ _PURE_POST_PROCESS_KEYS: dict[str, str] = {
 }
 
 
-def _ensure_pure_video_ini() -> None:
-    """Section-aware video.ini merge that forces Pure HDR on for rig launches.
+def _ensure_pure_video_ini(
+    ac_dir: str | None = None,
+    pp_filter: str = DEFAULT_PP_FILTER,
+) -> str | None:
+    """Section-aware video.ini merge that forces Pure + PP filter on for rig launches.
 
     Strategy:
-      [POST_PROCESS] — every key is set to the Pure reference values.  This
-                       is the main switch that tells AC to load Pure's shader.
+      [POST_PROCESS] — every key is set to the Pure reference values, with
+                       FILTER resolved from system/cfg/ppfilters (preferring
+                       CDimagined and falling back to pureHDR if missing).
       [VIDEO]        — only DISABLE_LEGACY_HDR=1 is forced; all other keys
                        (WIDTH, HEIGHT, FULLSCREEN, REFRESH …) are left alone
                        so the rig keeps its own display configuration.
       All other sections are written through unchanged.
     """
+    preferred_filter = (pp_filter or DEFAULT_PP_FILTER).strip()
+    active_filter = resolve_pp_filter(
+        ac_dir,
+        preferred=preferred_filter,
+        fallback=FALLBACK_PP_FILTER,
+    )
+    if (
+        ac_dir
+        and active_filter.lower() != preferred_filter.lower()
+        and not active_filter.lower().startswith(preferred_filter.lower())
+    ):
+        logger.warning(
+            "PP filter '%s' not found in %s — falling back to '%s'",
+            preferred_filter,
+            os.path.join(ac_dir, "system", "cfg", "ppfilters"),
+            active_filter,
+        )
+
+    pp_keys = {**_PURE_POST_PROCESS_KEYS, "FILTER": active_filter}
+
     user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     documents = os.path.join(user_profile, "Documents")
     onedrive_docs = os.path.join(user_profile, "OneDrive", "Documents")
@@ -709,8 +736,8 @@ def _ensure_pure_video_ini() -> None:
 
     video_ini = os.path.join(documents, "Assetto Corsa", "cfg", "video.ini")
     if not os.path.exists(video_ini):
-        logger.warning("video.ini not found — skipping Pure HDR patch")
-        return
+        logger.warning("video.ini not found — skipping Pure + %s PP filter patch", active_filter)
+        return None
 
     try:
         with open(video_ini, "r", encoding="utf-8", errors="replace") as f:
@@ -718,10 +745,16 @@ def _ensure_pure_video_ini() -> None:
 
         new_lines: list[str] = []
         current_section = ""
+        pp_section_seen = False
+        video_section_seen = False
         # Track which POST_PROCESS keys we've already written so we can append missing ones
         pp_written: set[str] = set()
         # DISABLE_LEGACY_HDR lives in [VIDEO]
         dlhdr_written = False
+
+        def _ensure_trailing_newline() -> None:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
 
         for line in lines:
             stripped = line.strip()
@@ -730,14 +763,20 @@ def _ensure_pure_video_ini() -> None:
             if stripped.startswith("[") and stripped.endswith("]"):
                 # Before leaving [POST_PROCESS], append any keys not already seen
                 if current_section == "POST_PROCESS":
-                    for k, v in _PURE_POST_PROCESS_KEYS.items():
+                    _ensure_trailing_newline()
+                    for k, v in pp_keys.items():
                         if k not in pp_written:
                             new_lines.append(f"{k}={v}\n")
                 # Before leaving [VIDEO], append DISABLE_LEGACY_HDR if not seen
                 if current_section == "VIDEO" and not dlhdr_written:
+                    _ensure_trailing_newline()
                     new_lines.append("DISABLE_LEGACY_HDR=1\n")
                     dlhdr_written = True
-                current_section = stripped[1:-1].upper()
+                current_section = stripped[1:-1].strip().upper()
+                if current_section == "POST_PROCESS":
+                    pp_section_seen = True
+                elif current_section == "VIDEO":
+                    video_section_seen = True
                 new_lines.append(line)
                 continue
 
@@ -746,7 +785,7 @@ def _ensure_pure_video_ini() -> None:
 
                 if current_section == "POST_PROCESS":
                     # Always use Pure's reference value for every POST_PROCESS key
-                    val = _PURE_POST_PROCESS_KEYS.get(key)
+                    val = pp_keys.get(key)
                     if val is not None:
                         new_lines.append(f"{key}={val}\n")
                         pp_written.add(key)
@@ -762,21 +801,41 @@ def _ensure_pure_video_ini() -> None:
 
         # Handle files that end without a trailing section change
         if current_section == "POST_PROCESS":
-            for k, v in _PURE_POST_PROCESS_KEYS.items():
+            _ensure_trailing_newline()
+            for k, v in pp_keys.items():
                 if k not in pp_written:
                     new_lines.append(f"{k}={v}\n")
         if current_section == "VIDEO" and not dlhdr_written:
+            _ensure_trailing_newline()
+            new_lines.append("DISABLE_LEGACY_HDR=1\n")
+
+        if not pp_section_seen:
+            _ensure_trailing_newline()
+            if new_lines and new_lines[-1].strip():
+                new_lines.append("\n")
+            new_lines.append("[POST_PROCESS]\n")
+            for k, v in pp_keys.items():
+                new_lines.append(f"{k}={v}\n")
+
+        if not video_section_seen:
+            _ensure_trailing_newline()
+            if new_lines and new_lines[-1].strip():
+                new_lines.append("\n")
+            new_lines.append("[VIDEO]\n")
             new_lines.append("DISABLE_LEGACY_HDR=1\n")
 
         with open(video_ini, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
 
         logger.info(
-            "Patched video.ini for Pure HDR (POST_PROCESS=%s, DISABLE_LEGACY_HDR=1)",
-            _PURE_POST_PROCESS_KEYS,
+            "Patched video.ini for Pure + %s PP filter (POST_PROCESS=%s, DISABLE_LEGACY_HDR=1)",
+            active_filter,
+            pp_keys,
         )
+        return active_filter
     except Exception as e:
-        logger.warning("Could not patch video.ini for Pure HDR: %s", e)
+        logger.warning("Could not patch video.ini for Pure + %s PP filter: %s", active_filter, e)
+        return None
 
 
 def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen[bytes] | None:
@@ -801,8 +860,10 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
             logger.error("acs.exe not found at %s", ac_path)
             return None
 
-    # Ensure Pure HDR is active in video.ini before launch (solo + MP)
-    _ensure_pure_video_ini()
+    ac_dir = os.path.dirname(ac_path)
+
+    # Ensure Pure + configured PP filter is active in video.ini before launch (solo + MP)
+    _ensure_pure_video_ini(ac_dir=ac_dir)
 
     ini_path = generate_race_ini(config, params)
     if not ini_path:
@@ -823,8 +884,6 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
             logger.debug("PRE-LAUNCH file size: %d bytes", len(pre_launch))
         except Exception as e:
             logger.warning("PRE-LAUNCH check failed: %s", e)
-
-        ac_dir = os.path.dirname(ac_path)
 
         # Ensure steam_appid.txt exists — bypasses Steam's launch interception
         steam_appid_path = os.path.join(ac_dir, "steam_appid.txt")
