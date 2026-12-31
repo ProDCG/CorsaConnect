@@ -170,6 +170,8 @@ class Command(BaseModel):
     sync_target_path: str | None = None
     sync_cars: bool = True
     sync_tracks: bool = True
+    sync_csp: bool = False
+    sync_weather: bool = False
 
 
 # --- Settings Models ---

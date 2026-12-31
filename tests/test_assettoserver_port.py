@@ -1766,5 +1766,159 @@ class TestOfflineAiScaling(unittest.TestCase):
                         self.assertLessEqual(lvl, 100)
 
 
+class TestGitAutoSyncAndCspSync(unittest.TestCase):
+    def test_start_scripts_force_sync_origin_main(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        for name in ("START_ADMIN.bat", "START_RIG.bat"):
+            text = (repo_root / name).read_text(encoding="utf-8")
+            self.assertIn("git fetch origin main", text, msg=name)
+            self.assertIn("git checkout -f -B main origin/main", text, msg=name)
+            self.assertIn("git reset --hard origin/main", text, msg=name)
+            self.assertNotIn("git pull --ff-only", text, msg=name)
+            self.assertNotIn("git stash --include-untracked", text, msg=name)
+
+    def test_detect_csp_version(self) -> None:
+        from apps.orchestrator.services.content_scanner import detect_csp_version
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ac_root = Path(tmpdir) / "assettocorsa"
+            manifest = ac_root / "extension" / "config" / "data_manifest.ini"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(
+                '[VERSION]\nSHADERS_PATCH="0.3.1-preview10"\nBUILD=3950\n',
+                encoding="utf-8",
+            )
+            (ac_root / "content").mkdir(parents=True)
+
+            # Missing dwrite.dll -> installed=False
+            missing_dll = detect_csp_version(str(ac_root))
+            self.assertFalse(missing_dll["installed"])
+            self.assertFalse(missing_dll["has_dwrite_dll"])
+            self.assertTrue(missing_dll["has_extension_dir"])
+            self.assertEqual(missing_dll["version"], "0.3.1-preview10")
+            self.assertEqual(missing_dll["build"], "3950")
+
+            # Add dwrite.dll -> installed=True from both AC root and content/
+            (ac_root / "dwrite.dll").write_bytes(b"dll")
+            info_root = detect_csp_version(str(ac_root))
+            self.assertTrue(info_root["installed"])
+            self.assertEqual(info_root["version"], "0.3.1-preview10")
+            self.assertEqual(info_root["build"], "3950")
+
+            info_content = detect_csp_version(str(ac_root / "content"))
+            self.assertTrue(info_content["installed"])
+            self.assertEqual(info_content["ac_root"], str(ac_root))
+            self.assertEqual(info_content["version"], "0.3.1-preview10")
+
+    def test_sync_mods_csp_weather_and_nested_content(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.sled.config import SledConfig
+            from apps.sled.launcher import sync_mods
+
+            src = Path(tmpdir) / "admin_ac"
+            dst = Path(tmpdir) / "rig_ac"
+            (src / "content" / "cars" / "demo_car").mkdir(parents=True)
+            (src / "content" / "weather" / "clear").mkdir(parents=True)
+            (src / "extension" / "weather" / "Pure").mkdir(parents=True)
+            (src / "system" / "cfg" / "ppfilters").mkdir(parents=True)
+            (src / "system" / "cfg" / "ppfilters" / "pure.ini").write_text("", encoding="utf-8")
+            (src / "apps" / "lua" / "PureConfig").mkdir(parents=True)
+            (src / "dwrite.dll").write_bytes(b"dll")
+
+            cfg = SledConfig(admin_shared_folder=str(src), local_ac_folder=str(dst))
+            fake_ok = MagicMock(returncode=1)
+
+            # 1) CSP + Weather together: skips duplicate extension/weather copy
+            with patch("apps.sled.launcher.IS_WINDOWS", True), patch(
+                "apps.sled.launcher.subprocess.run", return_value=fake_ok
+            ) as mock_run:
+                ok = sync_mods(
+                    cfg,
+                    sync_cars=False,
+                    sync_tracks=False,
+                    sync_csp=True,
+                    sync_weather=True,
+                )
+            self.assertTrue(ok)
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertEqual(len(cmds), 5)
+            self.assertEqual(cmds[0][:4], ["robocopy", str(src), str(dst), "dwrite.dll"])
+            self.assertEqual(cmds[1][:3], ["robocopy", str(src / "extension"), str(dst / "extension")])
+            self.assertEqual(cmds[2][:3], ["robocopy", str(src / "content" / "weather"), str(dst / "content" / "weather")])
+            self.assertEqual(cmds[3][:3], ["robocopy", str(src / "system" / "cfg" / "ppfilters"), str(dst / "system" / "cfg" / "ppfilters")])
+            self.assertEqual(cmds[4][:3], ["robocopy", str(src / "apps" / "lua"), str(dst / "apps" / "lua")])
+
+            # 2) Nested content/cars resolved when source is AC root
+            with patch("apps.sled.launcher.IS_WINDOWS", True), patch(
+                "apps.sled.launcher.subprocess.run", return_value=fake_ok
+            ) as mock_run_cars:
+                ok_cars = sync_mods(cfg, sync_cars=True, sync_tracks=False)
+            self.assertTrue(ok_cars)
+            self.assertEqual(
+                mock_run_cars.call_args_list[0].args[0][:3],
+                ["robocopy", str(src / "content" / "cars"), str(dst / "content" / "cars")],
+            )
+
+            # 3) Missing dwrite.dll fails safely without invoking robocopy
+            (src / "dwrite.dll").unlink()
+            with patch("apps.sled.launcher.IS_WINDOWS", True), patch(
+                "apps.sled.launcher.subprocess.run", return_value=fake_ok
+            ) as mock_run_missing:
+                ok_missing = sync_mods(cfg, sync_cars=False, sync_tracks=False, sync_csp=True)
+            self.assertFalse(ok_missing)
+            self.assertFalse(mock_run_missing.called)
+
+    def test_sync_router_forwards_csp_weather_and_rig_filter(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers.settings import create_router
+
+            fake_state = MagicMock()
+            fake_state.settings.content_folder = r"\\ADMIN-PC\RidgeContent"
+            fake_state.settings.sync_source_path = r"\\ADMIN-PC\RidgeContent"
+            fake_state.settings.sync_target_path = r"C:\AC"
+            fake_state.get_rigs.return_value = [
+                {"rig_id": "SR1", "ip": "192.168.1.101"},
+                {"rig_id": "SR2", "ip": "192.168.1.102"},
+                {"rig_id": "KIOSK", "ip": "web-kiosk"},
+            ]
+
+            router = create_router(fake_state)
+            sync_fn = router.routes["/sync"]
+            bg = stubs["fastapi"].BackgroundTasks()  # type: ignore[attr-defined]
+            res = asyncio.run(
+                sync_fn(
+                    bg,
+                    {
+                        "sync_cars": False,
+                        "sync_tracks": False,
+                        "sync_csp": True,
+                        "sync_weather": True,
+                        "rig_ids": ["SR2"],
+                    },
+                )
+            )
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["synced_rigs"], ["SR2"])
+            self.assertTrue(res["sync_csp"])
+            self.assertTrue(res["sync_weather"])
+            self.assertEqual(len(bg.tasks), 1)
+            dispatched_payload = bg.tasks[0][1][2]
+            self.assertEqual(dispatched_payload["action"], "SYNC_MODS")
+            self.assertEqual(dispatched_payload["rig_id"], "SR2")
+            self.assertTrue(dispatched_payload["sync_csp"])
+            self.assertTrue(dispatched_payload["sync_weather"])
+            self.assertFalse(dispatched_payload["sync_cars"])
+            self.assertFalse(dispatched_payload["sync_tracks"])
+
+
 if __name__ == "__main__":
     unittest.main()

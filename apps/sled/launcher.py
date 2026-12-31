@@ -772,14 +772,33 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
         return None
 
 
+def _resolve_sync_ac_root(source: str) -> str:
+    """Resolve the Assetto Corsa root directory from a sync source path."""
+    cleaned = source.rstrip("/\\")
+    candidates = [cleaned]
+    if os.path.basename(cleaned).lower() == "content":
+        parent = os.path.dirname(cleaned)
+        if parent:
+            candidates.append(parent)
+    client_dir = os.path.join(cleaned, "Client")
+    if os.path.isdir(client_dir):
+        candidates.append(client_dir)
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "dwrite.dll")) or os.path.isdir(os.path.join(candidate, "extension")):
+            return candidate
+    return cleaned
+
+
 def sync_mods(
     config: SledConfig,
     source_override: str | None = None,
     target_override: str | None = None,
     sync_cars: bool = True,
     sync_tracks: bool = True,
+    sync_csp: bool = False,
+    sync_weather: bool = False,
 ) -> bool:
-    """Safely sync car/track content from the admin share using Robocopy.
+    """Safely sync car/track/CSP/WeatherFX content from the admin share using Robocopy.
     
     Uses /E instead of /MIR to prevent accidental asset destruction if
     a folder is empty or unmounted. Validates source directories before copying.
@@ -796,9 +815,11 @@ def sync_mods(
         return False
 
     success = True
+    ac_root_src = _resolve_sync_ac_root(source)
 
     if sync_cars:
-        car_source = os.path.join(source, "cars")
+        nested_cars = os.path.join(source, "content", "cars")
+        car_source = nested_cars if os.path.isdir(nested_cars) else os.path.join(source, "cars")
         car_target = os.path.join(target, "content", "cars")
         if not os.path.isdir(car_source):
             logger.warning("CARS source directory does not exist: %s — skipping", car_source)
@@ -822,7 +843,8 @@ def sync_mods(
                 success = False
 
     if sync_tracks:
-        track_source = os.path.join(source, "tracks")
+        nested_tracks = os.path.join(source, "content", "tracks")
+        track_source = nested_tracks if os.path.isdir(nested_tracks) else os.path.join(source, "tracks")
         track_target = os.path.join(target, "content", "tracks")
         if not os.path.isdir(track_source):
             logger.warning("TRACKS source directory does not exist: %s — skipping", track_source)
@@ -841,6 +863,71 @@ def sync_mods(
                     success = False
             except Exception as e:
                 logger.error("Robocopy TRACKS failed: %s", e)
+                success = False
+
+    if sync_csp:
+        dwrite_src = os.path.join(ac_root_src, "dwrite.dll")
+        ext_src = os.path.join(ac_root_src, "extension")
+        if not os.path.isfile(dwrite_src) or not os.path.isdir(ext_src) or not os.listdir(ext_src):
+            logger.error(
+                "CSP sync requires sync_source_path to point to the Admin PC's Assetto Corsa root "
+                "folder containing dwrite.dll and a non-empty extension\\ folder (checked: %s)",
+                ac_root_src,
+            )
+            success = False
+        else:
+            try:
+                os.makedirs(target, exist_ok=True)
+                logger.info("Syncing CSP dwrite.dll from %s to %s", ac_root_src, target)
+                res_dll = subprocess.run(
+                    ["robocopy", ac_root_src, target, "dwrite.dll", "/Z", "/R:3", "/W:2"],
+                    check=False,
+                )
+                if res_dll.returncode >= 8:
+                    logger.error("Robocopy CSP dwrite.dll failed with code %d", res_dll.returncode)
+                    success = False
+
+                ext_target = os.path.join(target, "extension")
+                os.makedirs(ext_target, exist_ok=True)
+                logger.info("Syncing CSP extension folder from %s to %s", ext_src, ext_target)
+                res_ext = subprocess.run(
+                    ["robocopy", ext_src, ext_target, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
+                    check=False,
+                )
+                if res_ext.returncode >= 8:
+                    logger.error("Robocopy CSP extension failed with code %d", res_ext.returncode)
+                    success = False
+            except Exception as e:
+                logger.error("Robocopy CSP sync failed: %s", e)
+                success = False
+
+    if sync_weather:
+        weather_dirs: list[tuple[str, ...]] = [
+            ("content", "weather"),
+            ("system", "cfg", "ppfilters"),
+            ("apps", "lua"),
+        ]
+        if not sync_csp:
+            weather_dirs.insert(1, ("extension", "weather"))
+
+        for parts in weather_dirs:
+            w_src = os.path.join(ac_root_src, *parts)
+            w_dst = os.path.join(target, *parts)
+            if not os.path.isdir(w_src) or not os.listdir(w_src):
+                logger.warning("Weather/Pure source folder missing or empty: %s — skipping", w_src)
+                continue
+            try:
+                logger.info("Syncing Weather/Pure %s from %s to %s", os.path.join(*parts), w_src, w_dst)
+                os.makedirs(w_dst, exist_ok=True)
+                res_w = subprocess.run(
+                    ["robocopy", w_src, w_dst, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
+                    check=False,
+                )
+                if res_w.returncode >= 8:
+                    logger.error("Robocopy Weather/Pure (%s) failed with code %d", os.path.join(*parts), res_w.returncode)
+                    success = False
+            except Exception as e:
+                logger.error("Robocopy Weather/Pure (%s) failed: %s", os.path.join(*parts), e)
                 success = False
 
     return success

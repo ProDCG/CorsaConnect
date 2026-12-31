@@ -142,9 +142,19 @@ def create_router(state: AppState) -> APIRouter:
         )
         sync_cars = bool(payload_data.get("sync_cars", True)) if payload_data and "sync_cars" in payload_data else True
         sync_tracks = bool(payload_data.get("sync_tracks", True)) if payload_data and "sync_tracks" in payload_data else True
+        sync_csp = bool(payload_data.get("sync_csp", False)) if payload_data and "sync_csp" in payload_data else False
+        sync_weather = bool(payload_data.get("sync_weather", False)) if payload_data and "sync_weather" in payload_data else False
+        raw_rig_ids = payload_data.get("rig_ids") if payload_data else None
+        target_rig_ids = (
+            {str(r) for r in raw_rig_ids}
+            if isinstance(raw_rig_ids, list) and len(raw_rig_ids) > 0
+            else None
+        )
 
         for rig in state.get_rigs():
             rig_id = str(rig["rig_id"])
+            if target_rig_ids is not None and rig_id not in target_rig_ids:
+                continue
             ip = str(rig.get("ip", ""))
             if ip and ip != "web-kiosk":
                 payload = {
@@ -154,6 +164,8 @@ def create_router(state: AppState) -> APIRouter:
                     "sync_target_path": sync_target,
                     "sync_cars": sync_cars,
                     "sync_tracks": sync_tracks,
+                    "sync_csp": sync_csp,
+                    "sync_weather": sync_weather,
                 }
                 background_tasks.add_task(dispatch_command, ip, COMMAND_PORT, payload)
                 responses.append(rig_id)
@@ -164,6 +176,8 @@ def create_router(state: AppState) -> APIRouter:
             "sync_target_path": sync_target,
             "sync_cars": sync_cars,
             "sync_tracks": sync_tracks,
+            "sync_csp": sync_csp,
+            "sync_weather": sync_weather,
         }
 
     @router.get("/catalogs")
@@ -174,7 +188,7 @@ def create_router(state: AppState) -> APIRouter:
         lists if the folder isn't available (never falls back to hardcoded
         catalogs which may reference content that doesn't exist on disk).
         """
-        from apps.orchestrator.services.content_scanner import scan_cars, scan_tracks
+        from apps.orchestrator.services.content_scanner import detect_csp_version, scan_cars, scan_tracks
         from shared.constants import WEATHER_OPTIONS
 
         content_folder = state.settings.content_folder
@@ -209,6 +223,7 @@ def create_router(state: AppState) -> APIRouter:
             "tracks": tracks_out,
             "cars": cars_out,
             "weather": [{"id": w.id, "name": w.name} for w in WEATHER_OPTIONS],
+            "csp_info": detect_csp_version(content_folder),
         }
 
     @router.get("/tracks/{track_id}/ai-support")
@@ -384,14 +399,17 @@ def create_router(state: AppState) -> APIRouter:
                 else:
                     logger.error("No restart/update script found: %s", restart_bat)
             else:
-                # Linux/dev: git pull + exit
+                # Linux/dev: fetch and hard-sync origin/main (handles rollbacks/force-pushes)
                 try:
                     if "PYTEST_CURRENT_TEST" not in os.environ:
-                        _sp.run(["git", "pull"], cwd=str(repo_root), timeout=30)
-                        logger.info("Git pull complete — exiting for restart")
+                        fetch_res = _sp.run(["git", "fetch", "origin", "main"], cwd=str(repo_root), timeout=30)
+                        if fetch_res.returncode == 0:
+                            _sp.run(["git", "checkout", "-f", "-B", "main", "origin/main"], cwd=str(repo_root), timeout=30)
+                            _sp.run(["git", "reset", "--hard", "origin/main"], cwd=str(repo_root), timeout=30)
+                        logger.info("Git sync complete — exiting for restart")
                         os._exit(0)
                     else:
-                        logger.info("Running under pytest — skipping actual git pull and os._exit")
+                        logger.info("Running under pytest — skipping actual git sync and os._exit")
                 except Exception as e:
                     logger.error("Admin update failed: %s", e)
 

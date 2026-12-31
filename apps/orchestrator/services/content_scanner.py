@@ -304,3 +304,75 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
 
     logger.info("Scanned %d tracks from %s", len(tracks), tracks_dir)
     return tracks
+
+
+def detect_csp_version(content_folder: str) -> dict[str, object]:
+    """Detect Custom Shaders Patch installation and version from an AC folder."""
+    cleaned = (content_folder or "").rstrip("/\\")
+    candidates: list[str] = []
+    if cleaned:
+        candidates.append(cleaned)
+        if os.path.basename(cleaned).lower() == "content":
+            parent = os.path.dirname(cleaned)
+            if parent:
+                candidates.append(parent)
+        client_dir = os.path.join(cleaned, "Client")
+        if os.path.isdir(client_dir):
+            candidates.append(client_dir)
+
+    ac_root = cleaned
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "dwrite.dll")) or os.path.isdir(os.path.join(candidate, "extension")):
+            ac_root = candidate
+            break
+
+    has_dwrite_dll = bool(ac_root and os.path.isfile(os.path.join(ac_root, "dwrite.dll")))
+    has_extension_dir = bool(ac_root and os.path.isdir(os.path.join(ac_root, "extension")))
+
+    version: str | None = None
+    build: str | None = None
+    manifest_candidates = [
+        os.path.join(ac_root, "extension", "config", "data_manifest.ini"),
+        os.path.join(ac_root, "extension", "internal", "data_manifest.ini"),
+    ] if ac_root else []
+
+    for manifest_path in manifest_candidates:
+        if not os.path.isfile(manifest_path):
+            continue
+        try:
+            with open(manifest_path, encoding="utf-8", errors="replace") as f:
+                raw_lines = f.read().splitlines()
+        except OSError:
+            continue
+
+        has_version_section = any(line.strip().upper() == "[VERSION]" for line in raw_lines)
+        in_section = not has_version_section
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(";") or stripped.startswith("#"):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_section = stripped.upper() == "[VERSION]"
+                continue
+            if not in_section or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            key_up = key.strip().upper()
+            val_clean = val.strip().strip('"').strip("'")
+            if not val_clean:
+                continue
+            if version is None and key_up in ("SHADERS_PATCH", "VERSION", "NAME"):
+                version = val_clean
+            elif build is None and key_up in ("SHADERS_PATCH_BUILD", "BUILD", "VERSION_CODE"):
+                build = val_clean
+        if version is not None or build is not None:
+            break
+
+    return {
+        "installed": bool(has_dwrite_dll and has_extension_dir),
+        "version": version,
+        "build": build,
+        "has_dwrite_dll": has_dwrite_dll,
+        "has_extension_dir": has_extension_dir,
+        "ac_root": ac_root,
+    }

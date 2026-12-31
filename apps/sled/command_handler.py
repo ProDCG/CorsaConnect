@@ -123,12 +123,19 @@ class CommandHandler:
                 target_folder = str(payload.get("sync_target_path") or self.config.local_ac_folder)
                 sync_cars = bool(payload.get("sync_cars", True))
                 sync_tracks = bool(payload.get("sync_tracks", True))
+                sync_csp = bool(payload.get("sync_csp", False))
+                sync_weather = bool(payload.get("sync_weather", False))
+                if sync_csp and self.agent.status == "racing":
+                    logger.info("Closing running Assetto Corsa before CSP sync so dwrite.dll is unlocked")
+                    self.agent.kill_race()
                 sync_mods(
                     self.config,
                     source_override=source_folder,
                     target_override=target_folder,
                     sync_cars=sync_cars,
                     sync_tracks=sync_tracks,
+                    sync_csp=sync_csp,
+                    sync_weather=sync_weather,
                 )
                 self.agent.status = "idle"
                 logger.info("Mod sync complete")
@@ -183,13 +190,16 @@ class CommandHandler:
                 else:
                     logger.error("No restart/update script found in %s", repo_root)
             else:
-                # Linux/dev mode: git pull + restart
+                # Linux/dev mode: fetch and hard-sync origin/main (handles rollbacks/force-pushes)
                 try:
-                    _sp.run(["git", "pull"], cwd=repo_root, timeout=30)
-                    logger.info("Git pull complete — restarting...")
+                    fetch_res = _sp.run(["git", "fetch", "origin", "main"], cwd=repo_root, timeout=30)
+                    if fetch_res.returncode == 0:
+                        _sp.run(["git", "checkout", "-f", "-B", "main", "origin/main"], cwd=repo_root, timeout=30)
+                        _sp.run(["git", "reset", "--hard", "origin/main"], cwd=repo_root, timeout=30)
+                    logger.info("Git sync complete — restarting...")
                     os._exit(0)
                 except Exception as e:
-                    logger.error("Git pull failed: %s", e)
+                    logger.error("Git sync failed: %s", e)
 
         elif action == "START_MUMBLE":
             logger.info("Mumble launch requested from orchestrator")
