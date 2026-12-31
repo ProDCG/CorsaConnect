@@ -138,6 +138,70 @@ def _ensure_weather_fx_ini(ext_dir: str) -> str:
         wf.writelines(new_lines)
     return weather_fx_path
 
+
+def _ensure_rain_fx_ini(ext_dir: str) -> str:
+    """Ensure RainFX is enabled in rain_fx.ini without wiping existing user settings."""
+    os.makedirs(ext_dir, exist_ok=True)
+    rain_fx_path = os.path.join(ext_dir, "rain_fx.ini")
+    if not os.path.isfile(rain_fx_path):
+        with open(rain_fx_path, "w", encoding="utf-8") as rf:
+            rf.write("[BASIC]\nENABLED=1\n")
+        return rain_fx_path
+
+    with open(rain_fx_path, "r", encoding="utf-8", errors="replace") as rf:
+        raw_lines = rf.readlines()
+
+    new_lines: list[str] = []
+    current_section = ""
+    seen_basic = False
+    basic_enabled_written = False
+
+    def _ensure_newline_before_append() -> None:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current_section == "BASIC" and not basic_enabled_written:
+                trailing_blanks: list[str] = []
+                while new_lines and not new_lines[-1].strip():
+                    trailing_blanks.append(new_lines.pop())
+                _ensure_newline_before_append()
+                new_lines.append("ENABLED=1\n")
+                basic_enabled_written = True
+                new_lines.extend(reversed(trailing_blanks))
+            current_section = stripped[1:-1].strip().upper()
+            if current_section == "BASIC":
+                seen_basic = True
+            new_lines.append(line)
+            continue
+
+        if "=" in stripped and not stripped.startswith((";", "#")):
+            key = stripped.split("=", 1)[0].strip().upper()
+            if current_section == "BASIC" and key == "ENABLED":
+                if not basic_enabled_written:
+                    new_lines.append("ENABLED=1\n")
+                    basic_enabled_written = True
+                continue
+
+        new_lines.append(line)
+
+    if current_section == "BASIC" and not basic_enabled_written:
+        _ensure_newline_before_append()
+        new_lines.append("ENABLED=1\n")
+
+    if not seen_basic:
+        if new_lines:
+            _ensure_newline_before_append()
+            if new_lines[-1].strip():
+                new_lines.append("\n")
+        new_lines.extend(["[BASIC]\n", "ENABLED=1\n"])
+
+    with open(rain_fx_path, "w", encoding="utf-8") as rf:
+        rf.writelines(new_lines)
+    return rain_fx_path
+
 # Content Manager weather type IDs — maps AC weather preset to CM's internal type.
 # Without the correct type, CM may override sun angle and weather settings.
 _CM_WEATHER_TYPES: dict[str, int] = {
@@ -466,7 +530,7 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             f"NAME=sol_42_thunderstorm\n"
             f"GRAPHICS=sol_42_thunderstorm\n"
             f"CONTROLLER=pure\n"
-            f"TYPE=1"
+            f"TYPE={w_id if w_id >= 0 else 15}"
         )
 
         # [TIME] — seconds from midnight for CSP
@@ -505,10 +569,12 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         with open(cfg_path, "w") as f:
             f.write(content)
 
-        # --- Ensure CSP weather_fx.ini sidecar preserves existing Pure LCS config ---
+        # --- Ensure CSP weather_fx.ini and rain_fx.ini sidecars preserve existing settings ---
         ext_dir = os.path.join(os.path.dirname(cfg_path), "extension")
         weather_fx_path = _ensure_weather_fx_ini(ext_dir)
         logger.info("Wrote weather_fx.ini: %s", weather_fx_path)
+        rain_fx_path = _ensure_rain_fx_ini(ext_dir)
+        logger.info("Wrote rain_fx.ini: %s", rain_fx_path)
 
         # --- Write CSP Extra Options (Wrong Way) ---
         extra_options_path = os.path.join(ext_dir, "csp_extra_options.ini")

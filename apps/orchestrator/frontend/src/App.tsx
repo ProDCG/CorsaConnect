@@ -71,19 +71,19 @@ const AdminLayout: React.FC = () => {
             <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
                 {/* Header Bar */}
                 <header className="h-16 border-b border-white/10 bg-ridge-panel/40 backdrop-blur-md px-6 flex items-center justify-between shrink-0 z-20">
-                    <div className="flex items-center gap-3">
-                        <h1 className="text-base font-black uppercase tracking-wider text-white">
+                    <div className="flex items-center gap-3 min-w-0">
+                        <h1 className="text-base font-black uppercase tracking-wider text-white truncate">
                             {getModuleTitle()}
                         </h1>
-                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-white/50">
+                        <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-white/50 shrink-0 whitespace-nowrap">
                             {activeRigs.length} Active / {rigs.length} Sims
                         </span>
                     </div>
 
-                    <div className="flex items-center gap-4">
+                    <div className="flex items-center gap-4 shrink-0">
                         {/* Server Status Pill */}
-                        <div className="flex items-center gap-2 bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl text-xs font-bold">
-                            <span className={`w-2 h-2 rounded-full ${serverStatus === 'online' ? 'bg-emerald-400' : 'bg-white/30'}`} />
+                        <div className="flex items-center gap-2 bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${serverStatus === 'online' ? 'bg-emerald-400' : 'bg-white/30'}`} />
                             <span className="text-white/70">AC Server:</span>
                             <span className={serverStatus === 'online' ? 'text-emerald-400 uppercase text-[10px]' : 'text-white/40 uppercase text-[10px]'}>
                                 {serverStatus}
@@ -91,8 +91,8 @@ const AdminLayout: React.FC = () => {
                         </div>
 
                         {/* Stream Heartbeat */}
-                        <div className="hidden sm:flex items-center gap-2 bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl text-xs font-bold">
-                            <span className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
+                        <div className="hidden sm:flex items-center gap-2 bg-white/5 border border-white/10 px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-500'}`} />
                             <span className="text-white/50 text-[11px] font-mono">SSE Stream</span>
                         </div>
                     </div>

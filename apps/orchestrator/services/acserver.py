@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from apps.orchestrator.services.content_scanner import check_track_ai_support
+from apps.orchestrator.services.overtake_script import normalize_hud_style
 from apps.orchestrator.services.udp_plugin import ACServerUDPBridge
 from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS, UI_PORT
 
@@ -447,6 +448,9 @@ class ACServerManager:
         traffic_two_way: bool | None = None,
         traffic_car_pool: list[str] | None = None,
         overtake_enabled: bool | None = None,
+        overtake_leaderboard_enabled: bool | None = None,
+        overtake_hud_style: str | None = None,
+        rig_cars: dict[str, str] | None = None,
         weather_fx_enabled: bool | None = None,
         rain_grip_reduction: float | None = None,
         dynamic_weather: bool | None = None,
@@ -550,6 +554,18 @@ class ACServerManager:
             else (getattr(group, "overtake_enabled", False) if group else False)
         )
         eff_overtake = bool(raw_overtake) if isinstance(raw_overtake, (bool, int)) else False
+        raw_overtake_lb = (
+            overtake_leaderboard_enabled
+            if overtake_leaderboard_enabled is not None
+            else (getattr(group, "overtake_leaderboard_enabled", True) if group else True)
+        )
+        eff_overtake_lb = bool(raw_overtake_lb) if isinstance(raw_overtake_lb, (bool, int)) else True
+        raw_hud_style = (
+            overtake_hud_style
+            if overtake_hud_style is not None
+            else (getattr(group, "overtake_hud_style", "nohesi") if group else "nohesi")
+        )
+        eff_hud_style = normalize_hud_style(raw_hud_style if isinstance(raw_hud_style, str) else "nohesi")
         eff_weather_fx = bool(
             weather_fx_enabled
             if weather_fx_enabled is not None
@@ -637,9 +653,26 @@ class ACServerManager:
             if rejected_traffic:
                 logger.warning("Rejected %d traffic cars: %s", len(rejected_traffic), [c["id"] for c in rejected_traffic])
 
-        # Collect all unique validated cars (pool + traffic cars + rig selections)
+        # Collect all unique validated cars (pool + traffic cars + rig overrides + rig selections)
         all_cars_set = set(validated_cars) | set(validated_traffic_cars)
+        validated_rig_cars: dict[str, str] = {}
+        if rig_cars:
+            for rid, raw_rc in rig_cars.items():
+                rc = str(raw_rc or "").strip()
+                if rc and rc != "None":
+                    rc_valid, rc_rejected = self._validate_car_list([rc], ac_content_cars)
+                    if rc_valid:
+                        all_cars_set.add(rc)
+                        validated_rig_cars[str(rid)] = rc
+                    else:
+                        reason = rc_rejected[0]["reason"] if rc_rejected else "invalid car"
+                        logger.warning(
+                            "Rig '%s' override car '%s' rejected (%s) — using fallback",
+                            rid, rc, reason,
+                        )
         for rid in rig_ids:
+            if rid in validated_rig_cars:
+                continue
             r = self.state.get_rig(rid)
             if r:
                 rc = str(r.get("selected_car", ""))
@@ -657,11 +690,13 @@ class ACServerManager:
         all_cars_list = sorted(all_cars_set)
         logger.info("Validated cars for server: %s", all_cars_list)
 
-        # Total slots = one per rig + AI count + placeholders for hot-join
-        total_slots = max(len(rig_ids) + eff_ai_count, 10, max_clients)
+        # Always keep spare human (AI=none) slots beyond assigned rigs + AI cars
+        # to absorb transient reconnects, ghost connections, and spectator joins.
+        spare_human_slots = max(4, min(6, len(rig_ids))) if rig_ids else 4
+        total_slots = max(len(rig_ids) + spare_human_slots + eff_ai_count, 10, max_clients)
         logger.info(
-            "Slot calculation: %d rigs + %d AI (%s) = %d total slots",
-            len(rig_ids), eff_ai_count, eff_ai_mode, total_slots,
+            "Slot calculation: %d rigs + %d spare + %d AI (%s) = %d total slots",
+            len(rig_ids), spare_human_slots, eff_ai_count, eff_ai_mode, total_slots,
         )
 
         enable_csp = bool(getattr(self.state.settings, "enable_csp", False))
@@ -695,6 +730,8 @@ class ACServerManager:
             is_assettoserver=is_assettoserver,
             ai_mode=eff_ai_mode,
             traffic_cars=validated_traffic_cars or None,
+            ai_cars=validated_cars,
+            rig_cars=validated_rig_cars or None,
         )
 
         extra_cfg_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
@@ -735,7 +772,10 @@ class ACServerManager:
             if is_assettoserver and eff_overtake:
                 from shared.utils import get_local_ip
 
-                overtake_url = f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/overtake.lua"
+                overtake_url = (
+                    f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
+                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}.lua"
+                )
             csp_ext_content = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
@@ -1224,6 +1264,7 @@ class ACServerManager:
                 is_assettoserver=is_assettoserver,
                 ai_mode=ai_mode,
                 traffic_cars=traffic_pool or None,
+                ai_cars=cars,
             )
 
         if not csp_extra_options:
@@ -1232,11 +1273,18 @@ class ACServerManager:
             eff_wfx = bool(getattr(group, "weather_fx_enabled", True))
             eff_rain = float(getattr(group, "rain_grip_reduction", 0.15))
             disable_rain = is_assettoserver and eff_wfx and eff_rain <= 0
+            raw_ov_lb = getattr(group, "overtake_leaderboard_enabled", True)
+            eff_ov_lb = bool(raw_ov_lb) if isinstance(raw_ov_lb, (bool, int)) else True
+            raw_style = getattr(group, "overtake_hud_style", "nohesi")
+            eff_style = normalize_hud_style(raw_style if isinstance(raw_style, str) else "nohesi")
             overtake_url = None
             if is_assettoserver and eff_overtake:
                 from shared.utils import get_local_ip
 
-                overtake_url = f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/overtake.lua"
+                overtake_url = (
+                    f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
+                    f"overtake_{eff_style}_lb{1 if eff_ov_lb else 0}.lua"
+                )
             csp_extra_options = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
@@ -1455,6 +1503,8 @@ class ACServerManager:
         lines.append(f"EnableWeatherFx: {'true' if weather_fx_enabled else 'false'}")
         if weather_fx_enabled or enable_csp or enable_ai or overtake_enabled:
             lines.append("MinimumCSPVersion: 1937")
+        if overtake_enabled:
+            lines.append("EnableClientMessages: true")
         lines.extend([
             "IgnoreConfigurationErrors:",
             "  MissingCarChecksums: true",
@@ -1815,6 +1865,8 @@ class ACServerManager:
         is_assettoserver: bool = False,
         ai_mode: str = "race",
         traffic_cars: list[str] | None = None,
+        ai_cars: list[str] | None = None,
+        rig_cars: dict[str, str] | None = None,
     ) -> tuple[str, list[int]]:
         """Render entry_list.ini text and return (ini_text, ai_car_ids)."""
         mode = (ai_mode or "race").lower()
@@ -1822,25 +1874,32 @@ class ACServerManager:
         slot_target = max(len(rig_ids) + effective_ai_count, total_slots)
         entries: list[str] = []
         ai_car_ids: list[int] = []
+        rig_selected_cars: list[str] = []
         idx = 0
         default_car = cars[0] if cars else "ks_ferrari_488_gt3"
-        ai_pool = traffic_cars if (mode == "traffic" and traffic_cars) else cars
 
         # ── Human rig slots (one per rig) ──
         for rig_id in rig_ids:
             rig = self.state.get_rig(rig_id)
             rig_car = default_car
             driver_name = rig_id
-            if rig:
+            override_car = str((rig_cars or {}).get(rig_id) or "").strip()
+            if override_car and override_car != "None" and override_car in cars:
+                rig_car = override_car
+            elif rig:
                 rc = str(rig.get("selected_car", ""))
                 if rc and rc != "None" and rc in cars:
                     rig_car = rc
                 else:
                     rig_car = default_car
                     logger.info("Rig '%s' has no car selected — auto-assigned '%s'", rig_id, rig_car)
+            if rig:
                 dn = rig.get("driver_name")
                 if dn and str(dn).strip():
                     driver_name = str(dn).strip()
+
+            if rig_car not in rig_selected_cars:
+                rig_selected_cars.append(rig_car)
 
             logger.info("Rig Entry CAR_%d: rig=%s model=%s driver=%s", idx, rig_id, rig_car, driver_name)
             block = (
@@ -1859,6 +1918,10 @@ class ACServerManager:
             idx += 1
 
         # ── AI / traffic slots ──
+        if mode == "traffic":
+            ai_pool = traffic_cars if traffic_cars else (ai_cars if ai_cars else cars)
+        else:
+            ai_pool = ai_cars if ai_cars else (rig_selected_cars if rig_selected_cars else cars)
         ai_flag = "fixed" if is_assettoserver else "auto"
         driver_prefix = "Traffic Car" if mode == "traffic" else "AI Driver"
         team_name = "Traffic" if mode == "traffic" else "AI"
@@ -1879,9 +1942,11 @@ class ACServerManager:
             )
             idx += 1
 
-        # ── Placeholder hot-join slots ──
+        # ── Placeholder hot-join / backup human slots ──
+        placeholder_pool = rig_selected_cars if rig_selected_cars else cars
+        spare_idx = 0
         while idx < slot_target:
-            placeholder_car = cars[idx % len(cars)] if cars else default_car
+            placeholder_car = placeholder_pool[spare_idx % len(placeholder_pool)] if placeholder_pool else default_car
             block = (
                 f"[CAR_{idx}]\n"
                 f"MODEL={placeholder_car}\n"
@@ -1896,6 +1961,7 @@ class ACServerManager:
                 block += "AI=none\n"
             entries.append(block)
             idx += 1
+            spare_idx += 1
 
         return "\n".join(entries), ai_car_ids
 
@@ -1911,6 +1977,8 @@ class ACServerManager:
         is_assettoserver: bool = False,
         ai_mode: str = "race",
         traffic_cars: list[str] | None = None,
+        ai_cars: list[str] | None = None,
+        rig_cars: dict[str, str] | None = None,
         write_to_disk: bool = True,
     ) -> list[int]:
         """Write entry_list.ini and return slot indices allocated to AI cars."""
@@ -1923,6 +1991,8 @@ class ACServerManager:
             is_assettoserver=is_assettoserver,
             ai_mode=ai_mode,
             traffic_cars=traffic_cars,
+            ai_cars=ai_cars,
+            rig_cars=rig_cars,
         )
         if write_to_disk:
             entry_path = os.path.join(config_dir, "cfg", "entry_list.ini")

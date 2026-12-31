@@ -66,6 +66,8 @@ class RigGroup(BaseModel):
     traffic_two_way: bool = False
     traffic_car_pool: list[str] = Field(default_factory=list)
     overtake_enabled: bool = False
+    overtake_leaderboard_enabled: bool = True
+    overtake_hud_style: str = "nohesi"
     weather_fx_enabled: bool = True
     rain_grip_reduction: float = 0.15
     dynamic_weather: bool = False
@@ -115,6 +117,8 @@ class RigGroupUpdate(BaseModel):
     traffic_two_way: bool | None = None
     traffic_car_pool: list[str] | None = None
     overtake_enabled: bool | None = None
+    overtake_leaderboard_enabled: bool | None = None
+    overtake_hud_style: str | None = None
     weather_fx_enabled: bool | None = None
     rain_grip_reduction: float | None = None
     dynamic_weather: bool | None = None

@@ -4,17 +4,85 @@ from __future__ import annotations
 
 import re
 
+VALID_HUD_STYLES: tuple[str, ...] = ("nohesi", "ridge", "midnight")
+
+_STYLE_PALETTES: dict[str, dict[str, str]] = {
+    "nohesi": {
+        "cardBg": "rgbm(0.04, 0.04, 0.06, 0.94)",
+        "border": "rgbm(1.0, 1.0, 1.0, 0.14)",
+        "topAccent": "nil",
+        "heatCol": "rgbm(1.0, 0.45, 0.08, 1.0)",
+        "multBg": "rgbm(0.49, 0.23, 0.93, 1.0)",
+        "multText": "rgbm(1.0, 1.0, 1.0, 1.0)",
+        "pillBg": "rgbm(0.98, 0.98, 0.99, 1.0)",
+        "pillText": "rgbm(0.04, 0.04, 0.06, 1.0)",
+        "lifeCol": "rgbm(0.18, 0.92, 0.24, 1.0)",
+        "rank3Bg": "rgbm(0.49, 0.23, 0.93, 0.22)",
+        "rank3Text": "rgbm(0.76, 0.56, 1.0, 1.0)",
+        "labelCol": "rgbm(0.68, 0.70, 0.76, 0.92)",
+        "pbCol": "rgbm(1.0, 0.84, 0.25, 0.95)",
+    },
+    "ridge": {
+        "cardBg": "rgbm(0.06, 0.05, 0.05, 0.94)",
+        "border": "rgbm(1.0, 0.25, 0.18, 0.30)",
+        "topAccent": "rgbm(1.0, 0.19, 0.14, 1.0)",
+        "heatCol": "rgbm(1.0, 0.32, 0.14, 1.0)",
+        "multBg": "rgbm(0.92, 0.16, 0.14, 1.0)",
+        "multText": "rgbm(1.0, 1.0, 1.0, 1.0)",
+        "pillBg": "rgbm(0.99, 0.98, 0.96, 1.0)",
+        "pillText": "rgbm(0.05, 0.04, 0.04, 1.0)",
+        "lifeCol": "rgbm(1.0, 0.78, 0.12, 1.0)",
+        "rank3Bg": "rgbm(0.92, 0.16, 0.14, 0.22)",
+        "rank3Text": "rgbm(1.0, 0.45, 0.42, 1.0)",
+        "labelCol": "rgbm(0.76, 0.71, 0.69, 0.92)",
+        "pbCol": "rgbm(1.0, 0.80, 0.18, 0.95)",
+    },
+    "midnight": {
+        "cardBg": "rgbm(0.03, 0.04, 0.10, 0.94)",
+        "border": "rgbm(0.12, 0.84, 1.0, 0.32)",
+        "topAccent": "rgbm(0.10, 0.86, 1.0, 1.0)",
+        "heatCol": "rgbm(1.0, 0.18, 0.58, 1.0)",
+        "multBg": "rgbm(0.06, 0.76, 0.94, 1.0)",
+        "multText": "rgbm(0.03, 0.05, 0.10, 1.0)",
+        "pillBg": "rgbm(0.97, 0.99, 1.0, 1.0)",
+        "pillText": "rgbm(0.03, 0.04, 0.10, 1.0)",
+        "lifeCol": "rgbm(0.16, 0.96, 0.82, 1.0)",
+        "rank3Bg": "rgbm(1.0, 0.18, 0.58, 0.20)",
+        "rank3Text": "rgbm(1.0, 0.48, 0.74, 1.0)",
+        "labelCol": "rgbm(0.64, 0.74, 0.86, 0.92)",
+        "pbCol": "rgbm(0.28, 0.92, 1.0, 0.95)",
+    },
+}
+
 _LUA_TEMPLATE = r"""-- CorsaConnect No Hesi / Overtake Points HUD (CSP Online Server Script)
--- Compatible with LuaJIT / Lua 5.1 and CSP 0.1.76+ (tested target: CSP 0.2.11)
+-- Compatible with LuaJIT / Lua 5.1 and CSP 0.1.77+ (tested target: CSP 0.2.11 / 0.3.x)
 
 local REQUIRED_SPEED = __MIN_SPEED__
 local HUD_TITLE = "__HUD_TITLE__"
+local HUD_STYLE = "__HUD_STYLE__"
+local SHOW_LEADERBOARD = __SHOW_LEADERBOARD__
 local COMBO_DURATION = 8.0
 local SLOW_GRACE_TIME = 3.0
 local PASS_COOLDOWN = 2.5
 local POPUP_LIFETIME = 2.2
 local MAX_POPUPS = 3
 local MAX_COMBO = 25.0
+
+local THEME = {
+    cardBg = __THEME_CARD_BG__,
+    border = __THEME_BORDER__,
+    topAccent = __THEME_TOP_ACCENT__,
+    heatCol = __THEME_HEAT_COL__,
+    multBg = __THEME_MULT_BG__,
+    multText = __THEME_MULT_TEXT__,
+    pillBg = __THEME_PILL_BG__,
+    pillText = __THEME_PILL_TEXT__,
+    lifeCol = __THEME_LIFE_COL__,
+    rank3Bg = __THEME_RANK3_BG__,
+    rank3Text = __THEME_RANK3_TEXT__,
+    labelCol = __THEME_LABEL_COL__,
+    pbCol = __THEME_PB_COL__,
+}
 
 local storage = nil
 local pb = 0
@@ -38,6 +106,8 @@ local score = 0.0
 local combo = 1.0
 local comboTimer = 0.0
 local slowTimer = 0.0
+local runTimer = 0.0
+local liveSpeedMult = 1.0
 local overtakeCount = 0
 local nearMissCount = 0
 local pitGrace = 1.5
@@ -47,6 +117,46 @@ local scorePulse = 0.0
 local simTime = 0.0
 local carStates = {}
 local popups = {}
+
+-- Live multiplayer leaderboard sync via CSP ac.OnlineEvent
+local lbPeers = {}
+local lbEvent = nil
+local lbBroadcastTimer = 0.0
+local lbLastSentScore = -1
+local lbLastSentPB = -1
+local lbLastSentCombo10 = -1
+
+do
+    if ac and ac.OnlineEvent and ac.StructItem then
+        local okEvt, evt = pcall(function()
+            return ac.OnlineEvent({
+                ac.StructItem.key("corsaOvertakeV2"),
+                score = ac.StructItem.int32(),
+                pb = ac.StructItem.int32(),
+                combo10 = ac.StructItem.int16(),
+            }, function(sender, data)
+                if not sender or not data then
+                    return
+                end
+                local idx = sender.index
+                if type(idx) == "number" and idx >= 0 then
+                    local sVal = tonumber(data.score) or 0
+                    local pbVal = tonumber(data.pb) or 0
+                    local cVal = tonumber(data.combo10) or 10
+                    lbPeers[idx] = {
+                        score = math.max(0, math.floor(sVal)),
+                        pb = math.max(0, math.floor(pbVal)),
+                        combo = math.max(1.0, cVal / 10.0),
+                        lastSeen = simTime,
+                    }
+                end
+            end)
+        end)
+        if okEvt and evt ~= nil then
+            lbEvent = evt
+        end
+    end
+end
 
 local function formatNumber(n)
     local rounded = math.floor((tonumber(n) or 0) + 0.5)
@@ -62,11 +172,40 @@ local function formatNumber(n)
     return formatted
 end
 
+local function formatTimer(seconds)
+    local total = math.max(0, math.floor(tonumber(seconds) or 0))
+    local mins = math.floor(total / 60)
+    local secs = total - mins * 60
+    return string.format("%02d:%02d", mins, secs)
+end
+
 local function flushPB()
     if pbDirty and storage ~= nil then
         pcall(function() storage.pb = math.floor(pb) end)
         pbDirty = false
     end
+end
+
+local function broadcastScore(force)
+    if not lbEvent then
+        return
+    end
+    local curScore = math.max(0, math.floor(score))
+    local curPB = math.max(0, math.floor(pb))
+    local curCombo10 = math.max(10, math.floor(combo * 10.0 + 0.5))
+    local changed = (curScore ~= lbLastSentScore) or (curPB ~= lbLastSentPB) or (curCombo10 ~= lbLastSentCombo10)
+    if not force and not (changed and lbBroadcastTimer >= 1.0) and lbBroadcastTimer < 4.0 then
+        return
+    end
+    lbBroadcastTimer = 0.0
+    lbLastSentScore = curScore
+    lbLastSentPB = curPB
+    lbLastSentCombo10 = curCombo10
+    pcall(lbEvent, {
+        score = curScore,
+        pb = curPB,
+        combo10 = curCombo10,
+    })
 end
 
 local function pushPopup(text, color)
@@ -101,8 +240,57 @@ local function bankScoreAndReset(endReasonText, endColor)
     combo = 1.0
     comboTimer = 0.0
     slowTimer = 0.0
+    runTimer = 0.0
     overtakeCount = 0
     nearMissCount = 0
+    broadcastScore(true)
+end
+
+local function isAiOrTrafficName(name)
+    if type(name) ~= "string" or name == "" then
+        return false
+    end
+    local lower = string.lower(name)
+    if string.find(lower, "^ai driver") or string.find(lower, "^traffic car") then
+        return true
+    end
+    return false
+end
+
+local function getCarDisplayName(carIdx, carObj)
+    local name = nil
+    if ac and ac.getDriverName then
+        local okN, res = pcall(ac.getDriverName, carIdx)
+        if okN and type(res) == "string" and res ~= "" then
+            name = res
+        end
+    end
+    if not name and carObj and type(carObj.driverName) == "string" and carObj.driverName ~= "" then
+        name = carObj.driverName
+    end
+    if not name then
+        name = "Player " .. tostring(carIdx + 1)
+    end
+    return name
+end
+
+local function truncateName(name, maxLen)
+    if #name > maxLen then
+        return string.sub(name, 1, maxLen)
+    end
+    return name
+end
+
+local function avatarColor(idx)
+    local palette = {
+        rgbm(0.95, 0.72, 0.16, 1.0),
+        rgbm(0.16, 0.80, 0.72, 1.0),
+        rgbm(0.58, 0.32, 0.96, 1.0),
+        rgbm(0.95, 0.34, 0.42, 1.0),
+        rgbm(0.24, 0.64, 0.98, 1.0),
+        rgbm(0.42, 0.88, 0.36, 1.0),
+    }
+    return palette[(idx % #palette) + 1]
 end
 
 local function comboColor(c)
@@ -113,7 +301,78 @@ local function comboColor(c)
     elseif c >= 2.0 then
         return rgbm(0.18, 0.88, 1.0, 1.0)
     end
-    return rgbm(0.95, 0.96, 0.98, 1.0)
+    return THEME.multBg
+end
+
+local function pushFont(weight)
+    if ui.pushDWriteFont then
+        local ok = pcall(ui.pushDWriteFont, "Segoe UI:@System;Weight=" .. weight)
+        return ok
+    end
+    return false
+end
+
+local function popFont(pushed)
+    if pushed and ui.popDWriteFont then
+        pcall(ui.popDWriteFont)
+    end
+end
+
+local function measureTextW(text, fontSize)
+    local textW = 0
+    if ui.measureDWriteText then
+        local okM, measured = pcall(ui.measureDWriteText, text, fontSize)
+        if okM and measured and measured.x then
+            textW = measured.x
+        end
+    end
+    return textW
+end
+
+local function drawTextW(text, fontSize, x, y, color, weight)
+    local pushed = pushFont(weight or "SemiBold")
+    pcall(ui.dwriteDrawText, text, fontSize, vec2(x, y), color)
+    popFont(pushed)
+end
+
+local function drawCenteredTextW(text, fontSize, centerX, y, color, weight)
+    local pushed = pushFont(weight or "SemiBold")
+    local w = measureTextW(text, fontSize)
+    pcall(ui.dwriteDrawText, text, fontSize, vec2(centerX - w * 0.5, y), color)
+    popFont(pushed)
+end
+
+local function drawRightTextW(text, fontSize, rightX, y, color, weight)
+    local pushed = pushFont(weight or "Bold")
+    local w = measureTextW(text, fontSize)
+    pcall(ui.dwriteDrawText, text, fontSize, vec2(rightX - w, y), color)
+    popFont(pushed)
+end
+
+local function drawHeatIcon(cx, cy, col)
+    -- Compact 4-way spark emblem above the left heat meter bars
+    ui.drawCircleFilled(vec2(cx, cy), 3.0, col)
+    ui.drawRectFilled(vec2(cx - 1.0, cy - 6.5), vec2(cx + 1.0, cy - 3.8), col, 1)
+    ui.drawRectFilled(vec2(cx - 1.0, cy + 3.8), vec2(cx + 1.0, cy + 6.5), col, 1)
+    ui.drawRectFilled(vec2(cx - 6.5, cy - 1.0), vec2(cx - 3.8, cy + 1.0), col, 1)
+    ui.drawRectFilled(vec2(cx + 3.8, cy - 1.0), vec2(cx + 6.5, cy + 1.0), col, 1)
+end
+
+local function drawHeartIcon(cx, cy, col)
+    -- Compact heart emblem above the right combo-life bars
+    ui.drawCircleFilled(vec2(cx - 2.6, cy - 1.5), 2.8, col)
+    ui.drawCircleFilled(vec2(cx + 2.6, cy - 1.5), 2.8, col)
+    if ui.drawTriangleFilled then
+        ui.drawTriangleFilled(vec2(cx - 5.1, cy - 0.2), vec2(cx + 5.1, cy - 0.2), vec2(cx, cy + 5.2), col)
+    else
+        ui.drawRectFilled(vec2(cx - 3.0, cy - 1.0), vec2(cx + 3.0, cy + 3.0), col, 2)
+    end
+end
+
+local function drawMiniBarIcon(x, y, col)
+    ui.drawRectFilled(vec2(x, y + 5), vec2(x + 3, y + 12), col, 1)
+    ui.drawRectFilled(vec2(x + 4.5, y + 1), vec2(x + 7.5, y + 12), col, 1)
+    ui.drawRectFilled(vec2(x + 9, y + 4), vec2(x + 12, y + 12), col, 1)
 end
 
 local function updateInner(dt)
@@ -121,6 +380,7 @@ local function updateInner(dt)
         return
     end
     simTime = simTime + dt
+    lbBroadcastTimer = lbBroadcastTimer + dt
 
     -- Advance visual timers and popups even while waiting between events
     if pitGrace > 0 then
@@ -166,13 +426,17 @@ local function updateInner(dt)
     if player.isInPit or player.isInPitlane then
         if score > 0 then
             bankScoreAndReset(nil, nil)
+        else
+            runTimer = 0.0
         end
         carStates = {}
         pitGrace = 1.5
+        broadcastScore(false)
         return
     end
 
     local speed = player.speedKmh or 0.0
+    liveSpeedMult = math.min(2.25, 1.0 + math.max(0.0, (speed - 120.0) / 160.0))
 
     -- Collision / crash reset
     local collided = (player.collidedWith ~= nil and player.collidedWith >= 0)
@@ -202,6 +466,7 @@ local function updateInner(dt)
                 paceRate = 18.0
             end
             score = score + paceRate * combo * dt
+            runTimer = runTimer + dt
             local whole = math.floor(score)
             if whole > pb then
                 pb = whole
@@ -210,12 +475,16 @@ local function updateInner(dt)
         end
     else
         if score > 0.0 then
+            runTimer = runTimer + dt
             slowTimer = slowTimer + dt
             if slowTimer >= SLOW_GRACE_TIME then
                 bankScoreAndReset("TOO SLOW! RUN ENDED", rgbm(1.0, 0.68, 0.15, 1.0))
             end
         end
     end
+
+    -- Periodic leaderboard sync
+    broadcastScore(false)
 
     -- Overtake / near-miss detection across all other cars
     local pPos = player.position
@@ -345,14 +614,17 @@ local function updateInner(dt)
                                 st.lastPass = simTime
 
                                 local whole = math.floor(score)
+                                local hitNewPB = false
                                 if whole > pb then
                                     pb = whole
                                     pbDirty = true
+                                    hitNewPB = true
                                     flushPB()
                                 end
 
                                 local label = isOncoming and ("ONCOMING " .. tier) or tier
                                 pushPopup(label .. " +" .. formatNumber(pts), color)
+                                broadcastScore(hitNewPB or true)
                             end
                         end
                     end
@@ -371,15 +643,53 @@ local function updateInner(dt)
     end
 end
 
-local function drawCenteredText(text, fontSize, centerX, y, color)
-    local textW = 0
-    if ui.measureDWriteText then
-        local okM, measured = pcall(ui.measureDWriteText, text, fontSize)
-        if okM and measured and measured.x then
-            textW = measured.x
+local function buildLeaderboardRows(sim, player)
+    local rows = {}
+    local selfName = getCarDisplayName(0, player)
+    local selfBest = math.max(math.floor(score), math.floor(pb))
+    table.insert(rows, {
+        carIdx = 0,
+        name = truncateName(selfName, 13),
+        score = selfBest,
+        isSelf = true,
+    })
+
+    local carsCount = (sim and sim.carsCount) or 1
+    for i = 1, carsCount - 1 do
+        local other = ac.getCar(i)
+        if other and other.isConnected and not other.isAIControlled then
+            local name = getCarDisplayName(i, other)
+            if not isAiOrTrafficName(name) then
+                local peer = lbPeers[i]
+                local peerScore = 0
+                if peer then
+                    peerScore = math.max(peer.score or 0, peer.pb or 0)
+                end
+                table.insert(rows, {
+                    carIdx = i,
+                    name = truncateName(name, 13),
+                    score = peerScore,
+                    isSelf = false,
+                })
+            end
         end
     end
-    ui.dwriteDrawText(text, fontSize, vec2(centerX - textW * 0.5, y), color)
+
+    table.sort(rows, function(a, b)
+        if a.score ~= b.score then
+            return a.score > b.score
+        end
+        if a.isSelf ~= b.isSelf then
+            return a.isSelf
+        end
+        return a.name < b.name
+    end)
+
+    local top = {}
+    for i = 1, math.min(5, #rows) do
+        top[i] = rows[i]
+    end
+    return top
 end
 
 local function drawUIInner()
@@ -409,95 +719,173 @@ local function drawUIInner()
         screenW = 1920
     end
 
-    local winW = 360
-    local winH = 240
-    local winX = math.floor((screenW - winW) * 0.5)
-    local winY = 24
+    local cardW = 440
+    local cardH = 126
+    local cardY = 18
+    local winW = SHOW_LEADERBOARD and 716 or 440
+    local winH = 290
+    -- Keep main score card centered over the steering wheel / horizon regardless of leaderboard toggle
+    local winX = math.floor((screenW - cardW) * 0.5)
+    winX = math.max(8, math.min(winX, math.max(8, screenW - winW - 8)))
+    local winY = 14
 
     ui.beginTransparentWindow("corsaConnectOvertakeHUD", vec2(winX, winY), vec2(winW, winH), true)
 
-    local cardX1, cardY1 = 10, 0
-    local cardX2, cardY2 = 350, 122
-    local cCol = comboColor(combo)
-
-    -- Card background
-    local bgCol = rgbm(0.05, 0.06, 0.09, 0.84)
-    if flashRed > 0.01 then
-        bgCol = rgbm(0.05 + 0.35 * flashRed, 0.06, 0.09, 0.88)
-    end
-    ui.drawRectFilled(vec2(cardX1, cardY1), vec2(cardX2, cardY2), bgCol, 12)
-
-    -- Card border (red flash on crash, combo tint when active)
-    local borderCol = rgbm(1.0, 1.0, 1.0, 0.14)
-    if flashRed > 0.01 then
-        borderCol = rgbm(1.0, 0.2, 0.2, 0.45 + 0.5 * flashRed)
-    elseif comboTimer > 0.0 then
-        borderCol = rgbm(cCol.r, cCol.g, cCol.b, 0.45 + 0.35 * scorePulse)
-    end
-    ui.drawRect(vec2(cardX1, cardY1), vec2(cardX2, cardY2), borderCol, 12, nil, 1.5)
-
-    -- Top header row
-    ui.dwriteDrawText(HUD_TITLE, 11, vec2(24, 9), rgbm(0.95, 0.28, 0.28, 0.95))
-    local pbText = "PB " .. formatNumber(pb)
-    local pbW = 70
-    if ui.measureDWriteText then
-        local okM, m = pcall(ui.measureDWriteText, pbText, 11)
-        if okM and m and m.x then
-            pbW = m.x
-        end
-    end
-    ui.dwriteDrawText(pbText, 11, vec2(336 - pbW, 9), rgbm(1.0, 0.84, 0.22, 0.95))
-
-    -- Main score readout
-    local scoreText = formatNumber(math.floor(score))
-    local scoreColor = scorePulse > 0.05
-        and rgbm(1.0, 1.0 - 0.12 * scorePulse, 0.82 + 0.18 * (1.0 - scorePulse), 1.0)
-        or rgbm(1.0, 1.0, 1.0, 1.0)
-    ui.dwriteDrawText(scoreText, 32, vec2(24, 26), scoreColor)
-
-    local scoreW = 0
-    if ui.measureDWriteText then
-        local okM, m = pcall(ui.measureDWriteText, scoreText, 32)
-        if okM and m and m.x then
-            scoreW = m.x
-        end
-    end
-    ui.dwriteDrawText("PTS", 11, vec2(30 + scoreW, 47), rgbm(0.65, 0.68, 0.75, 0.9))
-
-    -- Combo multiplier pill
-    local pillX1, pillY1 = 258, 30
-    local pillX2, pillY2 = 336, 62
-    ui.drawRectFilled(vec2(pillX1, pillY1), vec2(pillX2, pillY2), rgbm(cCol.r, cCol.g, cCol.b, 0.18), 8)
-    ui.drawRect(vec2(pillX1, pillY1), vec2(pillX2, pillY2), rgbm(cCol.r, cCol.g, cCol.b, 0.7), 8, nil, 1.2)
-    drawCenteredText(string.format("%.1fx", combo), 18, (pillX1 + pillX2) * 0.5, 34, cCol)
-
-    -- Combo decay bar
-    local barX1, barY1 = 24, 74
-    local barX2, barY2 = 336, 80
-    ui.drawRectFilled(vec2(barX1, barY1), vec2(barX2, barY2), rgbm(1.0, 1.0, 1.0, 0.12), 3)
-    if comboTimer > 0.0 then
-        local ratio = math.max(0.0, math.min(1.0, comboTimer / COMBO_DURATION))
-        local fillW = math.floor((barX2 - barX1) * ratio)
-        if fillW > 2 then
-            ui.drawRectFilled(vec2(barX1, barY1), vec2(barX1 + fillW, barY2), cCol, 3)
-        end
-    end
-
-    -- Bottom stats strip
     local speed = math.floor((player.speedKmh or 0.0) + 0.5)
+    local cCol = comboColor(combo)
+    local cardX1, cardY1 = 0, cardY
+    local cardX2, cardY2 = cardW, cardY + cardH
+
+    -- Subtle PB & Near-Miss badge centered above the main card (matches reference top timer placement)
+    local metaText = string.format("%s   •   PB %s   •   NEAR %d", HUD_TITLE, formatNumber(pb), nearMissCount)
+    drawCenteredTextW(metaText, 10.5, cardW * 0.5, 1, THEME.pbCol, "Bold")
+
+    -- Main obsidian card background
+    local bgCol = THEME.cardBg
+    if flashRed > 0.01 then
+        bgCol = rgbm(
+            math.min(1.0, bgCol.r + 0.42 * flashRed),
+            bgCol.g,
+            bgCol.b,
+            0.96
+        )
+    end
+    ui.drawRectFilled(vec2(cardX1, cardY1), vec2(cardX2, cardY2), bgCol, 16)
+
+    -- Optional top accent bar (Ridge Apex / Midnight Neon)
+    if THEME.topAccent ~= nil then
+        ui.drawRectFilled(vec2(cardX1 + 22, cardY1), vec2(cardX2 - 22, cardY1 + 3), THEME.topAccent, 2)
+    end
+
+    -- Outer border (red flash on crash, subtle combo glow when active)
+    local borderCol = THEME.border
+    if flashRed > 0.01 then
+        borderCol = rgbm(1.0, 0.22, 0.22, 0.65 + 0.35 * flashRed)
+    elseif comboTimer > 0.0 then
+        borderCol = rgbm(cCol.r, cCol.g, cCol.b, 0.42 + 0.35 * scorePulse)
+    end
+    ui.drawRect(vec2(cardX1, cardY1), vec2(cardX2, cardY2), borderCol, 16, nil, 1.5)
+
+    -- Left icon + 4-segment orange/accent heat meter (x=16..28)
+    local heatActive = 0
+    if speed >= REQUIRED_SPEED then
+        heatActive = 1
+        if speed >= 130 or combo >= 2.0 then
+            heatActive = 2
+        end
+        if speed >= 180 or combo >= 4.0 then
+            heatActive = 3
+        end
+        if speed >= 230 or combo >= 6.0 then
+            heatActive = 4
+        end
+    end
+    local heatIconCol = heatActive > 0 and THEME.heatCol or rgbm(THEME.heatCol.r, THEME.heatCol.g, THEME.heatCol.b, 0.45)
+    drawHeatIcon(22, cardY1 + 22, heatIconCol)
+    local dimTrack = rgbm(1.0, 1.0, 1.0, 0.12)
+    for seg = 1, 4 do
+        local sy1 = cardY1 + 36 + (seg - 1) * 20
+        local sy2 = sy1 + 16
+        local rankFromBottom = 5 - seg
+        local segCol = (rankFromBottom <= heatActive) and THEME.heatCol or dimTrack
+        ui.drawRectFilled(vec2(16, sy1), vec2(28, sy2), segCol, 3)
+    end
+
+    -- Left vertical divider
+    ui.drawRectFilled(vec2(40, cardY1 + 18), vec2(41, cardY1 + 108), rgbm(1.0, 1.0, 1.0, 0.12), 0)
+
+    -- Top 3 telemetry columns (Combo / Speed / Timer)
+    local whiteTxt = rgbm(1.0, 1.0, 1.0, 1.0)
+    -- Col 1: Combo / Passes
+    drawCenteredTextW(string.format("%dX", overtakeCount), 18, 90, cardY1 + 14, whiteTxt, "Black")
+    drawCenteredTextW("Combo", 10.5, 90, cardY1 + 36, THEME.labelCol, "SemiBold")
+
+    -- Divider 1
+    ui.drawRectFilled(vec2(134, cardY1 + 18), vec2(135, cardY1 + 48), rgbm(1.0, 1.0, 1.0, 0.14), 0)
+
+    -- Col 2: Speed Multiplier + KM/H
+    local spdLabelCol = speed >= REQUIRED_SPEED and THEME.labelCol or rgbm(0.55, 0.58, 0.65, 0.72)
+    drawCenteredTextW(string.format("%.1fX", liveSpeedMult), 18, 177, cardY1 + 14, whiteTxt, "Black")
+    drawCenteredTextW(string.format("%d KM/H", speed), 10.5, 177, cardY1 + 36, spdLabelCol, "SemiBold")
+
+    -- Divider 2
+    ui.drawRectFilled(vec2(220, cardY1 + 18), vec2(221, cardY1 + 48), rgbm(1.0, 1.0, 1.0, 0.14), 0)
+
+    -- Col 3: Run Timer (or SLOW warning countdown)
     if slowTimer > 0.0 then
         local remain = math.max(0.0, SLOW_GRACE_TIME - slowTimer)
-        ui.dwriteDrawText(string.format("SLOW! %.1fs", remain), 12, vec2(24, 92), rgbm(1.0, 0.35, 0.25, 1.0))
+        drawCenteredTextW(string.format("%.1fs", remain), 18, 262, cardY1 + 14, rgbm(1.0, 0.36, 0.28, 1.0), "Black")
+        drawCenteredTextW("Slow!", 10.5, 262, cardY1 + 36, rgbm(1.0, 0.45, 0.35, 0.95), "Bold")
     else
-        local spdCol = speed >= REQUIRED_SPEED
-            and rgbm(0.85, 0.9, 0.96, 0.92)
-            or rgbm(0.6, 0.64, 0.7, 0.75)
-        ui.dwriteDrawText(string.format("SPEED: %d KM/H", speed), 12, vec2(24, 92), spdCol)
+        drawCenteredTextW(formatTimer(runTimer), 18, 262, cardY1 + 14, whiteTxt, "Black")
+        drawCenteredTextW("Timer", 10.5, 262, cardY1 + 36, THEME.labelCol, "SemiBold")
     end
-    ui.dwriteDrawText(string.format("PASSES: %d", overtakeCount), 12, vec2(170, 92), rgbm(0.75, 0.8, 0.88, 0.9))
-    ui.dwriteDrawText(string.format("NEAR: %d", nearMissCount), 12, vec2(272, 92), rgbm(0.25, 0.92, 1.0, 0.95))
 
-    -- Floating pop-up callout feed below card
+    -- Vibrant multiplier tile (x=306..396, y=12..56 relative to card)
+    local multFill = THEME.multBg
+    if scorePulse > 0.05 then
+        multFill = rgbm(
+            math.min(1.0, multFill.r + 0.20 * scorePulse),
+            math.min(1.0, multFill.g + 0.20 * scorePulse),
+            math.min(1.0, multFill.b + 0.20 * scorePulse),
+            1.0
+        )
+    end
+    ui.drawRectFilled(vec2(306, cardY1 + 12), vec2(396, cardY1 + 56), multFill, 10)
+    if combo >= 4.0 then
+        ui.drawRect(vec2(306, cardY1 + 12), vec2(396, cardY1 + 56), rgbm(cCol.r, cCol.g, cCol.b, 0.85), 10, nil, 1.5)
+    end
+    drawCenteredTextW(string.format("%.1fX", combo), 25, 351, cardY1 + 17, THEME.multText, "Black")
+
+    -- HERO SOLID BRIGHT WHITE SCORE PILL (x=48..396, y=64..114 relative to card)
+    local pillFill = THEME.pillBg
+    if scorePulse > 0.05 then
+        pillFill = rgbm(1.0, 1.0, 1.0, 1.0)
+    end
+    ui.drawRectFilled(vec2(48, cardY1 + 64), vec2(396, cardY1 + 114), pillFill, 10)
+
+    local heroText = formatNumber(math.floor(score)) .. " PTS"
+    local heroSize = 30
+    local heroYOffset = 71
+    if #heroText > 15 then
+        heroSize = 22
+        heroYOffset = 76
+    elseif #heroText > 12 then
+        heroSize = 26
+        heroYOffset = 74
+    end
+    drawCenteredTextW(heroText, heroSize, 222, cardY1 + heroYOffset, THEME.pillText, "Black")
+
+    -- Right vertical divider
+    ui.drawRectFilled(vec2(402, cardY1 + 18), vec2(403, cardY1 + 108), rgbm(1.0, 1.0, 1.0, 0.12), 0)
+
+    -- Right heart icon + 2 segmented combo-life timer bars (x=412..424)
+    local lifeCol = slowTimer > 0.0 and rgbm(1.0, 0.34, 0.24, 1.0) or THEME.lifeCol
+    local comboRatio = comboTimer > 0.0 and math.max(0.0, math.min(1.0, comboTimer / COMBO_DURATION)) or 0.0
+    local heartCol = comboRatio > 0.0 and lifeCol or rgbm(lifeCol.r, lifeCol.g, lifeCol.b, 0.45)
+    drawHeartIcon(418, cardY1 + 22, heartCol)
+
+    -- Bottom segment fills for 0..0.5, top segment fills for 0.5..1.0
+    local botY1, botY2 = cardY1 + 77, cardY1 + 112
+    local topY1, topY2 = cardY1 + 36, cardY1 + 71
+    ui.drawRectFilled(vec2(412, topY1), vec2(424, topY2), dimTrack, 4)
+    ui.drawRectFilled(vec2(412, botY1), vec2(424, botY2), dimTrack, 4)
+    if comboRatio > 0.0 then
+        local botFrac = math.min(1.0, comboRatio * 2.0)
+        local botH = math.floor((botY2 - botY1) * botFrac + 0.5)
+        if botH > 2 then
+            ui.drawRectFilled(vec2(412, botY2 - botH), vec2(424, botY2), lifeCol, 4)
+        end
+        if comboRatio > 0.5 then
+            local topFrac = math.min(1.0, (comboRatio - 0.5) * 2.0)
+            local topH = math.floor((topY2 - topY1) * topFrac + 0.5)
+            if topH > 2 then
+                ui.drawRectFilled(vec2(412, topY2 - topH), vec2(424, topY2), lifeCol, 4)
+            end
+        end
+    end
+
+    -- Floating pop-up callout feed below main card
     for idx = 1, #popups do
         local p = popups[idx]
         local t = math.max(0.0, math.min(1.0, p.age / POPUP_LIFETIME))
@@ -506,27 +894,86 @@ local function drawUIInner()
             alpha = math.max(0.0, 1.0 - (t - 0.65) / 0.35)
         end
         local driftY = (1.0 - t) * 8.0
-        local rowY = 132 + (idx - 1) * 30 - driftY
-        local textW = 160
-        if ui.measureDWriteText then
-            local okM, m = pcall(ui.measureDWriteText, p.text, 14)
-            if okM and m and m.x then
-                textW = m.x
-            end
-        end
+        local rowY = cardY2 + 14 + (idx - 1) * 30 - driftY
+        local pushed = pushFont("Black")
+        local textW = measureTextW(p.text, 14)
         local halfPill = math.floor(textW * 0.5) + 14
         ui.drawRectFilled(
-            vec2(180 - halfPill, rowY - 2),
-            vec2(180 + halfPill, rowY + 22),
-            rgbm(0.05, 0.06, 0.09, 0.78 * alpha),
+            vec2(220 - halfPill, rowY - 2),
+            vec2(220 + halfPill, rowY + 22),
+            rgbm(0.04, 0.04, 0.06, 0.86 * alpha),
             8
         )
-        ui.dwriteDrawText(
+        pcall(
+            ui.dwriteDrawText,
             p.text,
             14,
-            vec2(180 - textW * 0.5, rowY + 1),
+            vec2(220 - textW * 0.5, rowY + 1),
             rgbm(p.color.r, p.color.g, p.color.b, alpha)
         )
+        popFont(pushed)
+    end
+
+    -- Optional right-side Server Leaderboard card (toggleable from orchestrator)
+    if SHOW_LEADERBOARD then
+        local lbX1, lbY1 = 454, cardY1
+        local lbX2, lbY2 = 706, cardY1 + 178
+        ui.drawRectFilled(vec2(lbX1, lbY1), vec2(lbX2, lbY2), THEME.cardBg, 16)
+        if THEME.topAccent ~= nil then
+            ui.drawRectFilled(vec2(lbX1 + 20, lbY1), vec2(lbX2 - 20, lbY1 + 3), THEME.topAccent, 2)
+        end
+        ui.drawRect(vec2(lbX1, lbY1), vec2(lbX2, lbY2), THEME.border, 16, nil, 1.5)
+
+        drawMiniBarIcon(lbX1 + 14, lbY1 + 12, whiteTxt)
+        drawTextW("Server Leaderboard", 13.5, lbX1 + 32, lbY1 + 10, whiteTxt, "Bold")
+        ui.drawRectFilled(vec2(lbX1 + 10, lbY1 + 34), vec2(lbX2 - 10, lbY1 + 35), rgbm(1.0, 1.0, 1.0, 0.08), 0)
+
+        local topRows = buildLeaderboardRows(sim, player)
+        for r = 1, 5 do
+            local entry = topRows[r]
+            local ry1 = lbY1 + 41 + (r - 1) * 26
+            local ry2 = ry1 + 23
+            local rowBg = rgbm(1.0, 1.0, 1.0, 0.04)
+            local rankCol = rgbm(0.82, 0.84, 0.88, 0.90)
+            if r == 1 then
+                rowBg = rgbm(0.96, 0.77, 0.24, 0.14)
+                rankCol = rgbm(0.96, 0.77, 0.24, 1.0)
+            elseif r == 2 then
+                rowBg = rgbm(0.18, 0.83, 0.75, 0.13)
+                rankCol = rgbm(0.18, 0.83, 0.75, 1.0)
+            elseif r == 3 then
+                rowBg = THEME.rank3Bg
+                rankCol = THEME.rank3Text
+            end
+            ui.drawRectFilled(vec2(lbX1 + 8, ry1), vec2(lbX2 - 8, ry2), rowBg, 6)
+
+            if entry then
+                if entry.isSelf then
+                    ui.drawRect(
+                        vec2(lbX1 + 8, ry1),
+                        vec2(lbX2 - 8, ry2),
+                        rgbm(THEME.multBg.r, THEME.multBg.g, THEME.multBg.b, 0.65),
+                        6,
+                        nil,
+                        1.0
+                    )
+                end
+                drawTextW("#" .. tostring(r), 10.5, lbX1 + 14, ry1 + 4, rankCol, "Bold")
+
+                -- Monogram avatar badge
+                local avCol = avatarColor(entry.carIdx)
+                ui.drawCircleFilled(vec2(lbX1 + 43, ry1 + 11.5), 7.5, avCol)
+                local initial = string.upper(string.sub(entry.name, 1, 1))
+                drawCenteredTextW(initial, 9.5, lbX1 + 43, ry1 + 4.5, rgbm(0.04, 0.04, 0.06, 1.0), "Black")
+
+                local nameCol = entry.isSelf and whiteTxt or (r == 3 and THEME.rank3Text or rgbm(0.90, 0.92, 0.96, 0.95))
+                drawTextW(entry.name, 11, lbX1 + 56, ry1 + 4, nameCol, entry.isSelf and "Bold" or "SemiBold")
+                drawRightTextW(formatNumber(entry.score), 11, lbX2 - 14, ry1 + 4, r == 3 and THEME.rank3Text or whiteTxt, "Bold")
+            else
+                drawTextW("#" .. tostring(r), 10.5, lbX1 + 14, ry1 + 4, rgbm(1.0, 1.0, 1.0, 0.25), "Bold")
+                drawTextW("---", 10.5, lbX1 + 56, ry1 + 4, rgbm(1.0, 1.0, 1.0, 0.20), "SemiBold")
+            end
+        end
     end
 
     ui.endTransparentWindow()
@@ -542,14 +989,45 @@ end
 """
 
 
-def render_overtake_lua(min_speed_kph: int = 80, hud_title: str = "CORSA OVERTAKE") -> str:
+def normalize_hud_style(style: str | None) -> str:
+    """Normalize a HUD style key to one of VALID_HUD_STYLES (default 'nohesi')."""
+    if isinstance(style, str):
+        s = style.strip().lower()
+        if s in VALID_HUD_STYLES:
+            return s
+    return "nohesi"
+
+
+def render_overtake_lua(
+    min_speed_kph: int = 80,
+    hud_title: str = "CORSA OVERTAKE",
+    show_leaderboard: bool = True,
+    style: str = "nohesi",
+) -> str:
     """Render the self-hosted CSP online Lua overtake/near-miss script."""
     clamped_speed = max(30, min(200, int(min_speed_kph)))
     cleaned_title = re.sub(r'["\\\r\n]+', " ", str(hud_title or "")).strip()
     if not cleaned_title:
         cleaned_title = "CORSA OVERTAKE"
+    norm_style = normalize_hud_style(style)
+    palette = _STYLE_PALETTES[norm_style]
     return (
         _LUA_TEMPLATE
         .replace("__MIN_SPEED__", str(clamped_speed))
         .replace("__HUD_TITLE__", cleaned_title)
+        .replace("__HUD_STYLE__", norm_style)
+        .replace("__SHOW_LEADERBOARD__", "true" if show_leaderboard else "false")
+        .replace("__THEME_CARD_BG__", palette["cardBg"])
+        .replace("__THEME_BORDER__", palette["border"])
+        .replace("__THEME_TOP_ACCENT__", palette["topAccent"])
+        .replace("__THEME_HEAT_COL__", palette["heatCol"])
+        .replace("__THEME_MULT_BG__", palette["multBg"])
+        .replace("__THEME_MULT_TEXT__", palette["multText"])
+        .replace("__THEME_PILL_BG__", palette["pillBg"])
+        .replace("__THEME_PILL_TEXT__", palette["pillText"])
+        .replace("__THEME_LIFE_COL__", palette["lifeCol"])
+        .replace("__THEME_RANK3_BG__", palette["rank3Bg"])
+        .replace("__THEME_RANK3_TEXT__", palette["rank3Text"])
+        .replace("__THEME_LABEL_COL__", palette["labelCol"])
+        .replace("__THEME_PB_COL__", palette["pbCol"])
     )

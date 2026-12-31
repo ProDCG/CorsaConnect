@@ -50,6 +50,8 @@ interface RigGroup {
     traffic_two_way?: boolean
     traffic_car_pool?: string[]
     overtake_enabled?: boolean
+    overtake_leaderboard_enabled?: boolean
+    overtake_hud_style?: 'nohesi' | 'ridge' | 'midnight'
     weather_fx_enabled?: boolean
     rain_grip_reduction?: number
     dynamic_weather?: boolean
@@ -408,14 +410,14 @@ function SliderRow({ label, icon: Icon, value, min, max, step, unit, onChange }:
     }
 
     return (
-        <div className="flex items-center gap-3">
-            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest w-20 shrink-0">
-                <Icon size={9} /> {label}
+        <div className="flex items-center gap-3 min-w-0">
+            <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest w-28 whitespace-nowrap shrink-0">
+                <Icon size={9} className="shrink-0" /> {label}
             </label>
             <span className="text-[8px] text-white/25 font-mono tabular-nums w-6 text-right shrink-0">{min}</span>
             <input type="range" min={min} max={max} step={step || 1} value={value}
                 onChange={e => onChange(parseFloat(e.target.value))}
-                className="flex-1 accent-ridge-brand cursor-pointer h-1" />
+                className="flex-1 min-w-[80px] accent-ridge-brand cursor-pointer h-1" />
             <span className="text-[8px] text-white/25 font-mono tabular-nums w-6 shrink-0">{max}</span>
             {editing ? (
                 <input
@@ -425,12 +427,12 @@ function SliderRow({ label, icon: Icon, value, min, max, step, unit, onChange }:
                     onBlur={commitEdit}
                     onKeyDown={e => e.key === 'Enter' && commitEdit()}
                     autoFocus
-                    className="w-24 text-right bg-white/10 border border-ridge-brand/50 rounded px-1.5 py-0.5 text-xs font-black tabular-nums outline-none"
+                    className="w-16 shrink-0 text-right bg-white/10 border border-ridge-brand/50 rounded px-1.5 py-0.5 text-xs font-black tabular-nums outline-none"
                 />
             ) : (
                 <span
                     onClick={() => { setEditVal(String(value)); setEditing(true) }}
-                    className="text-xs font-black tabular-nums w-24 text-right text-white/70 cursor-text hover:text-ridge-brand transition-colors"
+                    className="text-xs font-black tabular-nums w-16 shrink-0 text-right text-white/70 cursor-text hover:text-ridge-brand transition-colors whitespace-nowrap"
                 >{value}{unit}</span>
             )}
         </div>
@@ -742,7 +744,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 race_laps: group.race_laps,
                 ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
-                car_pool: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
+                car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
             })
         })
@@ -764,7 +766,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 race_laps: group.race_laps,
                 ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
-                car_pool: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
+                car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
             })
         })
@@ -773,29 +775,44 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const startServerForGroup = async (groupId: string): Promise<boolean> => {
         const group = groups.find(g => g.id === groupId)
         if (!group) return false
+        const rigCarsMap: Record<string, string> = {}
+        for (const rid of group.rig_ids) {
+            const c = getRigCar(rid)
+            if (c && c !== '' && c !== 'None') {
+                rigCarsMap[rid] = c
+            }
+        }
+        const effMode = group.ai_mode ?? 'race'
+        const effAiCount = effMode === 'off'
+            ? 0
+            : (group.ai_count > 0 ? group.ai_count : (effMode === 'traffic' ? (group.traffic_density ?? 10) : 0))
+        const spareSlots = Math.max(4, Math.min(6, group.rig_ids.length))
         const res = await fetch('/api/server/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 group_id: groupId,
                 track: group.track,
-                cars: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
+                cars: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 race_laps: group.race_laps,
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
                 weather: group.weather,
-                max_clients: group.rig_ids.length + group.ai_count + 2,
+                max_clients: group.rig_ids.length + spareSlots + effAiCount,
                 ai_count: group.ai_count,
                 ai_difficulty: group.ai_difficulty,
                 sun_angle: group.sun_angle,
                 time_mult: group.time_mult,
-                ai_mode: group.ai_mode ?? 'race',
+                ai_mode: effMode,
                 traffic_density: group.traffic_density ?? 10,
                 traffic_max_speed_kph: group.traffic_max_speed_kph ?? 100,
                 traffic_aggression: group.traffic_aggression ?? 0.5,
                 traffic_two_way: group.traffic_two_way ?? false,
                 traffic_car_pool: group.traffic_car_pool ?? [],
                 overtake_enabled: group.overtake_enabled ?? false,
+                overtake_leaderboard_enabled: group.overtake_leaderboard_enabled ?? true,
+                overtake_hud_style: group.overtake_hud_style ?? 'nohesi',
+                rig_cars: rigCarsMap,
                 weather_fx_enabled: group.weather_fx_enabled ?? true,
                 rain_grip_reduction: group.rain_grip_reduction ?? 0.15,
                 dynamic_weather: group.dynamic_weather ?? false,
@@ -892,6 +909,23 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const selectedServer = selectedGroupId ? getServerForGroup(selectedGroupId) : null
     const isSelectedServerRunning = selectedServer?.status === 'running'
 
+    // Keep Car Preset dropdown synced with the selected group's persisted car_pool
+    useEffect(() => {
+        if (!selectedGroup) {
+            setFilterPreset('')
+            return
+        }
+        const groupPoolKey = JSON.stringify([...(selectedGroup.car_pool || [])].sort())
+        if (!selectedGroup.car_pool || selectedGroup.car_pool.length === 0) {
+            setFilterPreset('')
+            return
+        }
+        const match = carPresets.find(
+            p => JSON.stringify([...(p.car_ids || [])].sort()) === groupPoolKey
+        )
+        setFilterPreset(match ? match.id : '')
+    }, [selectedGroup?.id, selectedGroup?.car_pool, carPresets])
+
     // Track AI spline validation for selected track + layout
     useEffect(() => {
         if (!selectedGroup?.track) {
@@ -927,9 +961,9 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     /* ---- Render ---- */
 
     return (
-        <div className="flex h-[calc(100vh-120px)]">
+        <div className="flex flex-col lg:flex-row items-start rounded-2xl border border-white/10 bg-black/20">
             {/* ===== LEFT SIDEBAR — Group List ===== */}
-            <div className="w-72 border-r border-white/10 bg-black/20 flex flex-col shrink-0">
+            <div className="w-full lg:w-60 xl:w-64 border-b lg:border-b-0 lg:border-r border-white/10 bg-black/20 flex flex-col shrink-0 lg:sticky lg:top-0 lg:max-h-[calc(100vh-120px)]">
                 {/* Create group */}
                 <div className="p-4 border-b border-white/10">
                     <div className="flex gap-2 mb-2">
@@ -1061,13 +1095,13 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
             </div>
 
             {/* ===== RIGHT PANEL — Selected Group Detail ===== */}
-            <div className="flex-1 overflow-y-auto custom-scrollbar">
+            <div className="flex-1 min-w-0 w-full">
                 {selectedGroup ? (
-                    <div className="p-6 space-y-6 max-w-5xl">
+                    <div className="p-4 xl:p-5 space-y-4 max-w-5xl">
                         {/* Group Header + Actions */}
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-4 flex-wrap">
-                                <h2 className="text-2xl font-black italic uppercase tracking-tighter flex items-center gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 flex-wrap min-w-0">
+                                <h2 className="text-2xl font-black italic uppercase tracking-tighter flex items-center gap-3 flex-wrap min-w-0">
                                     {selectedGroup.name}
                                     <span className={`px-2 py-0.5 rounded text-[8px] font-black uppercase tracking-widest ${selectedGroup.mode === 'multiplayer'
                                             ? 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
@@ -1101,7 +1135,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     </select>
                                 </div>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap shrink-0">
                                 {/* Check-In QR Button for Group */}
                                 {(() => {
                                     const anyShowingFromRigs = selectedGroup.rig_ids.some(rid => {
@@ -1148,7 +1182,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 }
                                                 fetchGroups()
                                             }}
-                                            className={`px-3.5 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase border ${
+                                            className={`px-3.5 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase border whitespace-nowrap shrink-0 ${
                                                 isQrShowing
                                                     ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/40 text-emerald-300 shadow-lg shadow-emerald-500/10'
                                                     : 'bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-500/30 text-indigo-300'
@@ -1160,7 +1194,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             }
                                         >
                                             <QrCode size={14} className={isQrShowing ? 'animate-pulse' : ''} />
-                                            {isQrShowing ? 'Showing QR Codes (Click to Hide)' : 'Show QR Codes'}
+                                            {isQrShowing ? 'Hide QR Codes' : 'Show QR Codes'}
                                         </button>
                                     )
                                 })()}
@@ -1187,16 +1221,36 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             }
                                         }
 
-                                        if (selectedGroup.mode === 'multiplayer' && !isSelectedServerRunning) {
-                                            // Deploy server first — abort if it fails
-                                            const ok = await startServerForGroup(selectedGroup.id)
-                                            if (!ok) return
-                                            // Let the server spin up before connecting clients
-                                            await new Promise(r => setTimeout(r, 3000))
+                                        // Flush any pending local rig car overrides so backend state matches UI
+                                        await Promise.all(
+                                            selectedGroup.rig_ids
+                                                .filter(rId => rId in rigCarOverrides)
+                                                .map(rId =>
+                                                    fetch(`/api/rigs/${rId}/status`, {
+                                                        method: 'POST',
+                                                        headers: { 'Content-Type': 'application/json' },
+                                                        body: JSON.stringify({ selected_car: rigCarOverrides[rId] || '' }),
+                                                    }).catch(() => {})
+                                                )
+                                        )
+
+                                        if (selectedGroup.mode === 'multiplayer') {
+                                            const serverCars = selectedServer?.cars || []
+                                            const missingCarOnServer = isSelectedServerRunning && selectedGroup.rig_ids.some(rId => {
+                                                const car = getRigCar(rId)
+                                                return Boolean(car && !serverCars.includes(car))
+                                            })
+                                            if (!isSelectedServerRunning || missingCarOnServer) {
+                                                // Deploy (or restart with updated entry list) first — abort if it fails
+                                                const ok = await startServerForGroup(selectedGroup.id)
+                                                if (!ok) return
+                                                // Let the server spin up before connecting clients
+                                                await new Promise(r => setTimeout(r, 3000))
+                                            }
                                         }
                                         sendGroupCommand(selectedGroup.id, 'LAUNCH_RACE')
                                     }}
-                                    className="bg-ridge-brand/10 hover:bg-ridge-brand/20 text-ridge-brand px-5 py-2 rounded-xl transition-all flex items-center gap-2 text-xs font-black uppercase">
+                                    className="bg-ridge-brand/10 hover:bg-ridge-brand/20 text-ridge-brand px-4 py-2 rounded-xl transition-all flex items-center gap-2 text-xs font-black uppercase whitespace-nowrap shrink-0">
                                     <Play size={14} /> Start Race
                                 </button>
 
@@ -1211,7 +1265,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     await Promise.all(killPromises)
                                     fetchGroups()
                                 }}
-                                    className="bg-red-500/10 hover:bg-red-500/20 text-red-400 px-4 py-2 rounded-xl transition-all flex items-center gap-2 text-xs font-black uppercase">
+                                    className="bg-red-500/10 hover:bg-red-500/20 text-red-400 px-4 py-2 rounded-xl transition-all flex items-center gap-2 text-xs font-black uppercase whitespace-nowrap shrink-0">
                                     <Power size={14} /> Stop
                                 </button>
                                 {selectedGroup.mode === 'multiplayer' && (
@@ -1237,7 +1291,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             }
                                         } catch (e) { console.error(e) }
                                     }}
-                                        className="bg-white/5 hover:bg-white/10 text-white/20 hover:text-white/60 px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase" title="Preview Server Config">
+                                        className="bg-white/5 hover:bg-white/10 text-white/20 hover:text-white/60 px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase whitespace-nowrap shrink-0" title="Preview Server Config">
                                         <Server size={14} /> <span className="hidden sm:inline">Config</span>
                                     </button>
                                 )}
@@ -1249,7 +1303,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             onClick={() => toggleSpectate(selectedGroup.id)}
                                             disabled={spectatorLoading}
                                             title={isSpectating ? 'Stop Spectating (Monitor 2)' : 'Watch on Monitor 2'}
-                                            className={`px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase disabled:opacity-50 ${
+                                            className={`px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase disabled:opacity-50 whitespace-nowrap shrink-0 ${
                                                 isSpectating
                                                     ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30 hover:bg-purple-500/30'
                                                     : 'bg-white/5 hover:bg-purple-500/10 text-white/40 hover:text-purple-400 border border-transparent'
@@ -1268,7 +1322,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     )
                                 })()}
                                 <button onClick={() => deleteGroup(selectedGroup.id)}
-                                    className="bg-white/5 hover:bg-red-500/20 text-white/20 hover:text-red-400 p-2 rounded-xl transition-all">
+                                    className="bg-white/5 hover:bg-red-500/20 text-white/20 hover:text-red-400 p-2 rounded-xl transition-all shrink-0">
                                     <Trash2 size={14} />
                                 </button>
                             </div>
@@ -1313,19 +1367,27 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 if (p && p.car_ids.length > 0) {
                                                     updateGroup(selectedGroup.id, { car_pool: p.car_ids })
                                                 }
+                                            } else {
+                                                updateGroup(selectedGroup.id, { car_pool: [] })
                                             }
                                         }}
                                     >
                                         {carPresets.length === 0 ? (
                                             <option value="" disabled>No presets created (create in /cars)</option>
                                         ) : (
-                                            carPresets.map(p => (
-                                                <option key={p.id} value={p.id}>
-                                                    {p.name} ({p.car_ids.length} cars)
-                                                </option>
-                                            ))
+                                            <>
+                                                <option value="">All Fleet Cars</option>
+                                                {carPresets.map(p => (
+                                                    <option key={p.id} value={p.id}>
+                                                        {p.name} ({p.car_ids.length} cars)
+                                                    </option>
+                                                ))}
+                                            </>
                                         )}
                                     </Select>
+                                    <p className="text-[9px] text-white/35 mt-1">
+                                        AI Race Bots spawn exclusively from this preset
+                                    </p>
                                 </div>
                             </div>
 
@@ -1451,11 +1513,11 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                             <h4 className="text-[9px] uppercase font-black text-white/50 tracking-[0.3em] mb-1">Environment</h4>
 
                             {/* Track + Weather + Time dropdowns row */}
-                            <div className="grid grid-cols-3 gap-3">
-                                <div>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                <div className="min-w-0">
                                     <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Map size={9} /> Circuit</label>
                                     <div className="flex gap-2">
-                                        <div className="flex-1">
+                                        <div className="flex-1 min-w-0">
                                             <Select value={selectedGroup.track} onChange={e => {
                                                 const trackId = e.target.value
                                                 const t = tracks.find(x => x.id === trackId)
@@ -1474,7 +1536,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             const t = tracks.find(x => x.id === selectedGroup.track)
                                             if (t && t.layouts && t.layouts.length > 0) {
                                                 return (
-                                                    <div className="flex-1">
+                                                    <div className="flex-1 min-w-0">
                                                         <Select value={selectedGroup.track_layout || ''} onChange={e => updateGroup(selectedGroup.id, { track_layout: e.target.value })}>
                                                             {t.layouts.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
                                                         </Select>
@@ -1486,7 +1548,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     </div>
                                     
                                     {/* Track Map Image */}
-                                    <div className="mt-3 aspect-video bg-black/40 rounded-lg border border-white/5 overflow-hidden relative flex items-center justify-center">
+                                    <div className="mt-2.5 h-28 bg-black/40 rounded-lg border border-white/5 overflow-hidden relative flex items-center justify-center">
                                         <img 
                                             src={`/api/tracks/${selectedGroup.track}${selectedGroup.track_layout ? '/' + selectedGroup.track_layout : ''}/map`} 
                                             alt="Track Map"
@@ -1497,13 +1559,13 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                         />
                                     </div>
                                 </div>
-                                <div>
+                                <div className="min-w-0">
                                     <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cloud size={9} /> Weather</label>
                                     <Select value={selectedGroup.weather} onChange={e => updateGroup(selectedGroup.id, { weather: e.target.value })}>
                                         {weather.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
                                     </Select>
                                 </div>
-                                <div>
+                                <div className="min-w-0">
                                     <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Sun size={9} /> Time of Day</label>
                                     {(() => {
                                         const availableSteps = TIME_STEPS
@@ -1546,11 +1608,11 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     <span className="flex items-center gap-1.5 text-[9px] uppercase font-black text-white/50 tracking-widest">
                                         <Droplets size={11} className="text-sky-400" /> WeatherFX &amp; Rain
                                     </span>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                         <button
                                             type="button"
                                             onClick={() => updateGroup(selectedGroup.id, { weather_fx_enabled: !(selectedGroup.weather_fx_enabled ?? true) })}
-                                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${(selectedGroup.weather_fx_enabled ?? true)
+                                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap shrink-0 transition-all ${(selectedGroup.weather_fx_enabled ?? true)
                                                 ? 'bg-sky-500/20 text-sky-400 border border-sky-500/40'
                                                 : 'bg-white/5 text-white/40 border border-white/10'
                                                 }`}
@@ -1560,7 +1622,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                         <button
                                             type="button"
                                             onClick={() => updateGroup(selectedGroup.id, { dynamic_weather: !(selectedGroup.dynamic_weather ?? false) })}
-                                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.dynamic_weather
+                                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap shrink-0 transition-all ${selectedGroup.dynamic_weather
                                                 ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
                                                 : 'bg-white/5 text-white/40 border border-white/10'
                                                 }`}
@@ -1571,7 +1633,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             <button
                                                 type="button"
                                                 onClick={() => pushLiveWeather(selectedGroup.id, selectedGroup.weather, selectedGroup.weather_transition_sec ?? 0)}
-                                                className="px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest bg-ridge-brand/20 text-ridge-brand border border-ridge-brand/40 hover:bg-ridge-brand/30 transition-all"
+                                                className="px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap shrink-0 bg-ridge-brand/20 text-ridge-brand border border-ridge-brand/40 hover:bg-ridge-brand/30 transition-all"
                                             >
                                                 Push Weather Live
                                             </button>
@@ -1600,12 +1662,12 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             onChange={e => setAdminBroadcast(e.target.value)}
                                             onKeyDown={e => { if (e.key === 'Enter') sendAdminBroadcast(selectedGroup.id) }}
                                             placeholder="Broadcast message to drivers on this server..."
-                                            className="flex-1 bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-ridge-brand"
+                                            className="flex-1 min-w-0 bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-ridge-brand"
                                         />
                                         <button
                                             type="button"
                                             onClick={() => sendAdminBroadcast(selectedGroup.id)}
-                                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-ridge-brand/30 text-white/80 hover:text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 transition-all"
+                                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-ridge-brand/30 text-white/80 hover:text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1 whitespace-nowrap shrink-0 transition-all"
                                         >
                                             <Send size={10} /> Send
                                         </button>
@@ -1622,41 +1684,41 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
 
                         {/* ---- RACE SETTINGS ---- */}
                         <div className="glass rounded-2xl p-5 border border-white/10 space-y-3">
-                            <div className="flex items-center justify-between mb-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                                 <h4 className="text-[9px] uppercase font-black text-white/50 tracking-[0.3em]">Race Settings</h4>
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                     <button
                                         onClick={() => updateGroup(selectedGroup.id, { allow_wrong_way: !selectedGroup.allow_wrong_way })}
-                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.allow_wrong_way
-                                                ? 'bg-amber-500/20 text-amber-400 border-2 border-amber-500/50 shadow-lg shadow-amber-500/10'
-                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
+                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.allow_wrong_way
+                                                ? 'bg-amber-500/20 text-amber-400 border-amber-500/50 shadow-lg shadow-amber-500/10'
+                                                : 'bg-white/5 text-white/40 border-white/10 hover:border-white/20'
                                             }`}
                                     >
                                         <RefreshCw size={10} /> {selectedGroup.allow_wrong_way ? 'Wrong Way OK' : 'Wrong Way OFF'}
                                     </button>
                                     <button
                                         onClick={() => updateGroup(selectedGroup.id, { unlimited_fuel: !selectedGroup.unlimited_fuel })}
-                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.unlimited_fuel
-                                                ? 'bg-green-500/20 text-green-400 border-2 border-green-500/50 shadow-lg shadow-green-500/10'
-                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
+                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.unlimited_fuel
+                                                ? 'bg-green-500/20 text-green-400 border-green-500/50 shadow-lg shadow-green-500/10'
+                                                : 'bg-white/5 text-white/40 border-white/10 hover:border-white/20'
                                             }`}
                                     >
                                         <Settings size={10} /> {selectedGroup.unlimited_fuel ? 'Fuel: UNLIMITED' : 'Fuel: NORMAL'}
                                     </button>
                                     <button
                                         onClick={() => updateGroup(selectedGroup.id, { damage_enabled: !selectedGroup.damage_enabled })}
-                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.damage_enabled
-                                                ? 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
-                                                : 'bg-blue-500/20 text-blue-400 border-2 border-blue-500/50 shadow-lg shadow-blue-500/10'
+                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.damage_enabled
+                                                ? 'bg-white/5 text-white/40 border-white/10 hover:border-white/20'
+                                                : 'bg-blue-500/20 text-blue-400 border-blue-500/50 shadow-lg shadow-blue-500/10'
                                             }`}
                                     >
                                         <Settings size={10} /> {selectedGroup.damage_enabled ? 'Damage: ON' : 'Damage: OFF'}
                                     </button>
                                     <button
                                         onClick={() => updateGroup(selectedGroup.id, { penalties_enabled: !selectedGroup.penalties_enabled })}
-                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.penalties_enabled
-                                                ? 'bg-red-500/20 text-red-400 border-2 border-red-500/50 shadow-lg shadow-red-500/10'
-                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
+                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.penalties_enabled
+                                                ? 'bg-red-500/20 text-red-400 border-red-500/50 shadow-lg shadow-red-500/10'
+                                                : 'bg-white/5 text-white/40 border-white/10 hover:border-white/20'
                                             }`}
                                     >
                                         <Settings size={10} /> {selectedGroup.penalties_enabled ? 'Penalties: ON' : 'Penalties: OFF'}
@@ -1664,7 +1726,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                 </div>
                             </div>
 
-                            <div className="grid grid-cols-3 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                 {/* Practice Card */}
                                 <div className={`flex flex-col p-3 rounded-xl border transition-colors ${selectedGroup.practice_enabled ? 'border-ridge-brand bg-ridge-brand/5' : 'border-white/10 bg-white/5 opacity-50'}`}>
                                     <label className="flex items-center gap-2 cursor-pointer mb-2">
@@ -1760,14 +1822,14 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     </p>
                                 ) : (selectedGroup.ai_mode ?? 'race') === 'race' ? (
                                     <div className="space-y-2">
-                                        <div className="flex items-center gap-4">
-                                            <div className="w-1/3">
+                                        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                                            <div className="sm:w-1/3">
                                                 <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cpu size={9} /> AI Cars</label>
                                                 <SmartNumberInput min={0} max={30} value={selectedGroup.ai_count}
                                                     onChange={(val: number) => updateGroup(selectedGroup.id, { ai_count: val })}
                                                     className="w-full bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none focus:border-ridge-brand" />
                                             </div>
-                                            <div className={`flex-1 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
+                                            <div className={`flex-1 min-w-0 flex flex-col ${selectedGroup.ai_count === 0 ? 'opacity-30 pointer-events-none' : ''}`}>
                                                 <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Gauge size={9} /> AI Skill</label>
                                                 <div className="flex items-center gap-3">
                                                     <span className="text-[8px] text-white/25 font-mono w-4 shrink-0">0</span>
@@ -1791,7 +1853,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     </div>
                                 ) : (
                                     <div className="space-y-3 bg-white/[0.02] border border-white/10 rounded-xl p-3">
-                                        <div className="grid grid-cols-3 gap-3">
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                             <div>
                                                 <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Density / Player</label>
                                                 <SmartNumberInput
@@ -1840,8 +1902,8 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             onChange={v => updateGroup(selectedGroup.id, { traffic_max_speed_kph: v })}
                                         />
 
-                                        <div className="flex items-center gap-3">
-                                            <div className="flex-1">
+                                        <div className="flex flex-wrap items-center gap-3">
+                                            <div className="min-w-[220px] flex-1">
                                                 <SliderRow
                                                     label="Aggression"
                                                     icon={Zap}
@@ -1856,7 +1918,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                             <button
                                                 type="button"
                                                 onClick={() => updateGroup(selectedGroup.id, { traffic_two_way: !(selectedGroup.traffic_two_way ?? false) })}
-                                                className={`px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.traffic_two_way
+                                                className={`px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap shrink-0 transition-all ${selectedGroup.traffic_two_way
                                                     ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                                                     : 'bg-white/5 text-white/40 border border-white/10'
                                                     }`}
@@ -1878,16 +1940,39 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 Live near-miss, close-call &amp; combo points overlay pushed automatically via AssettoServer
                                             </p>
                                         </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => updateGroup(selectedGroup.id, { overtake_enabled: !(selectedGroup.overtake_enabled ?? false) })}
-                                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.overtake_enabled
-                                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-lg shadow-emerald-500/10'
-                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
-                                                }`}
-                                        >
-                                            <Zap size={10} /> Overtake HUD: {selectedGroup.overtake_enabled ? 'ON' : 'OFF'}
-                                        </button>
+                                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                            <select
+                                                value={selectedGroup.overtake_hud_style ?? 'nohesi'}
+                                                onChange={e => updateGroup(selectedGroup.id, { overtake_hud_style: e.target.value as 'nohesi' | 'ridge' | 'midnight' })}
+                                                className={`bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-[10px] font-black uppercase tracking-wider text-white/80 outline-none focus:border-ridge-brand cursor-pointer transition-all ${selectedGroup.overtake_enabled ? '' : 'opacity-50'}`}
+                                                title="Overtake HUD visual theme"
+                                            >
+                                                <option value="nohesi" className="bg-[#121212]">No Hesi Pro</option>
+                                                <option value="ridge" className="bg-[#121212]">Ridge Apex</option>
+                                                <option value="midnight" className="bg-[#121212]">Midnight Neon</option>
+                                            </select>
+                                            <button
+                                                type="button"
+                                                onClick={() => updateGroup(selectedGroup.id, { overtake_leaderboard_enabled: !(selectedGroup.overtake_leaderboard_enabled ?? true) })}
+                                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${(selectedGroup.overtake_leaderboard_enabled ?? true)
+                                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                                    : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
+                                                    } ${selectedGroup.overtake_enabled ? '' : 'opacity-50'}`}
+                                                title="Show or hide the live Server Leaderboard card next to the Overtake HUD"
+                                            >
+                                                <Trophy size={10} /> Leaderboard: {(selectedGroup.overtake_leaderboard_enabled ?? true) ? 'ON' : 'OFF'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => updateGroup(selectedGroup.id, { overtake_enabled: !(selectedGroup.overtake_enabled ?? false) })}
+                                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.overtake_enabled
+                                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-lg shadow-emerald-500/10'
+                                                    : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
+                                                    }`}
+                                            >
+                                                <Zap size={10} /> Overtake HUD: {selectedGroup.overtake_enabled ? 'ON' : 'OFF'}
+                                            </button>
+                                        </div>
                                     </div>
                                 )}
                             </div>
@@ -1898,9 +1983,9 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                     <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest"><Clock size={9} /> Session Timer</label>
                                     <button
                                         onClick={() => updateGroup(selectedGroup.id, { freeplay: !selectedGroup.freeplay })}
-                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all ${selectedGroup.freeplay
-                                                ? 'bg-amber-500/20 text-amber-400 border-2 border-amber-500/50 shadow-lg shadow-amber-500/10'
-                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
+                                        className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest whitespace-nowrap border transition-all ${selectedGroup.freeplay
+                                                ? 'bg-amber-500/20 text-amber-400 border-amber-500/50 shadow-lg shadow-amber-500/10'
+                                                : 'bg-white/5 text-white/40 border-white/10 hover:border-white/20'
                                             }`}
                                     >
                                         <Zap size={10} /> {selectedGroup.freeplay ? '∞ Freeplay ON' : 'Freeplay'}
