@@ -1760,6 +1760,8 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         session_id="a1b2c3d4",
                     )
                     self.assertNotIn("ac.storage", lua)
+                    self.assertNotIn("flushPB", lua)
+                    self.assertNotIn("pbDirty", lua)
                     for token in (
                         "function script.update(dt)",
                         "function script.drawUI()",
@@ -1775,7 +1777,7 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         "ac.OnlineEvent",
                         'SESSION_ID = "a1b2c3d4"',
                         "corsaOvertakeV3_",
-                        "sim.sessionIndex",
+                        "sim.currentSessionIndex",
                         "CORNER CUT! SCORE RESET",
                         "wheelsOutside",
                         "pcall(drawHudContents,",
@@ -1792,19 +1794,178 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                     distinct_mults.add(mult_line)
 
                     if shutil.which("luac"):
+                        import re as _re
+
                         proc = subprocess.run(
-                            ["luac", "-p", "-"],
+                            ["luac", "-l", "-p", "-"],
                             input=lua,
                             text=True,
                             capture_output=True,
                             check=False,
                         )
                         self.assertEqual(proc.returncode, 0, msg=f"style={style} lb={show_lb} pen={penalties_on}: {proc.stderr}")
+                        allowed_globals = {
+                            "ac",
+                            "math",
+                            "pcall",
+                            "rgbm",
+                            "script",
+                            "string",
+                            "table",
+                            "tonumber",
+                            "tostring",
+                            "type",
+                            "ui",
+                            "vec2",
+                        }
+                        used_globals = set(
+                            _re.findall(r"(?:GETTABUP|SETTABUP)[^\n]*;\s*_ENV\s+\"([^\"]+)\"", proc.stdout)
+                        )
+                        unexpected = used_globals - allowed_globals
+                        self.assertEqual(
+                            unexpected,
+                            set(),
+                            msg=f"style={style} lb={show_lb} pen={penalties_on} unexpected globals: {sorted(unexpected)}",
+                        )
 
         default_lua = render_overtake_lua()
         self.assertIn('SESSION_ID = ""', default_lua)
         self.assertNotIn("ac.storage", default_lua)
         self.assertEqual(len(distinct_mults), 3)
+
+    def test_overtake_lua_runtime_scoring_and_session_reset(self) -> None:
+        import shutil
+        import subprocess
+        from apps.orchestrator.services.overtake_script import render_overtake_lua
+
+        lua_bin = shutil.which("lua")
+        if not lua_bin:
+            self.skipTest("lua interpreter not installed")
+
+        rendered = render_overtake_lua(
+            min_speed_kph=80,
+            show_leaderboard=True,
+            style="nohesi",
+            penalties_enabled=False,
+            session_id="deadbeef",
+        )
+        harness = r"""
+local logs = {}
+local broadcasts = {}
+local function strict_obj(tbl, label)
+    return setmetatable(tbl, {
+        __index = function(_, k)
+            error(label .. " has no member named '" .. tostring(k) .. "'")
+        end,
+    })
+end
+
+function vec2(x, y) return { x = x or 0, y = y or 0 } end
+function rgbm(r, g, b, mult) return { r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 } end
+
+local simData = {
+    carsCount = 2,
+    isInMainMenu = false,
+    isPaused = false,
+    isReplayActive = false,
+    currentSessionIndex = 0,
+    raceSessionType = 1,
+    windowWidth = 1920,
+}
+local playerData = {
+    isInPit = false,
+    isInPitlane = false,
+    speedKmh = 180.0,
+    collidedWith = -1,
+    collisionDepth = 0.0,
+    wheelsOutside = 0,
+    position = { x = 0.0, y = 0.0, z = 0.0 },
+    look = { x = 0.0, y = 0.0, z = 1.0 },
+    aabbSize = { x = 1.85 },
+    driverName = "SR1",
+}
+local otherData = {
+    isConnected = true,
+    isActive = true,
+    isAIControlled = true,
+    isInPit = false,
+    isInPitlane = false,
+    speedKmh = 90.0,
+    position = { x = 2.2, y = 0.0, z = 10.0 },
+    look = { x = 0.0, y = 0.0, z = 1.0 },
+    aabbSize = { x = 1.85 },
+    driverName = "Traffic Car 1",
+}
+local simObj = strict_obj(simData, "ac.StateSim")
+local playerObj = strict_obj(playerData, "ac.StateCar")
+local otherObj = strict_obj(otherData, "ac.StateCar")
+
+ac = {
+    getSim = function() return simObj end,
+    getCar = function(idx)
+        if idx == 0 then return playerObj end
+        if idx == 1 then return otherObj end
+        return nil
+    end,
+    getDriverName = function(idx)
+        if idx == 0 then return "SR1" end
+        return "Traffic Car 1"
+    end,
+    getUI = function() return { windowSize = { x = 1920, y = 1080 } } end,
+    log = function(msg) table.insert(logs, tostring(msg)) end,
+    StructItem = {
+        key = function(k) return k end,
+        int32 = function() return "int32" end,
+        int16 = function() return "int16" end,
+    },
+    OnlineEvent = function(schema, cb)
+        return function(payload)
+            table.insert(broadcasts, { score = payload.score, pb = payload.pb, combo10 = payload.combo10 })
+        end
+    end,
+}
+ui = {
+    beginTransparentWindow = function() end,
+    endTransparentWindow = function() end,
+    drawRectFilled = function() end,
+    drawRect = function() end,
+    drawCircleFilled = function() end,
+    drawTriangleFilled = function() end,
+    dwriteDrawText = function() end,
+    measureDWriteText = function() return vec2(60, 14) end,
+    pushDWriteFont = function() return true end,
+    popDWriteFont = function() end,
+}
+script = {}
+"""
+        runner = r"""
+-- Advance past pitGrace (1.5s) and drive past traffic car (fwd: +10 -> 0 -> -5)
+for step = 1, 35 do
+    script.update(0.05)
+end
+otherData.position.z = 0.0
+script.update(0.05)
+otherData.position.z = -5.0
+script.update(0.05)
+script.drawUI()
+
+assert(#logs == 0, "Unexpected ac.log errors: " .. table.concat(logs, "; "))
+assert(#broadcasts > 0, "Expected at least one OnlineEvent broadcast")
+local peak = broadcasts[#broadcasts]
+assert(peak.score > 200 and peak.pb >= peak.score, string.format("Expected overtake score > 200, got score=%s pb=%s", tostring(peak.score), tostring(peak.pb)))
+
+-- Simulate in-place AC session switch: currentSessionIndex 0 -> 1
+simData.currentSessionIndex = 1
+script.update(0.05)
+assert(#logs == 0, "Unexpected ac.log errors after session switch: " .. table.concat(logs, "; "))
+local afterReset = broadcasts[#broadcasts]
+assert(afterReset.score == 0 and afterReset.pb == 0, string.format("Expected reset to 0/0, got score=%s pb=%s", tostring(afterReset.score), tostring(afterReset.pb)))
+print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afterReset.pb))
+"""
+        full_lua = harness + "\n" + rendered + "\n" + runner
+        proc = subprocess.run([lua_bin, "-"], input=full_lua, text=True, capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"Lua runtime failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("OK peak=", proc.stdout)
 
     def test_overtake_script_route_order_and_matching(self) -> None:
         import re

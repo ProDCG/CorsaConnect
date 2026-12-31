@@ -109,6 +109,7 @@ local cutTimer = 0.0
 local carStates = {}
 local popups = {}
 local drawErrLogged = false
+local updateErrLogged = false
 local lastSessionIndex = nil
 local lastSessionType = nil
 
@@ -414,8 +415,14 @@ local function updateInner(dt)
     if not sim or not player then
         return
     end
-    local curSessIdx = sim.sessionIndex
-    local curSessType = sim.raceSessionType
+    local okSessIdx, curSessIdx = pcall(function() return sim.currentSessionIndex end)
+    if not okSessIdx then
+        curSessIdx = nil
+    end
+    local okSessType, curSessType = pcall(function() return sim.raceSessionType end)
+    if not okSessType then
+        curSessType = nil
+    end
     if (lastSessionIndex ~= nil and curSessIdx ~= nil and curSessIdx ~= lastSessionIndex)
         or (lastSessionType ~= nil and curSessType ~= nil and curSessType ~= lastSessionType) then
         pb = 0
@@ -527,7 +534,6 @@ local function updateInner(dt)
             local whole = math.floor(score)
             if whole > pb then
                 pb = whole
-                pbDirty = true
             end
         end
     else
@@ -674,9 +680,7 @@ local function updateInner(dt)
                                 local hitNewPB = false
                                 if whole > pb then
                                     pb = whole
-                                    pbDirty = true
                                     hitNewPB = true
-                                    flushPB()
                                 end
 
                                 local label = isOncoming and ("ONCOMING " .. tier) or tier
@@ -1045,7 +1049,13 @@ local function drawUIInner()
 end
 
 function script.update(dt)
-    pcall(updateInner, dt)
+    local okUpd, errUpd = pcall(updateInner, dt)
+    if not okUpd and not updateErrLogged then
+        updateErrLogged = true
+        if ac and ac.log then
+            pcall(ac.log, "CorsaConnect Overtake HUD update error: " .. tostring(errUpd))
+        end
+    end
 end
 
 function script.drawUI()
