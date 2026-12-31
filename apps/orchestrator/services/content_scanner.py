@@ -62,9 +62,21 @@ def _resolve_tracks_dir(content_folder: str) -> str | None:
     return None
 
 
+def _is_spline_filename(name: str) -> bool:
+    """Return True if filename is an AssettoServer / AC AI fast-lane spline."""
+    low = os.path.basename(name).lower()
+    if low == "pit_lane.ai":
+        return False
+    return (
+        low in ("fast_lane.ai", "fast_lane.aip")
+        or low.endswith(".aip")
+        or (low.startswith("fast_lane") and (low.endswith(".ai") or low.endswith(".ai.gz")))
+    )
+
+
 def _inspect_dir_ai_files(base_dir: str) -> list[str]:
     """Return recognized AI/traffic filenames present under base_dir/{ai,data}."""
-    target_names = {"fast_lane.ai", "fast_lane.aip", "pit_lane.ai", "traffic.json"}
+    data_targets = {"fast_lane.ai", "fast_lane.aip", "traffic.json"}
     found: list[str] = []
     for sub in ("ai", "data"):
         subdir = os.path.join(base_dir, sub)
@@ -73,7 +85,14 @@ def _inspect_dir_ai_files(base_dir: str) -> list[str]:
         try:
             for fname in sorted(os.listdir(subdir)):
                 low = fname.lower()
-                if low in target_names and os.path.isfile(os.path.join(subdir, fname)):
+                full = os.path.join(subdir, fname)
+                if not os.path.isfile(full):
+                    continue
+                if sub == "ai":
+                    matched = _is_spline_filename(low) or low in ("pit_lane.ai", "traffic.json")
+                else:
+                    matched = low in data_targets
+                if matched:
                     rel = f"{sub}/{fname}"
                     if rel not in found:
                         found.append(rel)
@@ -94,9 +113,8 @@ _NON_LAYOUT_DIRS: frozenset[str] = frozenset({
 
 
 def _has_spline_in_dir(base_dir: str) -> bool:
-    """Return True if base_dir/{ai,data} contains fast_lane.ai or fast_lane.aip."""
-    basenames = {os.path.basename(f).lower() for f in _inspect_dir_ai_files(base_dir)}
-    return "fast_lane.ai" in basenames or "fast_lane.aip" in basenames
+    """Return True if base_dir/{ai,data} contains a fast-lane AI spline (.ai / .aip / .ai.gz)."""
+    return any(_is_spline_filename(f) for f in _inspect_dir_ai_files(base_dir))
 
 
 def _is_non_race_layout(layout_name: str) -> bool:
@@ -232,8 +250,8 @@ def check_track_ai_support(
             if rel not in ai_files:
                 ai_files.append(rel)
 
+    has_ai_spline = any(_is_spline_filename(f) for f in ai_files)
     basenames = {os.path.basename(f).lower() for f in ai_files}
-    has_ai_spline = "fast_lane.ai" in basenames or "fast_lane.aip" in basenames
     has_pit_lane = "pit_lane.ai" in basenames
 
     return {
@@ -347,8 +365,7 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
                     pass
 
             base_ai_files = _inspect_dir_ai_files(track_path)
-            base_basenames = {os.path.basename(f).lower() for f in base_ai_files}
-            base_has_ai = "fast_lane.ai" in base_basenames or "fast_lane.aip" in base_basenames
+            base_has_ai = _has_spline_in_dir(track_path)
             all_ai_files = list(base_ai_files)
 
             # Scan for track config variants inside the ui/ directory
@@ -374,11 +391,7 @@ def scan_tracks(content_folder: str) -> list[ScannedTrack]:
                         layout_dir = os.path.join(track_path, sub)
                         if os.path.isdir(layout_dir):
                             layout_ai_files = _inspect_dir_ai_files(layout_dir)
-                            layout_basenames = {os.path.basename(f).lower() for f in layout_ai_files}
-                            layout_has_ai = (
-                                "fast_lane.ai" in layout_basenames
-                                or "fast_lane.aip" in layout_basenames
-                            )
+                            layout_has_ai = _has_spline_in_dir(layout_dir) or base_has_ai
                             for rel in layout_ai_files:
                                 prefixed = f"{sub}/{rel}"
                                 if prefixed not in all_ai_files:

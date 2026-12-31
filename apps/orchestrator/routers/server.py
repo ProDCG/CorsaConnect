@@ -241,6 +241,54 @@ def create_router(state: AppState) -> APIRouter:
 
         return result
 
+    @router.get("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua")
+    async def get_overtake_script_variant_penalties(
+        style: str,
+        lb: int,
+        pen: int,
+        min_speed: int = 80,
+    ) -> PlainTextResponse:
+        """Serve a theme + leaderboard + penalties-synced variant of the overtake Lua HUD script."""
+        clamped = max(30, min(200, int(min_speed)))
+        norm_style = normalize_hud_style(style)
+        show_lb = int(lb) != 0
+        pen_on = int(pen) != 0
+        logger.info("Serving overtake HUD script (style=%s, lb=%s, penalties=%s)", norm_style, show_lb, pen_on)
+        return PlainTextResponse(
+            content=render_overtake_lua(
+                min_speed_kph=clamped,
+                show_leaderboard=show_lb,
+                style=norm_style,
+                penalties_enabled=pen_on,
+            ),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/scripts/overtake_{style}_lb{lb:int}.lua")
+    async def get_overtake_script_variant(
+        style: str,
+        lb: int,
+        min_speed: int = 80,
+        penalties: int = 0,
+    ) -> PlainTextResponse:
+        """Serve a specific theme + leaderboard variant of the overtake Lua HUD script."""
+        clamped = max(30, min(200, int(min_speed)))
+        norm_style = normalize_hud_style(style)
+        show_lb = int(lb) != 0
+        pen_on = int(penalties) != 0
+        logger.info("Serving overtake HUD script (style=%s, lb=%s, penalties=%s)", norm_style, show_lb, pen_on)
+        return PlainTextResponse(
+            content=render_overtake_lua(
+                min_speed_kph=clamped,
+                show_leaderboard=show_lb,
+                style=norm_style,
+                penalties_enabled=pen_on,
+            ),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @router.get("/scripts/overtake.lua")
     async def get_overtake_script(
         min_speed: int = 80,
@@ -250,52 +298,16 @@ def create_router(state: AppState) -> APIRouter:
     ) -> PlainTextResponse:
         """Serve self-hosted CSP online Lua script for No Hesi-style overtake scoring."""
         clamped = max(30, min(200, int(min_speed)))
+        norm_style = normalize_hud_style(style)
+        show_lb = int(leaderboard) != 0
+        pen_on = int(penalties) != 0
+        logger.info("Serving overtake HUD script (style=%s, lb=%s, penalties=%s)", norm_style, show_lb, pen_on)
         return PlainTextResponse(
             content=render_overtake_lua(
                 min_speed_kph=clamped,
-                show_leaderboard=int(leaderboard) != 0,
-                style=normalize_hud_style(style),
-                penalties_enabled=int(penalties) != 0,
-            ),
-            media_type="text/plain; charset=utf-8",
-            headers={"Cache-Control": "no-store"},
-        )
-
-    @router.get("/scripts/overtake_{style}_lb{lb}.lua")
-    async def get_overtake_script_variant(
-        style: str,
-        lb: int,
-        min_speed: int = 80,
-        penalties: int = 0,
-    ) -> PlainTextResponse:
-        """Serve a specific theme + leaderboard variant of the overtake Lua HUD script."""
-        clamped = max(30, min(200, int(min_speed)))
-        return PlainTextResponse(
-            content=render_overtake_lua(
-                min_speed_kph=clamped,
-                show_leaderboard=int(lb) != 0,
-                style=normalize_hud_style(style),
-                penalties_enabled=int(penalties) != 0,
-            ),
-            media_type="text/plain; charset=utf-8",
-            headers={"Cache-Control": "no-store"},
-        )
-
-    @router.get("/scripts/overtake_{style}_lb{lb}_p{pen}.lua")
-    async def get_overtake_script_variant_penalties(
-        style: str,
-        lb: int,
-        pen: int,
-        min_speed: int = 80,
-    ) -> PlainTextResponse:
-        """Serve a theme + leaderboard + penalties-synced variant of the overtake Lua HUD script."""
-        clamped = max(30, min(200, int(min_speed)))
-        return PlainTextResponse(
-            content=render_overtake_lua(
-                min_speed_kph=clamped,
-                show_leaderboard=int(lb) != 0,
-                style=normalize_hud_style(style),
-                penalties_enabled=int(pen) != 0,
+                show_leaderboard=show_lb,
+                style=norm_style,
+                penalties_enabled=pen_on,
             ),
             media_type="text/plain; charset=utf-8",
             headers={"Cache-Control": "no-store"},
