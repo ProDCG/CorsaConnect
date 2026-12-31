@@ -718,7 +718,7 @@ class ACServerManager:
         self._write_server_cfg(
             config_dir, group_name, track, all_cars_list, udp_port, tcp_port, http_port,
             race_laps, practice_time, qualy_time, total_slots, weather,
-            sun_angle, time_mult, enable_csp=enable_csp, track_layout=effective_track_layout,
+            sun_angle, time_mult, enable_csp=enable_csp, track_layout=effective_track_layout or "",
             practice_enabled=getattr(group, "practice_enabled", False) if group else False,
             qualy_enabled=getattr(group, "qualy_enabled", False) if group else False,
             race_enabled=getattr(group, "race_enabled", True) if group else True,
@@ -929,9 +929,15 @@ class ACServerManager:
                         "Server CRASHED on startup (exit code %d) for '%s':\n%s",
                         exit_code, group_name, crash_log,
                     )
+                    crash_reason = self._extract_startup_error_reason(crash_log)
+                    crash_msg = (
+                        f"Dedicated server crashed on startup (exit code {exit_code}): {crash_reason}"
+                        if crash_reason
+                        else f"Dedicated server crashed on startup (exit code {exit_code})"
+                    )
                     return {
                         "status": "error",
-                        "message": f"Dedicated server crashed on startup (exit code {exit_code})",
+                        "message": crash_msg,
                         "server_log": crash_log,
                         "problem_cars": problem_cars,
                         "rejected_cars": list(rejected_cars) if rejected_cars else [],
@@ -1019,6 +1025,25 @@ class ACServerManager:
 
         logger.info("Dedicated server (%s) stopped for '%s'", server.backend, server.group_name)
         return {"status": "success"}
+
+    @staticmethod
+    def _extract_startup_error_reason(log_text: str) -> str:
+        """Extract a concise, human-readable AssettoServer startup failure reason."""
+        if not log_text:
+            return ""
+        for raw_line in log_text.splitlines():
+            cleaned = raw_line.replace("\ufffd", "").strip()
+            if not cleaned:
+                continue
+            if "Mismatched AI spline" in cleaned or "No ai folder found" in cleaned:
+                return cleaned
+        for raw_line in log_text.splitlines():
+            cleaned = raw_line.replace("\ufffd", "").strip()
+            if "ConfigurationException:" in cleaned:
+                after = cleaned.split("ConfigurationException:", 1)[1].strip()
+                if after:
+                    return after
+        return ""
 
     @staticmethod
     def _has_fatal_startup_log(log_text: str) -> bool:
@@ -1240,7 +1265,7 @@ class ACServerManager:
                 group.time_mult,
                 enable_csp=enable_csp,
                 write_to_disk=False,
-                track_layout=effective_track_layout,
+                track_layout=effective_track_layout or "",
                 practice_enabled=group.practice_enabled,
                 qualy_enabled=group.qualy_enabled,
                 race_enabled=group.race_enabled,
@@ -1328,6 +1353,46 @@ class ACServerManager:
     # Content sync  — ensure server/content/ mirrors main AC content/
     # ------------------------------------------------------------------
 
+    _CLIENT_ONLY_TRACK_DIRS: frozenset[str] = frozenset({
+        "ui",
+        "skins",
+        "sfx",
+        "extension",
+        "textures",
+        "texture",
+    })
+
+    @staticmethod
+    def _link_or_copy_file(src_path: str, dst_path: str, *, allow_hardlink: bool = False) -> bool:
+        """Ensure dst_path mirrors src_path; returns True if dst_path was created or updated."""
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        try:
+            src_stat = os.stat(src_path)
+            if os.path.exists(dst_path):
+                dst_stat = os.stat(dst_path)
+                if allow_hardlink:
+                    if src_stat.st_size == dst_stat.st_size:
+                        return False
+                elif src_stat.st_size == dst_stat.st_size and int(src_stat.st_mtime) == int(dst_stat.st_mtime):
+                    return False
+        except OSError:
+            pass
+
+        if allow_hardlink:
+            if os.path.exists(dst_path):
+                try:
+                    os.remove(dst_path)
+                except OSError:
+                    pass
+            try:
+                os.link(src_path, dst_path)
+                return True
+            except OSError:
+                pass
+
+        shutil.copy2(src_path, dst_path)
+        return True
+
     def _sync_server_content(
         self,
         ac_server_dir: str,
@@ -1338,7 +1403,7 @@ class ACServerManager:
         patch_surfaces: bool | None = None,
         track_layout: str | None = None,
     ) -> None:
-        """Copy car/track data from main AC install into the server's content dir."""
+        """Sync car/track data from main AC install into the server's content dir."""
         main_content = self._resolve_ac_content_dir()
         server_content = os.path.join(ac_server_dir, "content")
         should_patch_surfaces = enable_csp if patch_surfaces is None else patch_surfaces
@@ -1362,7 +1427,7 @@ class ACServerManager:
             except Exception as e:
                 logger.warning("Failed to sync car '%s': %s", car_id, e)
 
-        # --- Sync track (including AI spline folders for bots/traffic) ---
+        # --- Sync track (self-healing walk, skipping client-only dirs, hardlinking .kn5) ---
         track_parts = track.split("/", 1)
         track_base = track_parts[0]
         src = os.path.join(main_content, "tracks", track_base)
@@ -1373,81 +1438,121 @@ class ACServerManager:
             dst = os.path.join(server_content, "tracks", track_base)
 
         if os.path.isdir(src):
-            if not os.path.isdir(dst):
-                try:
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                    logger.info("Synced track to server content: %s (CSP path: %s)", track_base, enable_csp)
+            existed_before = os.path.isdir(dst)
+            os.makedirs(dst, exist_ok=True)
+            root_surfaces_rel = os.path.normpath(os.path.join("data", "surfaces.ini"))
+            copied_count = 0
+            try:
+                for walk_root, dirnames, filenames in os.walk(src):
+                    rel_root = os.path.relpath(walk_root, src)
+                    if rel_root == ".":
+                        rel_root = ""
+                        dirnames[:] = [
+                            d for d in dirnames if d.lower() not in self._CLIENT_ONLY_TRACK_DIRS
+                        ]
+                    for fname in filenames:
+                        src_file = os.path.join(walk_root, fname)
+                        rel_file = os.path.join(rel_root, fname) if rel_root else fname
+                        dst_file = os.path.join(dst, rel_file)
 
-                    if should_patch_surfaces:
-                        surfaces_ini = os.path.join(dst, "data", "surfaces.ini")
-                        if os.path.isfile(surfaces_ini):
-                            with open(surfaces_ini, "r", encoding="utf-8", errors="ignore") as f:
-                                content = f.read()
-                            new_content = content.replace("[SURFACE_0]", "[CSPFACE_0]", 1)
-                            if new_content != content:
-                                with open(surfaces_ini, "w", encoding="utf-8") as f:
+                        is_kn5 = fname.lower().endswith(".kn5")
+                        is_surfaces = fname.lower() == "surfaces.ini" and os.path.basename(walk_root).lower() == "data"
+                        if is_surfaces and should_patch_surfaces and os.path.normpath(rel_file) == root_surfaces_rel:
+                            if not os.path.isfile(dst_file):
+                                os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+                                with open(src_file, "r", encoding="utf-8", errors="ignore") as f:
+                                    content = f.read()
+                                new_content = content.replace("[SURFACE_0]", "[CSPFACE_0]", 1)
+                                with open(dst_file, "w", encoding="utf-8") as f:
                                     f.write(new_content)
-                                logger.info("Patched surfaces.ini for CSP track %s", track_base)
-                except Exception as e:
-                    logger.warning("Failed to sync track '%s': %s", track_base, e)
-            else:
-                # Restore unmodified surfaces.ini if a previous run left stale Kunos patching
-                if not should_patch_surfaces:
-                    for rel_surfaces in [os.path.join("data", "surfaces.ini")]:
-                        src_s = os.path.join(src, rel_surfaces)
-                        dst_s = os.path.join(dst, rel_surfaces)
-                        if os.path.isfile(src_s):
-                            try:
-                                needs_restore = not os.path.isfile(dst_s)
-                                if not needs_restore:
-                                    with open(src_s, "rb") as sf, open(dst_s, "rb") as df:
-                                        needs_restore = sf.read() != df.read()
-                                if needs_restore:
-                                    os.makedirs(os.path.dirname(dst_s), exist_ok=True)
-                                    shutil.copy2(src_s, dst_s)
-                                    logger.info("Restored unmodified surfaces.ini for %s", track_base)
-                            except Exception:
-                                pass
-                    try:
-                        for child in os.listdir(src):
-                            src_ls = os.path.join(src, child, "data", "surfaces.ini")
-                            if os.path.isfile(src_ls):
-                                dst_ls = os.path.join(dst, child, "data", "surfaces.ini")
-                                needs_restore = not os.path.isfile(dst_ls)
-                                if not needs_restore:
-                                    with open(src_ls, "rb") as sf, open(dst_ls, "rb") as df:
-                                        needs_restore = sf.read() != df.read()
-                                if needs_restore:
-                                    os.makedirs(os.path.dirname(dst_ls), exist_ok=True)
-                                    shutil.copy2(src_ls, dst_ls)
-                                    logger.info("Restored unmodified surfaces.ini for %s/%s", track_base, child)
-                    except Exception:
-                        pass
-                # Ensure root and layout-level AI spline directories are synced if added later
-                src_ai = os.path.join(src, "ai")
-                dst_ai = os.path.join(dst, "ai")
-                if os.path.isdir(src_ai):
-                    try:
-                        shutil.copytree(src_ai, dst_ai, dirs_exist_ok=True)
-                    except Exception:
-                        pass
-                try:
-                    for child in os.listdir(src):
-                        src_layout_ai = os.path.join(src, child, "ai")
-                        if os.path.isdir(src_layout_ai):
-                            dst_layout_ai = os.path.join(dst, child, "ai")
-                            shutil.copytree(src_layout_ai, dst_layout_ai, dirs_exist_ok=True)
-                except Exception:
-                    pass
-            # Bridge root ai/ into layout/ai/ when AssettoServer expects a layout-scoped spline
+                                if new_content != content:
+                                    logger.info("Patched surfaces.ini for CSP track %s", track_base)
+                                copied_count += 1
+                            continue
+
+                        if is_surfaces and not should_patch_surfaces:
+                            needs_restore = not os.path.isfile(dst_file)
+                            if not needs_restore:
+                                with open(src_file, "rb") as sf, open(dst_file, "rb") as df:
+                                    needs_restore = sf.read() != df.read()
+                            if needs_restore:
+                                os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+                                shutil.copy2(src_file, dst_file)
+                                if existed_before:
+                                    logger.info("Restored unmodified surfaces.ini for %s/%s", track_base, rel_file)
+                                copied_count += 1
+                            continue
+
+                        if self._link_or_copy_file(src_file, dst_file, allow_hardlink=is_kn5):
+                            copied_count += 1
+                if not existed_before:
+                    logger.info("Synced track to server content: %s (CSP path: %s, %d files)", track_base, enable_csp, copied_count)
+                elif copied_count > 0:
+                    logger.info("Repaired/updated %d file(s) in server track content: %s", copied_count, track_base)
+            except Exception as e:
+                logger.warning("Failed to sync track '%s': %s", track_base, e)
+
+            # Bidirectional AI spline bridge for multi-layout tracks on AssettoServer
             if track_layout:
+                src_layout_dir = os.path.join(src, track_layout)
+                src_layout_ai = os.path.join(src_layout_dir, "ai")
                 src_root_ai = os.path.join(src, "ai")
                 dst_layout_dir = os.path.join(dst, track_layout)
                 dst_layout_ai = os.path.join(dst_layout_dir, "ai")
-                if os.path.isdir(src_root_ai) and not _has_spline_in_dir(dst_layout_dir) and _has_spline_in_dir(src):
+                dst_root_ai = os.path.join(dst, "ai")
+
+                if os.path.isdir(src_layout_ai) and _has_spline_in_dir(src_layout_dir):
+                    # Layout -> Root: mirror active layout's ai/ into dst/ai/ so AssettoServer finds it at either path
                     try:
                         os.makedirs(dst_layout_ai, exist_ok=True)
+                        os.makedirs(dst_root_ai, exist_ok=True)
+                        src_entries: dict[str, bytes] = {}
+                        for fname in sorted(os.listdir(src_layout_ai)):
+                            sf = os.path.join(src_layout_ai, fname)
+                            if os.path.isfile(sf):
+                                with open(sf, "rb") as f:
+                                    src_entries[fname] = f.read()
+                                self._link_or_copy_file(sf, os.path.join(dst_layout_ai, fname), allow_hardlink=False)
+
+                        dst_entries: dict[str, bytes] = {}
+                        for fname in sorted(os.listdir(dst_root_ai)):
+                            df = os.path.join(dst_root_ai, fname)
+                            if os.path.isfile(df):
+                                with open(df, "rb") as f:
+                                    dst_entries[fname] = f.read()
+
+                        spline_changed = dst_entries != src_entries
+                        if spline_changed:
+                            for fname in list(dst_entries.keys()):
+                                low = fname.lower()
+                                if (
+                                    low.endswith((".ai", ".aip", ".ai.gz"))
+                                    or low in ("payload.bin", "payloads.bin", "config.yml")
+                                ):
+                                    try:
+                                        os.remove(os.path.join(dst_root_ai, fname))
+                                    except OSError:
+                                        pass
+                            for fname, _ in src_entries.items():
+                                shutil.copy2(os.path.join(src_layout_ai, fname), os.path.join(dst_root_ai, fname))
+                            cache_dir = os.path.join(ac_server_dir, "cache")
+                            if os.path.isdir(cache_dir):
+                                for cname in os.listdir(cache_dir):
+                                    if cname.lower().endswith(".aic1"):
+                                        try:
+                                            os.remove(os.path.join(cache_dir, cname))
+                                        except OSError:
+                                            pass
+                            logger.info("Bridged layout AI spline into root dir: %s/%s/ai -> %s/ai", track_base, track_layout, track_base)
+                    except Exception as e:
+                        logger.warning("Failed to bridge layout AI spline into %s/ai: %s", track_base, e)
+                elif os.path.isdir(src_root_ai) and _has_spline_in_dir(src) and not _has_spline_in_dir(dst_layout_dir):
+                    # Root -> Layout: copy shared root ai/ into dst/<layout>/ai/
+                    try:
+                        os.makedirs(dst_layout_ai, exist_ok=True)
+                        os.makedirs(dst_root_ai, exist_ok=True)
                         shutil.copytree(src_root_ai, dst_layout_ai, dirs_exist_ok=True)
+                        shutil.copytree(src_root_ai, dst_root_ai, dirs_exist_ok=True)
                         logger.info("Copied root AI spline into layout dir: %s/%s/ai", track_base, track_layout)
                     except Exception as e:
                         logger.warning("Failed to bridge root AI spline into %s/%s/ai: %s", track_base, track_layout, e)
@@ -1628,7 +1733,7 @@ class ACServerManager:
         else:
             base_track = track
 
-        config_track = track_layout or DEFAULT_TRACK_LAYOUTS.get(track, "")
+        config_track = DEFAULT_TRACK_LAYOUTS.get(track, "") if track_layout is None else track_layout
 
         # AssettoServer traffic/AI requires Practice open; zero practice_time uses positive fallback + INFINITE=1
         ai_mode_norm = (ai_mode or "race").lower()

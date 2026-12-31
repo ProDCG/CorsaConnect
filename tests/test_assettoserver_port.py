@@ -752,12 +752,87 @@ class TestTrackAiSupport(unittest.TestCase):
             self.assertIn("EnableAi: true", bcn_extra)
             self.assertEqual(manager._servers["grp-bcn"].track_layout, "gp")
 
-            # Verify _sync_server_content bridges root ai/ into layout/ai/
+            # Verify Layout -> Root AI bridge (both gp/ai and root ai/ have active layout spline)
+            bcn_srv = work_dir / "grp-bcn"
+            self.assertEqual(
+                (bcn_srv / "content" / "tracks" / "ks_barcelona" / "gp" / "ai" / "fast_lane.ai").read_bytes(),
+                b"bcn-gp-ai",
+            )
+            self.assertEqual(
+                (bcn_srv / "content" / "tracks" / "ks_barcelona" / "ai" / "fast_lane.ai").read_bytes(),
+                b"bcn-gp-ai",
+            )
+
+            # Verify switching layout refreshes dst/ai and clears stale *.aic1 cache
+            (tracks / "ks_barcelona" / "moto" / "ai").mkdir(parents=True)
+            (tracks / "ks_barcelona" / "moto" / "ai" / "fast_lane.ai").write_bytes(b"bcn-moto-ai")
+            (bcn_srv / "cache").mkdir(parents=True, exist_ok=True)
+            stale_cache = bcn_srv / "cache" / "OLD123.aic1"
+            stale_cache.write_bytes(b"stale")
+            manager._sync_server_content(
+                str(bcn_srv), ["valid_car"], "ks_barcelona", enable_csp=False, patch_surfaces=False, track_layout="moto"
+            )
+            self.assertEqual(
+                (bcn_srv / "content" / "tracks" / "ks_barcelona" / "ai" / "fast_lane.ai").read_bytes(),
+                b"bcn-moto-ai",
+            )
+            self.assertFalse(stale_cache.exists())
+
+            # Verify self-healing sync repairs missing .kn5 while skipping client-only ui/ and skins/
+            (tracks / "ks_shared" / "ui" / "preview.png").write_bytes(b"ui-img")
+            (tracks / "ks_shared" / "skins").mkdir(parents=True, exist_ok=True)
+            (tracks / "ks_shared" / "skins" / "s1.png").write_bytes(b"skin-img")
+            (tracks / "ks_shared" / "ks_shared.kn5").write_bytes(b"kn5-data")
             shared_srv = work_dir / "grp-shared"
+            (shared_srv / "content" / "tracks" / "ks_shared").mkdir(parents=True, exist_ok=True)
             manager._sync_server_content(
                 str(shared_srv), ["valid_car"], "ks_shared", enable_csp=False, patch_surfaces=False, track_layout="gp"
             )
             self.assertTrue((shared_srv / "content" / "tracks" / "ks_shared" / "gp" / "ai" / "fast_lane.ai").is_file())
+            self.assertTrue((shared_srv / "content" / "tracks" / "ks_shared" / "ks_shared.kn5").is_file())
+            self.assertFalse((shared_srv / "content" / "tracks" / "ks_shared" / "ui").exists())
+            self.assertFalse((shared_srv / "content" / "tracks" / "ks_shared" / "skins").exists())
+
+            # Verify custom .aip spline filename recognition in root ai/
+            (tracks / "srp_custom" / "ai").mkdir(parents=True)
+            (tracks / "srp_custom" / "ai" / "traffic_custom.aip").write_bytes(b"zip-aip")
+            (tracks / "srp_custom" / "shibaura" / "data").mkdir(parents=True)
+            (tracks / "srp_custom" / "ui" / "shibaura").mkdir(parents=True)
+            (tracks / "srp_custom" / "ui" / "shibaura" / "ui_track.json").write_text('{"name": "Shibaura"}', encoding="utf-8")
+            self.assertTrue(check_track_ai_support(str(ac_root), "srp_custom", "shibaura")["has_ai_spline"])
+
+            # Verify _extract_startup_error_reason pulls exact AssettoServer message
+            srp_crash = (
+                "at AssettoServer.Program.RunServerAsync(...)\n\n"
+                "\ufffd\ufffd\ufffd\ufffd\n"
+                "Mismatched AI spline, AI spline is for track shutoko_revival_project_094_ptb1\n"
+                "\ufffd\ufffd\ufffd\ufffd\n"
+                "AssettoServer has failed to start.\n"
+            )
+            self.assertEqual(
+                ACServerManager._extract_startup_error_reason(srp_crash),
+                "Mismatched AI spline, AI spline is for track shutoko_revival_project_094_ptb1",
+            )
+
+            # Verify single-layout track explicitly writes empty CONFIG_TRACK=
+            cfg_empty = manager._write_server_cfg(
+                config_dir=str(shared_srv),
+                name="Laguna",
+                track="ks_barcelona",
+                cars=["valid_car"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=10,
+                weather="15",
+                track_layout="",
+                write_to_disk=False,
+            )
+            assert cfg_empty is not None
+            self.assertIn("CONFIG_TRACK=\n", cfg_empty)
 
 
 class TestUDPPluginBridge(unittest.TestCase):
@@ -1698,6 +1773,8 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         "ac.OnlineEvent",
                         "CORNER CUT! SCORE RESET",
                         "wheelsOutside",
+                        "pcall(drawHudContents,",
+                        "ui.endTransparentWindow()",
                         f"SHOW_LEADERBOARD = {'true' if show_lb else 'false'}",
                         f"PENALTIES_ENABLED = {'true' if penalties_on else 'false'}",
                         f'HUD_STYLE = "{style}"',
@@ -1720,6 +1797,53 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                         self.assertEqual(proc.returncode, 0, msg=f"style={style} lb={show_lb} pen={penalties_on}: {proc.stderr}")
 
         self.assertEqual(len(distinct_mults), 3)
+
+    def test_overtake_script_route_order_and_matching(self) -> None:
+        import re
+
+        server_py = (Path(__file__).resolve().parent.parent / "apps" / "orchestrator" / "routers" / "server.py").read_text(encoding="utf-8")
+        routes = re.findall(r'@router\.get\("(/scripts/overtake[^"]*)"\)', server_py)
+        self.assertEqual(
+            routes,
+            [
+                "/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua",
+                "/scripts/overtake_{style}_lb{lb:int}.lua",
+                "/scripts/overtake.lua",
+            ],
+        )
+
+        # Simulate Starlette path matching order with :int converters
+        def _compile_starlette(tpl: str) -> re.Pattern[str]:
+            pat = re.escape(tpl)
+            pat = re.sub(r"\\\{(\w+):int\\\}", r"(?P<\1>[0-9]+)", pat)
+            pat = re.sub(r"\\\{(\w+)\\\}", r"(?P<\1>[^/]+)", pat)
+            return re.compile(f"^{pat}$")
+
+        compiled = [(tpl, _compile_starlette(tpl)) for tpl in routes]
+
+        def _match(path: str) -> tuple[str, dict[str, str]]:
+            for tpl, rx in compiled:
+                m = rx.match(path)
+                if m:
+                    return tpl, m.groupdict()
+            raise AssertionError(f"No route matched {path}")
+
+        self.assertEqual(
+            _match("/scripts/overtake_nohesi_lb1_p0.lua"),
+            ("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua", {"style": "nohesi", "lb": "1", "pen": "0"}),
+        )
+        self.assertEqual(
+            _match("/scripts/overtake_ridge_lb0_p1.lua"),
+            ("/scripts/overtake_{style}_lb{lb:int}_p{pen:int}.lua", {"style": "ridge", "lb": "0", "pen": "1"}),
+        )
+        self.assertEqual(
+            _match("/scripts/overtake_midnight_lb1.lua"),
+            ("/scripts/overtake_{style}_lb{lb:int}.lua", {"style": "midnight", "lb": "1"}),
+        )
+        self.assertEqual(
+            _match("/scripts/overtake.lua"),
+            ("/scripts/overtake.lua", {}),
+        )
 
     def test_render_csp_extra_options(self) -> None:
         self.assertEqual(ACServerManager._render_csp_extra_options(), "")

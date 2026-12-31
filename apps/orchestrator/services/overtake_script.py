@@ -122,6 +122,7 @@ local peakDecayTimer = 0.0
 local cutTimer = 0.0
 local carStates = {}
 local popups = {}
+local drawErrLogged = false
 
 -- Live multiplayer leaderboard sync via CSP ac.OnlineEvent
 local lbPeers = {}
@@ -357,7 +358,11 @@ end
 
 local function drawHeatIcon(cx, cy, col)
     -- Compact 4-way spark emblem above the left heat meter bars
-    ui.drawCircleFilled(vec2(cx, cy), 3.0, col)
+    if ui.drawCircleFilled then
+        ui.drawCircleFilled(vec2(cx, cy), 3.0, col)
+    else
+        ui.drawRectFilled(vec2(cx - 2.5, cy - 2.5), vec2(cx + 2.5, cy + 2.5), col, 2)
+    end
     ui.drawRectFilled(vec2(cx - 1.0, cy - 6.5), vec2(cx + 1.0, cy - 3.8), col, 1)
     ui.drawRectFilled(vec2(cx - 1.0, cy + 3.8), vec2(cx + 1.0, cy + 6.5), col, 1)
     ui.drawRectFilled(vec2(cx - 6.5, cy - 1.0), vec2(cx - 3.8, cy + 1.0), col, 1)
@@ -366,8 +371,13 @@ end
 
 local function drawHeartIcon(cx, cy, col)
     -- Compact heart emblem above the right combo-life bars
-    ui.drawCircleFilled(vec2(cx - 2.6, cy - 1.5), 2.8, col)
-    ui.drawCircleFilled(vec2(cx + 2.6, cy - 1.5), 2.8, col)
+    if ui.drawCircleFilled then
+        ui.drawCircleFilled(vec2(cx - 2.6, cy - 1.5), 2.8, col)
+        ui.drawCircleFilled(vec2(cx + 2.6, cy - 1.5), 2.8, col)
+    else
+        ui.drawRectFilled(vec2(cx - 5.0, cy - 4.0), vec2(cx - 0.3, cy + 0.5), col, 2)
+        ui.drawRectFilled(vec2(cx + 0.3, cy - 4.0), vec2(cx + 5.0, cy + 0.5), col, 2)
+    end
     if ui.drawTriangleFilled then
         ui.drawTriangleFilled(vec2(cx - 5.1, cy - 0.2), vec2(cx + 5.1, cy - 0.2), vec2(cx, cy + 5.2), col)
     else
@@ -736,45 +746,7 @@ local function buildLeaderboardRows(sim, player)
     return top
 end
 
-local function drawUIInner()
-    if not ac or not ac.getSim or not ac.getCar or not ui then
-        return
-    end
-    local sim = ac.getSim()
-    local player = ac.getCar(0)
-    if not sim or not player then
-        return
-    end
-    if sim.isReplayActive or sim.isInMainMenu then
-        return
-    end
-
-    local screenW = nil
-    if ac.getUI then
-        local okUI, uiState = pcall(ac.getUI)
-        if okUI and uiState and uiState.windowSize and uiState.windowSize.x and uiState.windowSize.x > 0 then
-            screenW = uiState.windowSize.x
-        end
-    end
-    if not screenW and sim.windowWidth and sim.windowWidth > 0 then
-        screenW = sim.windowWidth
-    end
-    if not screenW then
-        screenW = 1920
-    end
-
-    local cardW = 440
-    local cardH = 126
-    local cardY = 0
-    local winW = SHOW_LEADERBOARD and 716 or 440
-    local winH = 272
-    -- Keep main score card centered over the steering wheel / horizon regardless of leaderboard toggle
-    local winX = math.floor((screenW - cardW) * 0.5)
-    winX = math.max(8, math.min(winX, math.max(8, screenW - winW - 8)))
-    local winY = 20
-
-    ui.beginTransparentWindow("corsaConnectOvertakeHUD", vec2(winX, winY), vec2(winW, winH), true)
-
+local function drawHudContents(sim, player, cardW, cardH, cardY)
     local speed = math.floor((player.speedKmh or 0.0) + 0.5)
     local cCol = comboColor(combo)
     local cardX1, cardY1 = 0, cardY
@@ -1002,7 +974,11 @@ local function drawUIInner()
 
                 -- Monogram avatar badge
                 local avCol = avatarColor(entry.carIdx)
-                ui.drawCircleFilled(vec2(lbX1 + 43, ry1 + 11.5), 7.5, avCol)
+                if ui.drawCircleFilled then
+                    ui.drawCircleFilled(vec2(lbX1 + 43, ry1 + 11.5), 7.5, avCol)
+                else
+                    ui.drawRectFilled(vec2(lbX1 + 35.5, ry1 + 4), vec2(lbX1 + 50.5, ry1 + 19), avCol, 7)
+                end
                 local initial = string.upper(string.sub(entry.name, 1, 1))
                 drawCenteredTextW(initial, 9.5, lbX1 + 43, ry1 + 4.5, rgbm(0.04, 0.04, 0.06, 1.0), "Black")
 
@@ -1015,8 +991,54 @@ local function drawUIInner()
             end
         end
     end
+end
 
+local function drawUIInner()
+    if not ac or not ac.getSim or not ac.getCar or not ui then
+        return
+    end
+    local sim = ac.getSim()
+    local player = ac.getCar(0)
+    if not sim or not player then
+        return
+    end
+    if sim.isReplayActive or sim.isInMainMenu then
+        return
+    end
+
+    local screenW = nil
+    if ac.getUI then
+        local okUI, uiState = pcall(ac.getUI)
+        if okUI and uiState and uiState.windowSize and uiState.windowSize.x and uiState.windowSize.x > 0 then
+            screenW = uiState.windowSize.x
+        end
+    end
+    if not screenW and sim.windowWidth and sim.windowWidth > 0 then
+        screenW = sim.windowWidth
+    end
+    if not screenW then
+        screenW = 1920
+    end
+
+    local cardW = 440
+    local cardH = 126
+    local cardY = 0
+    local winW = SHOW_LEADERBOARD and 716 or 440
+    local winH = 272
+    -- Keep main score card centered over the steering wheel / horizon regardless of leaderboard toggle
+    local winX = math.floor((screenW - cardW) * 0.5)
+    winX = math.max(8, math.min(winX, math.max(8, screenW - winW - 8)))
+    local winY = 20
+
+    ui.beginTransparentWindow("corsaConnectOvertakeHUD", vec2(winX, winY), vec2(winW, winH), true)
+    local okDraw, errDraw = pcall(drawHudContents, sim, player, cardW, cardH, cardY)
     ui.endTransparentWindow()
+    if not okDraw and not drawErrLogged then
+        drawErrLogged = true
+        if ac and ac.log then
+            pcall(ac.log, "CorsaConnect Overtake HUD error: " .. tostring(errDraw))
+        end
+    end
 end
 
 function script.update(dt)
