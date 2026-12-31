@@ -12,7 +12,7 @@ import os
 import threading
 import time
 
-from apps.orchestrator.services.leaderboard_db import LeaderboardDB
+from apps.orchestrator.services.leaderboard_db import LeaderboardDB, is_unregistered_rig_driver
 from shared.constants import DEFAULT_CAR_POOL
 from shared.models import (
     Branding,
@@ -596,6 +596,8 @@ class AppState:
         return self._leaderboard_db.get_all()
 
     def add_leaderboard_entry(self, entry: LeaderboardEntry) -> None:
+        if is_unregistered_rig_driver(entry.driver_name, entry.rig_id):
+            return
         self._leaderboard_db.insert(entry)
 
     # ------------------------------------------------------------------
@@ -719,6 +721,8 @@ class AppState:
         lap was newly inserted (not already submitted by another telemetry source)
         and `prev_best_ms` is the prior track record before insertion.
         """
+        if is_unregistered_rig_driver(entry.driver_name, entry.rig_id):
+            return False, None
         with self._lock:
             if self._leaderboard_db.has_recent_duplicate(
                 entry.rig_id,

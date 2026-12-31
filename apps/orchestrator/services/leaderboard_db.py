@@ -6,12 +6,33 @@ Uses Python's built-in sqlite3 — no additional dependencies required.
 
 from __future__ import annotations
 
+import logging
+import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
 from shared.models import LeaderboardEntry
+
+logger = logging.getLogger("ridge.leaderboard_db")
+
+_UNREGISTERED_RIG_NAME_RE = re.compile(r"^(?:sr|rig|sim)[\s\-_]*\d+$", re.IGNORECASE)
+_UNREGISTERED_PLACEHOLDER_NAMES = {"unassigned", "unknown", "none", "n/a", "driver", "player"}
+
+
+def is_unregistered_rig_driver(driver_name: str | None, rig_id: str | None = None) -> bool:
+    """Return True when a lap/score belongs to an unnamed or bare rig ID (e.g. SR1-SR6)."""
+    clean_name = str(driver_name or "").strip()
+    if not clean_name:
+        return True
+    low = clean_name.lower()
+    if low in _UNREGISTERED_PLACEHOLDER_NAMES:
+        return True
+    clean_rig = str(rig_id or "").strip()
+    if clean_rig and low == clean_rig.lower():
+        return True
+    return bool(_UNREGISTERED_RIG_NAME_RE.match(clean_name))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS laps (
@@ -143,8 +164,55 @@ class LeaderboardDB:
                     conn.execute(f"ALTER TABLE laps ADD COLUMN {col} {col_type}")
                 except sqlite3.OperationalError:
                     pass
+            self._purge_unregistered_conn(conn)
             conn.commit()
             conn.close()
+
+    @staticmethod
+    def _purge_unregistered_conn(conn: sqlite3.Connection) -> dict[str, int]:
+        """Remove rows from unnamed or bare rig IDs (SR1-SR6) on an open connection."""
+        removed = {"laps": 0, "session_best": 0, "overtake_scores": 0}
+
+        lap_rows = conn.execute("SELECT id, rig_id, driver_name FROM laps").fetchall()
+        bad_lap_ids = [(r[0],) for r in lap_rows if is_unregistered_rig_driver(r[2], r[1])]
+        if bad_lap_ids:
+            conn.executemany("DELETE FROM laps WHERE id = ?", bad_lap_ids)
+            removed["laps"] = len(bad_lap_ids)
+
+        sb_rows = conn.execute("SELECT rig_id, session_id, driver_name FROM session_best").fetchall()
+        bad_sb_keys = [(r[0], r[1]) for r in sb_rows if is_unregistered_rig_driver(r[2], r[0])]
+        if bad_sb_keys:
+            conn.executemany(
+                "DELETE FROM session_best WHERE rig_id = ? AND session_id = ?",
+                bad_sb_keys,
+            )
+            removed["session_best"] = len(bad_sb_keys)
+
+        ot_rows = conn.execute("SELECT id, rig_id, driver_name FROM overtake_scores").fetchall()
+        bad_ot_ids = [(r[0],) for r in ot_rows if is_unregistered_rig_driver(r[2], r[1])]
+        if bad_ot_ids:
+            conn.executemany("DELETE FROM overtake_scores WHERE id = ?", bad_ot_ids)
+            removed["overtake_scores"] = len(bad_ot_ids)
+
+        if any(removed.values()):
+            logger.info(
+                "Purged unregistered rig leaderboard records: laps=%d, session_best=%d, overtake_scores=%d",
+                removed["laps"],
+                removed["session_best"],
+                removed["overtake_scores"],
+            )
+        return removed
+
+    def purge_unregistered_rig_records(self) -> dict[str, int]:
+        """Delete any stored laps or scores belonging to unnamed or bare rig IDs."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                removed = self._purge_unregistered_conn(conn)
+                conn.commit()
+                return removed
+            finally:
+                conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path)
@@ -152,7 +220,9 @@ class LeaderboardDB:
         return conn
 
     def insert(self, entry: LeaderboardEntry) -> None:
-        """Insert a new lap record."""
+        """Insert a new lap record (ignores unnamed / bare rig IDs like SR1-SR6)."""
+        if is_unregistered_rig_driver(entry.driver_name, entry.rig_id):
+            return
         source_lap_id = entry.source_lap_id
         if not source_lap_id:
             sid_clean = (entry.session_id or "nosess")[:24]
@@ -219,7 +289,7 @@ class LeaderboardDB:
 
     def upsert_session_best(self, entry: LeaderboardEntry) -> None:
         """Insert or update the session best for this rig/driver."""
-        if not entry.session_id:
+        if not entry.session_id or is_unregistered_rig_driver(entry.driver_name, entry.rig_id):
             return
         with self._lock:
             conn = self._connect()
@@ -594,6 +664,8 @@ class LeaderboardDB:
         clean_sid = str(session_id or "").strip()
         clean_score = max(0, int(score or 0))
         if not clean_rig or not clean_sid or clean_score <= 0:
+            return
+        if is_unregistered_rig_driver(driver_name, clean_rig):
             return
         ts = float(timestamp if timestamp is not None else time.time())
         clean_combo = max(1.0, float(best_combo or 1.0))

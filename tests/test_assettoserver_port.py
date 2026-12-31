@@ -4542,6 +4542,103 @@ class TestSessionModesAndMapCategories(unittest.TestCase):
             finally:
                 server_router._manager = prev_mgr
 
+    def test_unregistered_rig_laps_and_overtakes_blocked_and_purged(self) -> None:
+        import sqlite3
+        import sys
+        import time
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.leaderboard_db import LeaderboardDB, is_unregistered_rig_driver
+            from apps.orchestrator.state import AppState
+            from shared.models import LeaderboardEntry
+
+            # Helper classification checks
+            for bad in (None, "", "   ", "SR1", "SR2", "SR3", "SR4", "SR5", "SR6", "sr-3", "RIG-01", "Unassigned", "Driver"):
+                self.assertTrue(is_unregistered_rig_driver(bad, "SR1"), msg=f"Expected blocked: {bad!r}")
+            self.assertTrue(is_unregistered_rig_driver("CustomRigA", "CustomRigA"))
+            for good in ("Alex", "Mason (Guest)", "Guest", "DeltaSR4", "Rig SR6"):
+                self.assertFalse(is_unregistered_rig_driver(good, "SR1"), msg=f"Expected allowed: {good!r}")
+
+            state = AppState(data_dir=tmpdir)
+            db = state.leaderboard_db
+            now = time.time()
+
+            # Unregistered laps & overtake scores are NOT persisted or cached
+            for rig_id, dname in (("SR1", None), ("SR2", ""), ("SR3", "SR3"), ("SR4", "sr4"), ("SR5", "Unassigned")):
+                rec, prev = state.record_lap_atomic(
+                    LeaderboardEntry(
+                        rig_id=rig_id,
+                        driver_name=dname,
+                        car="bmw_m4",
+                        track="monza",
+                        lap=2,
+                        lap_time_ms=101_000,
+                        session_id="s-unreg",
+                        timestamp=now,
+                    )
+                )
+                self.assertFalse(rec)
+                self.assertIsNone(prev)
+                db.upsert_overtake_score(
+                    rig_id, "ot-unreg", 55_000, driver_name=dname, car="bmw_m4", track="srp", timestamp=now
+                )
+
+            # Registered driver IS persisted
+            rec_ok, _ = state.record_lap_atomic(
+                LeaderboardEntry(
+                    rig_id="SR1",
+                    driver_name="Alex",
+                    car="bmw_m4",
+                    track="monza",
+                    lap=2,
+                    lap_time_ms=99_500,
+                    session_id="s-reg",
+                    timestamp=now,
+                )
+            )
+            self.assertTrue(rec_ok)
+            db.upsert_overtake_score(
+                "SR1", "ot-reg", 88_000, driver_name="Alex", car="bmw_m4", track="srp", timestamp=now
+            )
+
+            self.assertEqual(len(state._leaderboard), 1)
+            self.assertEqual([e.driver_name for e in db.get_session_best_all()], ["Alex"])
+            self.assertEqual([r["driver_name"] for r in db.get_overtake_all_time()], ["Alex"])
+
+            # Seed stale SR1-SR6 / NULL rows directly into SQLite and confirm auto-purge on startup
+            db_path = os.path.join(tmpdir, "leaderboard.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """INSERT INTO laps (rig_id, driver_name, car, track, lap, lap_time_ms, session_id, timestamp, is_valid)
+                   VALUES ('SR4', 'SR4', 'car', 'monza', 1, 120000, 'old-s', ?, 1),
+                          ('SR6', NULL, 'car', 'monza', 1, 121000, 'old-s', ?, 1)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO session_best (rig_id, driver_name, car, track, lap, lap_time_ms, session_id, timestamp)
+                   VALUES ('SR4', 'SR4', 'car', 'monza', 1, 120000, 'old-s', ?),
+                          ('SR6', NULL, 'car', 'monza', 1, 121000, 'old-s', ?)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO overtake_scores (rig_id, driver_name, car, track, session_id, score, timestamp)
+                   VALUES ('SR2', 'SR2', 'car', 'srp', 'old-ot', 42000, ?),
+                          ('SR5', '', 'car', 'srp', 'old-ot', 31000, ?)""",
+                (now, now),
+            )
+            conn.commit()
+            conn.close()
+
+            reopened = LeaderboardDB(db_path)
+            self.assertEqual([e.driver_name for e in reopened.get_raw_laps()], ["Alex"])
+            self.assertEqual([e.driver_name for e in reopened.get_session_best_all()], ["Alex"])
+            self.assertEqual([r["driver_name"] for r in reopened.get_overtake_all_time()], ["Alex"])
+
 
 if __name__ == "__main__":
     unittest.main()
