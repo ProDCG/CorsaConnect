@@ -67,6 +67,49 @@ const AI_STEPS = [
     { value: 100, label: 'Pro' },
 ]
 
+const NO_HESI_TRAFFIC_PRESETS = [
+    {
+        id: 'light',
+        label: 'Light',
+        subtitle: '6/p · 12 pool',
+        density: 6,
+        pool: 12,
+        maxSpeed: 95,
+        aggression: 0.25,
+        activeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45 shadow-lg shadow-emerald-500/10',
+    },
+    {
+        id: 'medium',
+        label: 'Medium',
+        subtitle: '10/p · 20 pool',
+        density: 10,
+        pool: 20,
+        maxSpeed: 110,
+        aggression: 0.50,
+        activeClass: 'bg-sky-500/20 text-sky-300 border-sky-500/45 shadow-lg shadow-sky-500/10',
+    },
+    {
+        id: 'heavy',
+        label: 'Heavy',
+        subtitle: '16/p · 30 pool',
+        density: 16,
+        pool: 30,
+        maxSpeed: 120,
+        aggression: 0.75,
+        activeClass: 'bg-amber-500/20 text-amber-300 border-amber-500/45 shadow-lg shadow-amber-500/10',
+    },
+    {
+        id: 'dense',
+        label: 'Dense',
+        subtitle: '24/p · 40 pool',
+        density: 24,
+        pool: 40,
+        maxSpeed: 125,
+        aggression: 0.95,
+        activeClass: 'bg-ridge-brand/25 text-ridge-brand border-ridge-brand/60 shadow-lg shadow-ridge-brand/10',
+    },
+] as const
+
 interface ServerInfo {
     group_id: string
     group_name: string
@@ -1981,12 +2024,59 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 </div>
                                                 {aiOverlay}
                                             </div>
-                                        ) : (
+                                        ) : (() => {
+                                            const effDensity = selectedGroup.traffic_density ?? 10
+                                            const effSpeed = selectedGroup.traffic_max_speed_kph ?? 100
+                                            const effAggr = Math.round((selectedGroup.traffic_aggression ?? 0.5) * 100)
+                                            const matchedTrafficPreset = NO_HESI_TRAFFIC_PRESETS.find(
+                                                p =>
+                                                    p.density === effDensity &&
+                                                    p.pool === selectedGroup.ai_count &&
+                                                    p.maxSpeed === effSpeed &&
+                                                    Math.round(p.aggression * 100) === effAggr
+                                            )
+                                            return (
                                             <div className={`relative rounded-xl ${aiUnavailable ? 'min-h-[116px]' : ''}`}>
                                                 <div
                                                     aria-disabled={aiUnavailable}
                                                     className={`space-y-3 bg-white/[0.02] border border-white/10 rounded-xl p-3 transition-all ${aiUnavailable ? 'blur-[3px] opacity-35 pointer-events-none select-none' : ''}`}
                                                 >
+                                                    <div className="space-y-1.5">
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <label className="text-[9px] uppercase font-black text-white/50 tracking-widest">No Hesi Traffic Preset</label>
+                                                            {!matchedTrafficPreset && (
+                                                                <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-[8px] font-black uppercase tracking-wider text-white/45">
+                                                                    Custom
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                                            {NO_HESI_TRAFFIC_PRESETS.map(preset => {
+                                                                const isPresetActive = matchedTrafficPreset?.id === preset.id
+                                                                return (
+                                                                    <button
+                                                                        key={preset.id}
+                                                                        type="button"
+                                                                        disabled={aiUnavailable}
+                                                                        onClick={() => updateGroup(selectedGroup.id, {
+                                                                            traffic_density: preset.density,
+                                                                            ai_count: preset.pool,
+                                                                            traffic_max_speed_kph: preset.maxSpeed,
+                                                                            traffic_aggression: preset.aggression,
+                                                                        })}
+                                                                        className={`flex flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition-all ${isPresetActive
+                                                                            ? preset.activeClass
+                                                                            : 'bg-white/5 border-white/10 text-white/60 hover:text-white/90 hover:border-white/20'
+                                                                            }`}
+                                                                    >
+                                                                        <span className="text-[10px] font-black uppercase tracking-wider">{preset.label}</span>
+                                                                        <span className="text-[9px] font-mono opacity-75">{preset.subtitle}</span>
+                                                                    </button>
+                                                                )
+                                                            })}
+                                                        </div>
+                                                    </div>
+
                                                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                                         <div>
                                                             <label className="text-[9px] uppercase font-black text-white/50 tracking-widest block mb-1">Traffic Density / Player</label>
@@ -2060,10 +2150,15 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                             2-Way Traffic: {selectedGroup.traffic_two_way ? 'ON' : 'OFF'}
                                                         </button>
                                                     </div>
+
+                                                    <p className="text-[10px] text-white/40">
+                                                        Large car pools automatically sample up to 12 random unique models per launch to keep SRP &amp; rig VRAM smooth.
+                                                    </p>
                                                 </div>
                                                 {aiOverlay}
                                             </div>
-                                        )}
+                                            )
+                                        })()}
 
                                         {selectedGroup.mode === 'multiplayer' && (
                                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5">

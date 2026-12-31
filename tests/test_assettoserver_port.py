@@ -2697,6 +2697,142 @@ class TestSlotAllocationAndRainFx(unittest.TestCase):
             self.assertTrue((dst_ai / "fast_lane.ai").is_file())
             self.assertFalse(stale_cache.exists())
 
+    def test_large_car_pool_samples_capped_unique_ai_models_and_slim_syncs(self) -> None:
+        from unittest.mock import patch
+
+        all_40_cars = [f"car_{i:02d}" for i in range(40)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state, manager, work_dir = self._make_start_env(root, all_40_cars)
+            state.settings.enable_csp = False
+
+            # Populate server-required + client-only files for every car
+            cars_root = root / "ac" / "content" / "cars"
+            for cid in all_40_cars:
+                cdir = cars_root / cid
+                (cdir / "data.acd").write_bytes(b"acd")
+                (cdir / "collider.kn5").write_bytes(b"collider")
+                (cdir / "ui").mkdir(parents=True, exist_ok=True)
+                (cdir / "ui" / "ui_car.json").write_text(f'{{"name": "{cid}"}}', encoding="utf-8")
+                (cdir / "skins" / "default").mkdir(parents=True, exist_ok=True)
+                (cdir / "skins" / "default" / "livery.dds").write_bytes(b"huge-skin")
+                (cdir / "sfx").mkdir(parents=True, exist_ok=True)
+                (cdir / "sfx" / "engine.bank").write_bytes(b"huge-audio")
+                (cdir / "body_lod0.kn5").write_bytes(b"huge-mesh")
+
+            group = MagicMock()
+            group.name = "SRPBright"
+            group.rig_ids = ["SR1"]
+            group.track_layout = None
+            group.ai_mode = "traffic"
+            group.traffic_density = 16
+            group.traffic_max_speed_kph = 120
+            group.traffic_aggression = 0.75
+            group.traffic_two_way = False
+            group.traffic_car_pool = []
+            group.overtake_enabled = False
+            group.weather_fx_enabled = False
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = True
+            group.qualy_enabled = False
+            group.race_enabled = False
+            group.allow_wrong_way = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.penalties_enabled = False
+            state.get_group.return_value = group
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 7070
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res = manager.start_server(
+                    group_id="grp-big",
+                    group_name="SRPBright",
+                    track="monza",
+                    cars=all_40_cars,
+                    ai_mode="traffic",
+                    ai_count=30,
+                    rig_cars={"SR1": "car_00"},
+                )
+
+            self.assertEqual(res["status"], "success")
+            server_dir = work_dir / "grp-big"
+            entry_text = (server_dir / "cfg" / "entry_list.ini").read_text(encoding="utf-8")
+            entries = self._parse_entry_list(entry_text)
+            ai_entries = [e for e in entries if e.get("AI") == "fixed"]
+            self.assertEqual(len(ai_entries), 30)
+            unique_ai_models = {e["MODEL"] for e in ai_entries}
+            self.assertEqual(len(unique_ai_models), ACServerManager.MAX_UNIQUE_AI_CAR_MODELS)
+
+            active_models = {e["MODEL"] for e in entries}
+            self.assertLessEqual(len(active_models), ACServerManager.MAX_UNIQUE_AI_CAR_MODELS + 1)
+
+            server_cfg = (server_dir / "cfg" / "server_cfg.ini").read_text(encoding="utf-8")
+            cars_line = next(line.split("=", 1)[1] for line in server_cfg.splitlines() if line.startswith("CARS="))
+            self.assertEqual(set(cars_line.split(";")), active_models)
+            self.assertEqual(set(res["validated_cars"]), active_models)  # type: ignore[arg-type]
+
+            synced_cars_root = server_dir / "content" / "cars"
+            synced_dirs = {p.name for p in synced_cars_root.iterdir() if p.is_dir()}
+            self.assertEqual(synced_dirs, active_models)
+            for cid in synced_dirs:
+                dst_c = synced_cars_root / cid
+                self.assertTrue((dst_c / "data.acd").is_file())
+                self.assertTrue((dst_c / "collider.kn5").is_file())
+                self.assertTrue((dst_c / "ui" / "ui_car.json").is_file())
+                self.assertFalse((dst_c / "skins").exists())
+                self.assertFalse((dst_c / "sfx").exists())
+                self.assertFalse((dst_c / "body_lod0.kn5").exists())
+
+            extra_cfg = (server_dir / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
+            self.assertIn("SplineHeightOffsetMeters: 0.0", extra_cfg)
+
+    def test_server_router_runs_start_and_stop_off_event_loop(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.orchestrator.routers import server as server_router
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            group = state.create_group(name="AsyncTest", mode="multiplayer")
+            router = server_router.create_router(state)
+            start_ep = router.routes["/start"]
+            stop_ep = router.routes["/stop/{group_id}"]
+            stop_all_ep = router.routes["/stop-all"]
+
+            calls: list[object] = []
+
+            async def _fake_to_thread(fn: object, *args: object, **kwargs: object) -> object:
+                calls.append(fn)
+                return fn(*args, **kwargs)  # type: ignore[operator]
+
+            req = server_router.StartServerRequest(group_id=group.id, track="monza", cars=["car_a"])
+            with patch.object(server_router.asyncio, "to_thread", side_effect=_fake_to_thread), patch.object(
+                server_router._manager, "start_server", return_value={"status": "success"}
+            ) as mock_start, patch.object(
+                server_router._manager, "stop_server", return_value={"status": "success"}
+            ) as mock_stop, patch.object(
+                server_router._manager, "stop_all", return_value=None
+            ) as mock_stop_all:
+                res_start = asyncio.run(start_ep(req))
+                res_stop = asyncio.run(stop_ep(group.id))
+                res_stop_all = asyncio.run(stop_all_ep())
+
+            self.assertEqual(res_start["status"], "success")
+            self.assertEqual(res_stop["status"], "success")
+            self.assertEqual(res_stop_all["status"], "success")
+            self.assertEqual(calls, [mock_start, mock_stop, mock_stop_all])
+
 
 if __name__ == "__main__":
     unittest.main()

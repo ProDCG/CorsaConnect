@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import shutil
 import subprocess
 import tarfile
@@ -273,6 +274,8 @@ class ACServerInstance:
 
 class ACServerManager:
     """Manages multiple AssettoServer / acServer.exe instances, one per group."""
+
+    MAX_UNIQUE_AI_CAR_MODELS: int = 12
 
     def __init__(self, state: AppState, ac_server_path: str = "") -> None:
         self.state = state
@@ -722,12 +725,54 @@ class ACServerManager:
             len(rig_ids), spare_human_slots, eff_ai_count, eff_ai_mode, total_slots,
         )
 
+        # Sample a capped number of unique AI/traffic car models so large presets (e.g. 178 cars)
+        # do not overload SRP/rig VRAM or AssettoServer startup hashing.
+        if eff_ai_mode == "traffic" and eff_ai_count > 0:
+            raw_traffic_candidates = validated_traffic_cars if validated_traffic_cars else validated_cars
+            sampled_traffic_cars = self._select_ai_car_pool(raw_traffic_candidates, eff_ai_count)
+            sampled_ai_cars = validated_cars
+        elif eff_ai_mode == "race" and eff_ai_count > 0:
+            sampled_traffic_cars = []
+            sampled_ai_cars = self._select_ai_car_pool(validated_cars, eff_ai_count)
+        else:
+            sampled_traffic_cars = []
+            sampled_ai_cars = []
+
         enable_csp = bool(getattr(self.state.settings, "enable_csp", False))
         # Use CSP path traversal hack only on legacy Kunos acServer.exe
         use_csp_track_hack = enable_csp and not is_assettoserver
 
+        # Render & write entry_list.ini BEFORE server_cfg.ini so CARS= and server content sync
+        # include only cars actually assigned to rig, AI, or spare slots.
+        entry_list_text, ai_car_ids = self._render_entry_list(
+            rig_ids,
+            all_cars_list,
+            eff_ai_count,
+            ai_difficulty,
+            total_slots,
+            is_assettoserver=is_assettoserver,
+            ai_mode=eff_ai_mode,
+            traffic_cars=sampled_traffic_cars or None,
+            ai_cars=sampled_ai_cars or validated_cars,
+            rig_cars=validated_rig_cars or None,
+        )
+        entry_path = os.path.join(config_dir, "cfg", "entry_list.ini")
+        os.makedirs(os.path.dirname(entry_path), exist_ok=True)
+        with open(entry_path, "w", encoding="utf-8") as f:
+            f.write(entry_list_text)
+        logger.info(
+            "Wrote entry_list.ini: %d rig slots + %d AI (%s)",
+            len(rig_ids), len(ai_car_ids), eff_ai_mode,
+        )
+
+        active_cars_list = self._extract_entry_list_models(entry_list_text) or all_cars_list[:1]
+        logger.info(
+            "Active cars for server (%d of %d validated): %s",
+            len(active_cars_list), len(all_cars_list), active_cars_list,
+        )
+
         self._write_server_cfg(
-            config_dir, group_name, track, all_cars_list, udp_port, tcp_port, http_port,
+            config_dir, group_name, track, active_cars_list, udp_port, tcp_port, http_port,
             race_laps, practice_time, qualy_time, total_slots, weather,
             sun_angle, time_mult, enable_csp=enable_csp, track_layout=effective_track_layout or "",
             practice_enabled=getattr(group, "practice_enabled", False) if group else False,
@@ -741,20 +786,6 @@ class ACServerManager:
             ai_mode=eff_ai_mode,
             is_assettoserver=is_assettoserver,
             ai_count=eff_ai_count,
-        )
-
-        ai_car_ids = self._write_entry_list(
-            config_dir,
-            rig_ids,
-            all_cars_list,
-            eff_ai_count,
-            ai_difficulty,
-            total_slots,
-            is_assettoserver=is_assettoserver,
-            ai_mode=eff_ai_mode,
-            traffic_cars=validated_traffic_cars or None,
-            ai_cars=validated_cars,
-            rig_cars=validated_rig_cars or None,
         )
 
         extra_cfg_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
@@ -834,7 +865,7 @@ class ACServerManager:
         # so CSP track placement and surfaces.ini patching are legacy Kunos acServer.exe only.
         self._sync_server_content(
             config_dir,
-            all_cars_list,
+            active_cars_list,
             track,
             enable_csp=use_csp_track_hack,
             patch_surfaces=use_csp_track_hack,
@@ -930,7 +961,7 @@ class ACServerManager:
                     for line in crash_log.splitlines():
                         ll = line.lower()
                         if ("error" in ll or "cannot" in ll or "could not" in ll or "not found" in ll) and "car" in ll:
-                            for car_id in all_cars_list:
+                            for car_id in active_cars_list:
                                 if car_id in line:
                                     problem_cars.append(car_id)
 
@@ -952,7 +983,7 @@ class ACServerManager:
                         "server_log": crash_log,
                         "problem_cars": problem_cars,
                         "rejected_cars": list(rejected_cars) if rejected_cars else [],
-                        "validated_cars": all_cars_list,
+                        "validated_cars": active_cars_list,
                     }
 
             backend_label = "assettoserver" if is_assettoserver else "acserver"
@@ -965,7 +996,7 @@ class ACServerManager:
                 config_dir=config_dir,
                 track=track,
                 track_layout=effective_track_layout or "",
-                cars=all_cars_list,
+                cars=active_cars_list,
                 max_clients=total_slots,
                 ai_count=eff_ai_count,
                 ai_difficulty=ai_difficulty,
@@ -1001,7 +1032,7 @@ class ACServerManager:
                 "ai_count": eff_ai_count,
                 "udp_plugin_port": udp_plugin_local_port,
                 "rejected_cars": list(rejected_cars) if rejected_cars else [],
-                "validated_cars": all_cars_list,
+                "validated_cars": active_cars_list,
             }
             if ai_warning:
                 result["ai_warning"] = ai_warning
@@ -1258,12 +1289,32 @@ class ACServerManager:
         )
 
         # Generate in-memory previews dynamically when configs haven't been created on disk yet
+        if not entry_list:
+            preview_cap = min(eff_ai_count, self.MAX_UNIQUE_AI_CAR_MODELS) if eff_ai_count > 0 else 0
+            preview_traffic_pool = (
+                traffic_pool[:preview_cap] if (traffic_pool and preview_cap > 0) else (traffic_pool or None)
+            )
+            preview_ai_pool = cars[:preview_cap] if (cars and preview_cap > 0) else cars
+            entry_list, _ = self._render_entry_list(
+                group.rig_ids,
+                all_preview_cars,
+                eff_ai_count,
+                group.ai_difficulty,
+                total_slots,
+                is_assettoserver=is_assettoserver,
+                ai_mode=ai_mode,
+                traffic_cars=preview_traffic_pool,
+                ai_cars=preview_ai_pool,
+            )
+
+        preview_active_cars = self._extract_entry_list_models(entry_list) or all_preview_cars[:1]
+
         if not server_cfg:
             server_cfg = self._write_server_cfg(
                 config_dir,
                 group.name,
                 group.track,
-                all_preview_cars,
+                preview_active_cars,
                 BASE_UDP_PORT,
                 BASE_TCP_PORT,
                 BASE_HTTP_PORT,
@@ -1311,19 +1362,6 @@ class ACServerManager:
                 enable_csp=enable_csp,
                 overtake_enabled=eff_overtake,
                 write_to_disk=False,
-            )
-
-        if not entry_list:
-            entry_list, _ = self._render_entry_list(
-                group.rig_ids,
-                all_preview_cars,
-                eff_ai_count,
-                group.ai_difficulty,
-                total_slots,
-                is_assettoserver=is_assettoserver,
-                ai_mode=ai_mode,
-                traffic_cars=traffic_pool or None,
-                ai_cars=cars,
             )
 
         if not csp_extra_options:
@@ -1452,6 +1490,67 @@ class ACServerManager:
             logger.info("Pruned stale AI spline file(s) from %s", dst_ai_dir)
         return removed
 
+    @staticmethod
+    def _select_ai_car_pool(
+        candidate_pool: list[str],
+        ai_count: int,
+        max_unique: int = MAX_UNIQUE_AI_CAR_MODELS,
+    ) -> list[str]:
+        """Deduplicate candidate cars and randomly sample up to min(ai_count, max_unique)."""
+        unique_pool = list(dict.fromkeys(c for c in candidate_pool if c))
+        if ai_count <= 0 or not unique_pool:
+            return []
+        cap = min(ai_count, max_unique)
+        if len(unique_pool) > cap:
+            return random.sample(unique_pool, cap)
+        return unique_pool
+
+    @staticmethod
+    def _extract_entry_list_models(entry_list_text: str) -> list[str]:
+        """Extract sorted unique car model IDs actually used in entry_list.ini."""
+        models: set[str] = set()
+        for line in entry_list_text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("MODEL="):
+                model = stripped.split("=", 1)[1].strip()
+                if model:
+                    models.add(model)
+        return sorted(models)
+
+    @classmethod
+    def _sync_car_dir(cls, src_car: str, dst_car: str) -> int:
+        """Sync only server-required car files (data.acd, data/, collider.kn5, ui/ui_car.json)."""
+        os.makedirs(dst_car, exist_ok=True)
+        updated = 0
+
+        data_acd = os.path.join(src_car, "data.acd")
+        if os.path.isfile(data_acd):
+            if cls._link_or_copy_file(data_acd, os.path.join(dst_car, "data.acd"), allow_hardlink=False):
+                updated += 1
+
+        collider = os.path.join(src_car, "collider.kn5")
+        if os.path.isfile(collider):
+            if cls._link_or_copy_file(collider, os.path.join(dst_car, "collider.kn5"), allow_hardlink=True):
+                updated += 1
+
+        ui_json = os.path.join(src_car, "ui", "ui_car.json")
+        if os.path.isfile(ui_json):
+            if cls._link_or_copy_file(ui_json, os.path.join(dst_car, "ui", "ui_car.json"), allow_hardlink=False):
+                updated += 1
+
+        src_data_dir = os.path.join(src_car, "data")
+        if os.path.isdir(src_data_dir):
+            for walk_root, _dirnames, filenames in os.walk(src_data_dir):
+                rel_root = os.path.relpath(walk_root, src_data_dir)
+                for fname in filenames:
+                    src_file = os.path.join(walk_root, fname)
+                    rel_file = os.path.join("data", fname) if rel_root == "." else os.path.join("data", rel_root, fname)
+                    dst_file = os.path.join(dst_car, rel_file)
+                    if cls._link_or_copy_file(src_file, dst_file, allow_hardlink=False):
+                        updated += 1
+
+        return updated
+
     def _sync_server_content(
         self,
         ac_server_dir: str,
@@ -1471,20 +1570,27 @@ class ACServerManager:
             logger.warning("Main AC content dir not found: %s", main_content)
             return
 
-        # --- Sync cars ---
+        # --- Sync cars (slim server-only files: data.acd, data/, collider.kn5, ui/ui_car.json) ---
+        synced_cars = 0
+        updated_files = 0
         for car_id in cars:
             src = os.path.join(main_content, "cars", car_id)
             dst = os.path.join(server_content, "cars", car_id)
             if not os.path.isdir(src):
                 logger.warning("Car '%s' not found in main AC content: %s", car_id, src)
                 continue
-            if os.path.isdir(dst):
-                continue  # Already synced
             try:
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-                logger.info("Synced car to server content: %s", car_id)
+                changed = self._sync_car_dir(src, dst)
+                if changed > 0:
+                    synced_cars += 1
+                    updated_files += changed
             except Exception as e:
                 logger.warning("Failed to sync car '%s': %s", car_id, e)
+        if synced_cars > 0:
+            logger.info(
+                "Synced %d/%d car(s) to server content (%d server-only files updated)",
+                synced_cars, len(cars), updated_files,
+            )
 
         # --- Sync track (self-healing walk, skipping client-only dirs, hardlinking .kn5) ---
         track_parts = track.split("/", 1)
@@ -1685,6 +1791,7 @@ class ACServerManager:
                 f"  CorneringSpeedFactor: {round(0.75 + 0.30 * aggr, 2)}",
                 f"  CorneringBrakeDistanceFactor: {round(2.8 - 1.2 * aggr, 2)}",
                 f"  CorneringBrakeForceFactor: {round(0.55 + 0.35 * aggr, 2)}",
+                "  SplineHeightOffsetMeters: 0.0",
                 f"  TwoWayTraffic: {'true' if traffic_two_way else 'false'}",
             ])
         else:
@@ -1707,6 +1814,7 @@ class ACServerManager:
                 f"  CorneringSpeedFactor: {round(0.65 + 0.70 * t, 2)}",
                 f"  CorneringBrakeDistanceFactor: {round(3.0 - 1.9 * t, 2)}",
                 f"  CorneringBrakeForceFactor: {round(0.55 + 0.45 * t, 2)}",
+                "  SplineHeightOffsetMeters: 0.0",
                 "  TwoWayTraffic: false",
             ])
 

@@ -6,6 +6,7 @@ with unique ports, track, car list, and entry list.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter
@@ -122,7 +123,8 @@ def create_router(state: AppState) -> APIRouter:
         if not group:
             return {"status": "error", "message": f"Group '{req.group_id}' not found"}
 
-        result = _manager.start_server(
+        result = await asyncio.to_thread(
+            _manager.start_server,
             group_id=req.group_id,
             group_name=group.name,
             track=req.track,
@@ -162,7 +164,7 @@ def create_router(state: AppState) -> APIRouter:
     async def stop_server(group_id: str) -> dict[str, str]:
         """Stop the AC server for a specific group."""
         assert _manager is not None
-        result = _manager.stop_server(group_id)
+        result = await asyncio.to_thread(_manager.stop_server, group_id)
         # Update global status
         servers = _manager.get_servers()
         any_running = any(s["status"] == "running" for s in servers)
@@ -173,7 +175,7 @@ def create_router(state: AppState) -> APIRouter:
     async def stop_all_servers() -> dict[str, str]:
         """Stop all running AC servers."""
         assert _manager is not None
-        _manager.stop_all()
+        await asyncio.to_thread(_manager.stop_all)
         state.server_status = "offline"
         return {"status": "success", "message": "All servers stopped"}
 
