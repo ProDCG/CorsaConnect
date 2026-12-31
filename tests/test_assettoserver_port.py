@@ -1850,6 +1850,9 @@ class TestOvertakeHudAndScript(unittest.TestCase):
         self.assertIn('REPORT_URL = "http://192.168.108.100:8000/api/leaderboard/overtake"', reported_lua)
         self.assertIn("isSpectatorName", reported_lua)
         self.assertIn('"spectator"', reported_lua)
+        self.assertIn("screenW - winW - 24", reported_lua)
+        self.assertIn("isAiOrTrafficCar", reported_lua)
+        self.assertIn("ac.getDriverTeam", reported_lua)
 
         default_lua = render_overtake_lua()
         self.assertIn('SESSION_ID = ""', default_lua)
@@ -1990,6 +1993,128 @@ print(string.format("OK peak=%d reset=%d/%d", peak.score, afterReset.score, afte
         proc = subprocess.run([lua_bin, "-"], input=full_lua, text=True, capture_output=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=f"Lua runtime failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn("OK peak=", proc.stdout)
+
+    def test_overtake_hud_right_side_and_excludes_traffic_bots(self) -> None:
+        import shutil
+        import subprocess
+        from apps.orchestrator.services.overtake_script import render_overtake_lua
+
+        lua_bin = shutil.which("lua")
+        if not lua_bin:
+            self.skipTest("lua interpreter not installed")
+
+        rendered = render_overtake_lua(
+            min_speed_kph=80,
+            show_leaderboard=True,
+            style="nohesi",
+            penalties_enabled=False,
+            session_id="feed1234",
+        )
+        script_src = r"""
+local logs = {}
+local drawn = {}
+local winPos = nil
+local winSize = nil
+
+local function strict_obj(tbl, label)
+    return setmetatable(tbl, {
+        __index = function(_, k)
+            error(label .. " has no member named '" .. tostring(k) .. "'")
+        end,
+    })
+end
+
+function vec2(x, y) return { x = x or 0, y = y or 0 } end
+function rgbm(r, g, b, mult) return { r = r or 0, g = g or 0, b = b or 0, mult = mult or 1 } end
+
+local roster = {
+    [0] = { name = "user1", team = "Ridge-Link", isAIControlled = false },
+    [1] = { name = "user2", team = "Ridge-Link", isAIControlled = false },
+    [2] = { name = "Aiden", team = "", isAIControlled = false },
+    [3] = { name = "traffic13", team = "", isAIControlled = false },
+    [4] = { name = "traffic26", team = "", isAIControlled = false },
+    [5] = { name = "Traffic Car 4", team = "Traffic", isAIControlled = false },
+    [6] = { name = "Civic Sedan", team = "Traffic", isAIControlled = false },
+    [7] = { name = "Spectator", team = "Spectator", isAIControlled = false },
+}
+local cars = {}
+for idx, r in pairs(roster) do
+    cars[idx] = strict_obj({
+        isConnected = true,
+        isActive = true,
+        isAIControlled = r.isAIControlled,
+        isInPit = false,
+        isInPitlane = false,
+        speedKmh = 140.0,
+        collidedWith = -1,
+        collisionDepth = 0.0,
+        wheelsOutside = 0,
+        position = { x = 0.0, y = 0.0, z = 0.0 },
+        look = { x = 0.0, y = 0.0, z = 1.0 },
+        aabbSize = { x = 1.85 },
+        driverName = r.name,
+    }, "car" .. tostring(idx))
+end
+local simObj = strict_obj({
+    carsCount = 8,
+    isInMainMenu = false,
+    isPaused = false,
+    isReplayActive = false,
+    currentSessionIndex = 0,
+    raceSessionType = 1,
+    windowWidth = 1920,
+}, "ac.StateSim")
+
+ac = {
+    getSim = function() return simObj end,
+    getCar = function(idx) return cars[idx] end,
+    getDriverName = function(idx) return roster[idx] and roster[idx].name or "" end,
+    getDriverTeam = function(idx) return roster[idx] and roster[idx].team or "" end,
+    getUI = function() return { windowSize = { x = 1920, y = 1080 } } end,
+    log = function(msg) table.insert(logs, tostring(msg)) end,
+    StructItem = {
+        key = function(k) return k end,
+        int32 = function() return "int32" end,
+        int16 = function() return "int16" end,
+    },
+    OnlineEvent = function() return function() end end,
+}
+ui = {
+    beginTransparentWindow = function(_, pos, size)
+        winPos = pos
+        winSize = size
+    end,
+    endTransparentWindow = function() end,
+    drawRectFilled = function() end,
+    drawRect = function() end,
+    drawCircleFilled = function() end,
+    drawTriangleFilled = function() end,
+    dwriteDrawText = function(text) table.insert(drawn, tostring(text)) end,
+    measureDWriteText = function() return vec2(60, 14) end,
+    pushDWriteFont = function() return true end,
+    popDWriteFont = function() end,
+}
+script = {}
+"""
+        runner = r"""
+script.drawUI()
+assert(#logs == 0, "Unexpected ac.log errors: " .. table.concat(logs, "; "))
+assert(winPos ~= nil and winSize ~= nil, "Window was not opened")
+assert(winPos.x == 1456, "Expected winX=1456, got " .. tostring(winPos.x))
+assert(winPos.y == 20, "Expected winY=20, got " .. tostring(winPos.y))
+assert(winSize.x == 440, "Expected winW=440, got " .. tostring(winSize.x))
+local joined = table.concat(drawn, " | ")
+for _, keep in ipairs({ "user1", "user2", "Aiden", "Server Leaderboard" }) do
+    assert(string.find(joined, keep, 1, true), "Missing expected text: " .. keep .. " in: " .. joined)
+end
+for _, drop in ipairs({ "traffic13", "traffic26", "Traffic Car", "Civic Sedan", "Spectator" }) do
+    assert(not string.find(joined, drop, 1, true), "Unexpected bot text found: " .. drop .. " in: " .. joined)
+end
+print(string.format("OK x=%d y=%d w=%d h=%d", winPos.x, winPos.y, winSize.x, winSize.y))
+"""
+        proc = subprocess.run([lua_bin, "-"], input=script_src + "\n" + rendered + "\n" + runner, text=True, capture_output=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"Lua runtime failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("OK x=1456 y=20 w=440", proc.stdout)
 
     def test_overtake_script_route_order_and_matching(self) -> None:
         import re
@@ -3402,10 +3527,14 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
                 bridge.handle_packet(_make_conn(0, "Alex"))
                 bridge.handle_packet(_make_conn(1, "Spectator"))
                 bridge.handle_packet(_make_conn(2, "Traffic Car 1"))
+                bridge.handle_packet(_make_conn(3, "traffic13"))
+                bridge.handle_packet(_make_conn(4, "traffic26"))
 
                 # Traffic car ahead then passed closely (lat=2.0m, fwd=-2.0m) at high speed (55 m/s = 198 km/h)
                 bridge.handle_packet(_pack_car_update(2, 2.0, 0.0, 20.0, 0.0, 0.0, 20.0, 4, 4200, 0.25))
                 bridge.handle_packet(_pack_car_update(1, 5.0, 0.0, 5.0, 0.0, 0.0, 30.0, 4, 5000, 0.20))
+                bridge.handle_packet(_pack_car_update(3, 12.0, 0.0, 12.0, 0.0, 0.0, 25.0, 4, 4000, 0.21))
+                bridge.handle_packet(_pack_car_update(4, 15.0, 0.0, 15.0, 0.0, 0.0, 25.0, 4, 4000, 0.22))
                 res = bridge.handle_packet(_pack_car_update(0, 0.0, 0.0, 22.0, 0.0, 0.0, 55.0, 5, 7100, 0.26))
                 assert res is not None
                 self.assertEqual(res["type"], "ACSP_CAR_UPDATE")
@@ -3413,7 +3542,7 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
                 self.assertEqual(res["rpm"], 7100)
                 self.assertAlmostEqual(float(res["speed_kph"]), 198.0, places=0)  # type: ignore[arg-type]
 
-                # Human positions exclude AI car 2 and Spectator car 1
+                # Human positions exclude AI car 2, traffic13/traffic26, and Spectator car 1
                 humans = bridge.get_human_positions()
                 self.assertEqual([h["driver_name"] for h in humans], ["Alex"])
                 self.assertEqual(humans[0]["world_pos"], [0.0, 0.0, 22.0])
@@ -3496,6 +3625,8 @@ class TestFreeplayCleanupLobbyAndDirector(unittest.TestCase):
 
                 spec_res = asyncio.run(post_ot({"driver_name": "Spectator", "score": 999_999}))
                 self.assertEqual(spec_res["status"], "ignored")
+                bot_res = asyncio.run(post_ot({"driver_name": "traffic13", "score": 999_999}))
+                self.assertEqual(bot_res["status"], "ignored")
 
                 asyncio.run(post_ot({"rig_id": "SR1", "driver_name": "Alex", "session_id": "nh-1", "score": 48_250, "best_score": 64_100, "combo": 8.4, "overtakes": 22, "near_misses": 14, "track": "shuto_revival_project_beta", "car": "bmw_m4"}))
                 asyncio.run(post_ot({"rig_id": "SR2", "driver_name": "Mason", "session_id": "nh-1", "score": 91_400, "best_score": 91_400, "combo": 11.2, "overtakes": 35, "near_misses": 19, "track": "shuto_revival_project_beta", "car": "porsche_911"}))
@@ -3568,17 +3699,30 @@ function rgbm(r, g, b, mult) return {{ r = r or 0, g = g or 0, b = b or 0, mult 
 local function strict(t, label)
     return setmetatable(t, {{ __index = function(_, k) error(label .. " missing " .. tostring(k)) end }})
 end
+local teams = {{
+    [0] = "Ridge-Link",
+    [1] = "Traffic",
+    [2] = "Ridge-Link",
+    [3] = "Ridge-Link",
+    [4] = "",
+    [5] = "",
+    [6] = "Traffic",
+}}
 local cars = {{
     [0] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 120, isInPit = false, racePosition = 1, position = {{ x = 0, y = 0, z = 0 }}, gear = 3, driverName = "{self_driver}" }}, "car0"),
     [1] = strict({{ isConnected = true, isAIControlled = true, speedKmh = 95, isInPit = false, racePosition = 2, position = {{ x = 5, y = 0, z = 5 }}, gear = 3, driverName = "Traffic Car 1" }}, "car1"),
     [2] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 210, isInPit = false, racePosition = 1, position = {{ x = 10, y = 0, z = 10 }}, gear = 5, driverName = "Mason" }}, "car2"),
     [3] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 195, isInPit = false, racePosition = 2, position = {{ x = 14, y = 0, z = 14 }}, gear = 4, driverName = "Alex" }}, "car3"),
+    [4] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 105, isInPit = false, racePosition = 3, position = {{ x = 18, y = 0, z = 18 }}, gear = 4, driverName = "traffic13" }}, "car4"),
+    [5] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 100, isInPit = false, racePosition = 4, position = {{ x = 22, y = 0, z = 22 }}, gear = 4, driverName = "traffic26" }}, "car5"),
+    [6] = strict({{ isConnected = true, isAIControlled = false, speedKmh = 90, isInPit = false, racePosition = 5, position = {{ x = 26, y = 0, z = 26 }}, gear = 3, driverName = "Civic Sedan" }}, "car6"),
 }}
 ac = {{
     CameraMode = {{ Track = 1, Drivable = 2, OnBoardFree = 3 }},
-    getSim = function() return strict({{ carsCount = 4, isInMainMenu = false }}, "sim") end,
+    getSim = function() return strict({{ carsCount = 7, isInMainMenu = false }}, "sim") end,
     getCar = function(i) return cars[i] end,
     getDriverName = function(i) return cars[i] and cars[i].driverName or "" end,
+    getDriverTeam = function(i) return teams[i] or "" end,
     getUI = function() return {{ windowSize = {{ x = 1920, y = 1080 }} }} end,
     focusCar = function(i) table.insert(focused, i) end,
     setCurrentCamera = function(m) table.insert(cams, m) end,
@@ -3613,11 +3757,13 @@ print("FOCUSED=" .. table.concat(fStr, ",") .. " CAMS=" .. tostring(#cams))
         out_rig = _run_case("Mason")
         self.assertEqual(out_rig, "FOCUSED= CAMS=0")
 
-        # Spectator focuses human cars (2 and 3) only, never AI traffic car 1
+        # Spectator focuses human cars (2 and 3) only, never AI/traffic cars 1, 4, 5, or 6
         out_spec = _run_case("Spectator")
-        self.assertIn("2", out_spec)
-        self.assertIn("3", out_spec)
-        self.assertNotIn("1", out_spec.split("CAMS=")[0])
+        focused_part = out_spec.split("CAMS=")[0]
+        self.assertIn("2", focused_part)
+        self.assertIn("3", focused_part)
+        for bot_idx in ("1", "4", "5", "6"):
+            self.assertNotIn(bot_idx, focused_part)
 
 
 if __name__ == "__main__":

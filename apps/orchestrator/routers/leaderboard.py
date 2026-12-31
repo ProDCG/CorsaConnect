@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 import uuid
 
@@ -12,6 +13,13 @@ from apps.orchestrator.state import AppState
 from shared.models import LeaderboardEntry
 
 router = APIRouter(tags=["leaderboard"])
+
+_BOT_OR_SPECTATOR_RE = re.compile(r"^(?:spectator|traffic|ai|bot)(?:$|[\s_\-\d])", re.IGNORECASE)
+
+
+def _is_excluded_driver(name: object) -> bool:
+    s = str(name or "").strip()
+    return bool(s) and bool(_BOT_OR_SPECTATOR_RE.match(s))
 
 
 def create_router(state: AppState) -> APIRouter:
@@ -159,8 +167,8 @@ def create_router(state: AppState) -> APIRouter:
     async def record_overtake_score(payload: dict[str, object]) -> dict[str, object]:
         """Ingest live No Hesi / overtake score updates from rigs or tests."""
         driver_name = str(payload.get("driver_name") or "").strip()
-        if driver_name.lower() == "spectator":
-            return {"status": "ignored", "reason": "spectator"}
+        if _is_excluded_driver(driver_name):
+            return {"status": "ignored", "reason": "bot_or_spectator"}
 
         rig_id = str(payload.get("rig_id") or "").strip()
         if not rig_id and driver_name:
@@ -262,7 +270,7 @@ def create_router(state: AppState) -> APIRouter:
         live_overtakes = state.get_all_live_overtakes()
 
         def _is_spectator_name(name: object) -> bool:
-            return str(name or "").strip().lower() == "spectator"
+            return _is_excluded_driver(name)
 
         active_rigs = [
             {

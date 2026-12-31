@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 import logging
 import math
+import re
 import socket
 import struct
 import threading
@@ -23,6 +24,13 @@ if TYPE_CHECKING:
     from apps.orchestrator.state import AppState
 
 logger = logging.getLogger("ridge.udp_plugin")
+
+_BOT_OR_SPECTATOR_RE = re.compile(r"^(?:spectator|traffic|ai|bot)(?:$|[\s_\-\d])", re.IGNORECASE)
+
+
+def _is_bot_or_spectator_name(name: object) -> bool:
+    s = str(name or "").strip()
+    return bool(s) and bool(_BOT_OR_SPECTATOR_RE.match(s))
 
 # --- ACSP Incoming Packet IDs (Server -> Plugin) ---
 ACSP_NEW_SESSION = 50
@@ -645,7 +653,7 @@ class ACServerUDPBridge:
         if car_id in self.ai_car_ids:
             return
         driver_name = str(car_info.get("driver_name") or "").strip()
-        if driver_name.lower() == "spectator" or driver_name.startswith(("AI Driver", "Traffic Car")):
+        if _is_bot_or_spectator_name(driver_name):
             return
 
         # Match the car to a registered rig in this group
@@ -791,7 +799,7 @@ class ACServerUDPBridge:
         driver_name = str(car_info.get("driver_name") or "").strip()
         if not self.state or car_id in self.ai_car_ids:
             return None, car_info
-        if driver_name.lower() == "spectator" or driver_name.startswith(("AI Driver", "Traffic Car")):
+        if _is_bot_or_spectator_name(driver_name):
             return None, car_info
         for rig in self.state.get_group_rigs(self.group_id):
             r_id = str(rig.get("rig_id", ""))
@@ -820,7 +828,7 @@ class ACServerUDPBridge:
         with self._lock:
             car_info = self.connected_cars.get(car_id, {})
             d_name = str(car_info.get("driver_name") or "").strip()
-            if d_name.lower() == "spectator" or d_name.startswith(("AI Driver", "Traffic Car")):
+            if _is_bot_or_spectator_name(d_name):
                 return
             st = self._overtake_state.get(car_id)
             if not st:
@@ -975,7 +983,7 @@ class ACServerUDPBridge:
                     continue
                 car_info = self.connected_cars.get(car_id, {})
                 d_name = str(car_info.get("driver_name") or "").strip()
-                if d_name.lower() == "spectator" or d_name.startswith(("AI Driver", "Traffic Car")):
+                if _is_bot_or_spectator_name(d_name):
                     continue
                 out.append({
                     "car_id": car_id,

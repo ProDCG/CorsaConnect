@@ -42,9 +42,29 @@ local function isAiOrTrafficName(name)
     if type(name) ~= "string" or name == "" then
         return false
     end
-    local lower = string.lower(name)
-    if lower == "spectator" or string.find(lower, "^ai driver") or string.find(lower, "^traffic car") then
+    local trimmed = string.match(name, "^%s*(.-)%s*$") or ""
+    local lower = string.lower(trimmed)
+    if lower == "spectator"
+        or lower == "traffic"
+        or lower == "ai"
+        or string.find(lower, "^traffic[%s_%-%d]")
+        or string.find(lower, "^ai[%s_%-%d]")
+        or string.find(lower, "^bot[%s_%-%d]")
+    then
         return true
+    end
+    return false
+end
+
+local function isAiOrTrafficTeam(carIdx)
+    if ac and ac.getDriverTeam then
+        local okT, team = pcall(ac.getDriverTeam, carIdx)
+        if okT and type(team) == "string" and team ~= "" then
+            local tLower = string.lower(string.match(team, "^%s*(.-)%s*$") or "")
+            if tLower == "traffic" or tLower == "ai" or tLower == "spectator" then
+                return true
+            end
+        end
     end
     return false
 end
@@ -94,7 +114,7 @@ local function collectHumanCars(sim)
             local okAi, isAi = pcall(function() return car.isAIControlled end)
             if okConn and isConn and not (okAi and isAi) then
                 local name = getCarName(i, car)
-                if not isAiOrTrafficName(name) then
+                if not isAiOrTrafficName(name) and not isAiOrTrafficTeam(i) then
                     local okSpd, spd = pcall(function() return car.speedKmh end)
                     local okPit, inPit = pcall(function() return car.isInPit end)
                     local okPos, rpos = pcall(function() return car.racePosition end)
