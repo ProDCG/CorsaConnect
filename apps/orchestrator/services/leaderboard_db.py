@@ -170,6 +170,32 @@ class LeaderboardDB:
             conn.commit()
             conn.close()
 
+    def has_recent_duplicate(
+        self,
+        rig_id: str,
+        lap_time_ms: int | None,
+        timestamp: float,
+        *,
+        time_tol_ms: int = 25,
+        window_sec: float = 8.0,
+    ) -> bool:
+        """Return True if a lap with nearly identical time & timestamp already exists for rig_id."""
+        if lap_time_ms is None or lap_time_ms <= 0:
+            return False
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                """SELECT 1 FROM laps
+                   WHERE rig_id = ?
+                     AND lap_time_ms IS NOT NULL
+                     AND ABS(lap_time_ms - ?) <= ?
+                     AND ABS(timestamp - ?) <= ?
+                   LIMIT 1""",
+                (rig_id, lap_time_ms, time_tol_ms, timestamp, window_sec),
+            ).fetchone()
+            conn.close()
+        return row is not None
+
     def upsert_session_best(self, entry: LeaderboardEntry) -> None:
         """Insert or update the session best for this rig/driver."""
         if not entry.session_id:

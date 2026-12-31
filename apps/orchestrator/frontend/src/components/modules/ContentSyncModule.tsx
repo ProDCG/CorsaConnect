@@ -7,7 +7,17 @@ export const ContentSyncModule: React.FC = () => {
     const { rigs } = useLiveStream()
     const [settings, setSettings] = useState<GlobalSettings | null>(null)
     const [isLoadingSettings, setIsLoadingSettings] = useState(true)
-    const [catalogs, setCatalogs] = useState<{ cars?: any[]; tracks?: any[] }>({})
+    const [catalogs, setCatalogs] = useState<{
+        cars?: any[]
+        tracks?: any[]
+        csp_info?: {
+            installed: boolean
+            version?: string | null
+            build?: string | null
+            has_dwrite_dll?: boolean
+            has_extension_dir?: boolean
+        }
+    }>({})
     
     // Sync configuration state
     const [sourcePath, setSourcePath] = useState('')
@@ -116,6 +126,7 @@ export const ContentSyncModule: React.FC = () => {
                 sync_tracks: syncTracks,
                 sync_csp: syncCsp,
                 sync_weather: syncWeather,
+                rig_ids: selectedRigIds,
             }
 
             const res = await fetch('/sync', {
@@ -128,9 +139,15 @@ export const ContentSyncModule: React.FC = () => {
             if (res.ok && data.status === 'success') {
                 const synced = data.synced_rigs || []
                 setSyncedRigsList(synced)
+                const cats = [
+                    syncCars && 'Cars',
+                    syncTracks && 'Tracks',
+                    syncCsp && 'CSP',
+                    syncWeather && 'WeatherFX',
+                ].filter(Boolean)
                 setSyncStatusMsg({
                     type: 'success',
-                    text: `Safe sync command dispatched to ${synced.length} rigs using robocopy /E!`,
+                    text: `Safe sync (${cats.join(', ') || 'none'}) dispatched to ${synced.length} rig(s) using robocopy /E!`,
                 })
             } else {
                 setSyncStatusMsg({
@@ -314,6 +331,9 @@ export const ContentSyncModule: React.FC = () => {
                                 <span className="text-xs font-bold text-white">Weather FX</span>
                             </label>
                         </div>
+                        <p className="text-[10px] text-white/40 mt-2">
+                            CSP &amp; Extension copies <code className="text-indigo-300">dwrite.dll</code> and <code className="text-indigo-300">extension\</code> from your Admin AC root folder to every selected rig (close AC on rigs first).
+                        </p>
                     </div>
                 </div>
 
@@ -339,8 +359,18 @@ export const ContentSyncModule: React.FC = () => {
                         </div>
                         <div className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between">
                             <span className="text-xs text-white/60 font-medium">Custom Shaders Patch</span>
-                            <span className="text-xs font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                                {settings?.enable_csp ? 'Active (v0.2.3)' : 'Standard'}
+                            <span className={`text-xs font-bold px-2 py-0.5 rounded ${
+                                catalogs.csp_info?.installed
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : settings?.enable_csp
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-white/10 text-white/50'
+                            }`}>
+                                {catalogs.csp_info?.installed
+                                    ? `${catalogs.csp_info.version ? `v${catalogs.csp_info.version}` : 'Installed'}${catalogs.csp_info.build ? ` (b${catalogs.csp_info.build})` : ''}`
+                                    : settings?.enable_csp
+                                    ? 'CSP Enabled (Not Detected)'
+                                    : 'Not Detected'}
                             </span>
                         </div>
                     </div>

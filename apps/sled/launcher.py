@@ -17,6 +17,127 @@ IS_WINDOWS = os.name == "nt"
 # Using Monza (central European) coords; difference between tracks is negligible.
 _DEFAULT_GEOTAG = (45.6156, 9.2811)
 
+# Default CSP feature flags matching Content Manager's AssettoServer [REMOTE] __FEATURES.
+_DEFAULT_CSP_FEATURES: tuple[str, ...] = (
+    "WEATHERFX_V1",
+    "SPECTATING_AWARE",
+    "LOWER_CLIENTS_SENDING_RATE",
+    "EMOJI",
+)
+
+
+def _normalize_csp_features(raw: object) -> list[str]:
+    """Normalize CSP feature flags from a list/tuple or comma-separated string."""
+    if isinstance(raw, (list, tuple)):
+        items = [str(item).strip() for item in raw]
+    elif isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in items:
+        if token and token not in seen:
+            seen.add(token)
+            result.append(token)
+    return result
+
+
+def _ensure_weather_fx_ini(ext_dir: str) -> str:
+    """Ensure WeatherFX is enabled in weather_fx.ini without wiping Pure LCS settings."""
+    os.makedirs(ext_dir, exist_ok=True)
+    weather_fx_path = os.path.join(ext_dir, "weather_fx.ini")
+    if not os.path.isfile(weather_fx_path):
+        with open(weather_fx_path, "w", encoding="utf-8") as wf:
+            wf.write(
+                "[BASIC]\n"
+                "ENABLED=1\n\n"
+                "[CONTROLLER]\n"
+                "ACTIVE=1\n"
+                "IMPLEMENTATION=pure\n"
+            )
+        return weather_fx_path
+
+    with open(weather_fx_path, "r", encoding="utf-8", errors="replace") as wf:
+        raw_lines = wf.readlines()
+
+    new_lines: list[str] = []
+    current_section = ""
+    seen_sections: set[str] = set()
+    basic_enabled_written = False
+    ctrl_active_written = False
+    ctrl_impl_seen = False
+
+    def _ensure_newline_before_append() -> None:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+
+    def _flush_section_defaults(section: str) -> None:
+        nonlocal basic_enabled_written, ctrl_active_written, ctrl_impl_seen
+        if section == "BASIC" and not basic_enabled_written:
+            new_lines.append("ENABLED=1\n")
+            basic_enabled_written = True
+        elif section == "CONTROLLER":
+            if not ctrl_active_written:
+                new_lines.append("ACTIVE=1\n")
+                ctrl_active_written = True
+            if not ctrl_impl_seen:
+                new_lines.append("IMPLEMENTATION=pure\n")
+                ctrl_impl_seen = True
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current_section:
+                trailing_blanks: list[str] = []
+                while new_lines and not new_lines[-1].strip():
+                    trailing_blanks.append(new_lines.pop())
+                _ensure_newline_before_append()
+                _flush_section_defaults(current_section)
+                new_lines.extend(reversed(trailing_blanks))
+            current_section = stripped[1:-1].strip().upper()
+            seen_sections.add(current_section)
+            new_lines.append(line)
+            continue
+
+        if "=" in stripped and not stripped.startswith((";", "#")):
+            key = stripped.split("=", 1)[0].strip().upper()
+            if current_section == "BASIC" and key == "ENABLED":
+                if not basic_enabled_written:
+                    new_lines.append("ENABLED=1\n")
+                    basic_enabled_written = True
+                continue
+            if current_section == "CONTROLLER" and key == "ACTIVE":
+                if not ctrl_active_written:
+                    new_lines.append("ACTIVE=1\n")
+                    ctrl_active_written = True
+                continue
+            if current_section == "CONTROLLER" and key == "IMPLEMENTATION":
+                ctrl_impl_seen = True
+
+        new_lines.append(line)
+
+    if current_section:
+        _ensure_newline_before_append()
+        _flush_section_defaults(current_section)
+
+    if "BASIC" not in seen_sections:
+        if new_lines:
+            _ensure_newline_before_append()
+            if new_lines[-1].strip():
+                new_lines.append("\n")
+        new_lines.extend(["[BASIC]\n", "ENABLED=1\n"])
+    if "CONTROLLER" not in seen_sections:
+        if new_lines:
+            _ensure_newline_before_append()
+            if new_lines[-1].strip():
+                new_lines.append("\n")
+        new_lines.extend(["[CONTROLLER]\n", "ACTIVE=1\n", "IMPLEMENTATION=pure\n"])
+
+    with open(weather_fx_path, "w", encoding="utf-8") as wf:
+        wf.writelines(new_lines)
+    return weather_fx_path
+
 # Content Manager weather type IDs — maps AC weather preset to CM's internal type.
 # Without the correct type, CM may override sun angle and weather settings.
 _CM_WEATHER_TYPES: dict[str, int] = {
@@ -56,6 +177,18 @@ def _sun_angle_to_seconds(angle: float) -> int:
     if seconds < 0:
         seconds += 86400
     return max(0, min(86399, seconds))
+
+
+def _scale_offline_ai_level(ai_difficulty: int) -> int:
+    """Map UI 0..100 AI difficulty steps onto Assetto Corsa's usable 70..100 AI_LEVEL range."""
+    clamped = max(0, min(100, int(ai_difficulty)))
+    return 70 + round(0.30 * clamped)
+
+
+def _scale_offline_ai_aggression(ai_difficulty: int) -> int:
+    """Map UI 0..100 AI difficulty steps onto offline AI_AGGRESSION (20..95)."""
+    clamped = max(0, min(100, int(ai_difficulty)))
+    return 20 + round(0.75 * clamped)
 
 
 def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | None:
@@ -103,7 +236,8 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
 
         # ── AI settings ──
         ai_count = int(str(params.get("ai_count", 0) or 0))
-        ai_difficulty = int(str(params.get("ai_difficulty", 100) or 100))
+        raw_ai_difficulty = params.get("ai_difficulty")
+        ai_difficulty = 100 if raw_ai_difficulty in (None, "") else int(str(raw_ai_difficulty))
         if not car_pool:
             car_pool = [car]
 
@@ -146,6 +280,8 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         lines: list[str] = []
 
         penalties_val = 1 if params.get("penalties_enabled", False) else 0
+        offline_ai_level = _scale_offline_ai_level(ai_difficulty)
+        offline_ai_aggr = _scale_offline_ai_aggression(ai_difficulty)
 
         # [RACE] — main section
         lines.append(
@@ -155,7 +291,7 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             f"TRACK={track}\n"
             f"CONFIG_TRACK={track_layout}\n"
             f"CARS={total_cars}\n"
-            f"AI_LEVEL={ai_difficulty if client_ai_count > 0 else 100}\n"
+            f"AI_LEVEL={offline_ai_level if client_ai_count > 0 else 100}\n"
             f"FIXED_SETUP=0\n"
             f"PENALTIES={penalties_val}\n"
             f"JUMP_START_PENALTY={penalties_val}\n"
@@ -186,9 +322,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         # AI opponent entries — only for OFFLINE mode (server handles AI in multiplayer)
         for i in range(client_ai_count):
             ai_car = car_pool[i % len(car_pool)] if car_pool else car
-            # Randomize aggression and skill around the base difficulty (±15%)
-            aggression = max(0, min(100, ai_difficulty + random.randint(-15, 15)))
-            level = max(0, min(100, ai_difficulty + random.randint(-10, 10)))
+            # Randomize aggression and skill tightly around the scaled offline difficulty
+            aggression = max(10, min(100, offline_ai_aggr + random.randint(-10, 10)))
+            level = max(70, min(100, offline_ai_level + random.randint(-3, 3)))
             lines.append(
                 f"\n[CAR_{i + 1}]\n"
                 f"MODEL={ai_car}\n"
@@ -278,7 +414,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         # [REMOTE]
         server_port = int(str(params.get("server_port", 9600) or 9600))
         server_http_port = int(str(params.get("server_http_port", 8080) or 8080))
-        lines.append(
+        server_name = str(params.get("server_name") or "").strip() or "Ridge-Link"
+        use_csp_extended = bool(params.get("use_csp_extended", False))
+        remote_block = (
             f"\n[REMOTE]\n"
             f"ACTIVE={'1' if use_server else '0'}\n"
             f"SERVER_IP={server_ip}\n"
@@ -288,8 +426,14 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             f"NAME={str(params.get('driver_name', '')).strip() or config.rig_id}\n"
             f"TEAM=Ridge-Link\n"
             f"GUID=\n"
-            f"PASSWORD="
+            f"PASSWORD=\n"
+            f"SERVER_NAME={server_name}\n"
+            f"__CM_EXTENDED={'1' if (use_server and use_csp_extended) else '0'}"
         )
+        if use_server and use_csp_extended:
+            csp_features = _normalize_csp_features(params.get("csp_features")) or list(_DEFAULT_CSP_FEATURES)
+            remote_block += f"\n__FEATURES={','.join(csp_features)}"
+        lines.append(remote_block)
 
         # [LIGHTING] — sun angle, time multiplier, and CM-specific weather fields
         try:
@@ -361,18 +505,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
         with open(cfg_path, "w") as f:
             f.write(content)
 
-        # --- Write CSP weather_fx.ini sidecar ---
+        # --- Ensure CSP weather_fx.ini sidecar preserves existing Pure LCS config ---
         ext_dir = os.path.join(os.path.dirname(cfg_path), "extension")
-        os.makedirs(ext_dir, exist_ok=True)
-        weather_fx_path = os.path.join(ext_dir, "weather_fx.ini")
-        with open(weather_fx_path, "w") as wf:
-            wf.write(
-                "[BASIC]\n"
-                "ENABLED=1\n\n"
-                "[CONTROLLER]\n"
-                "ACTIVE=1\n"
-                "IMPLEMENTATION=pure\n"
-            )
+        weather_fx_path = _ensure_weather_fx_ini(ext_dir)
         logger.info("Wrote weather_fx.ini: %s", weather_fx_path)
 
         # --- Write CSP Extra Options (Wrong Way) ---
@@ -423,22 +558,22 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
             os.remove(last_race)
             logger.info("Deleted stale last_race.ini")
 
-        # --- DIAGNOSTIC: dump full race.ini content to log ---
-        logger.info("=" * 60)
-        logger.info("RACE.INI WRITTEN TO: %s", cfg_path)
-        logger.info("=" * 60)
+        # --- DIAGNOSTIC: dump full race.ini content at debug level ---
+        logger.debug("=" * 60)
+        logger.debug("RACE.INI WRITTEN TO: %s", cfg_path)
+        logger.debug("=" * 60)
         try:
             with open(cfg_path) as f:
                 written_content = f.read()
             for line in written_content.splitlines():
-                logger.info("  %s", line)
-            logger.info("=" * 60)
+                logger.debug("  %s", line)
+            logger.debug("=" * 60)
 
             # Verify critical values
             for check_key in ["SUN_ANGLE", "__CM_WEATHER_TYPE", "NAME=", "TRACK="]:
                 matches = [line for line in written_content.splitlines() if check_key in line]
                 for m in matches:
-                    logger.info("VERIFY %s: %s", check_key, m.strip())
+                    logger.debug("VERIFY %s: %s", check_key, m.strip())
 
             # Explicitly log the [REMOTE] section for multiplayer debugging
             remote_lines = []
@@ -451,10 +586,10 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
                 if in_remote:
                     remote_lines.append(line)
             if remote_lines:
-                logger.info("=== [REMOTE] SECTION ===")
+                logger.debug("=== [REMOTE] SECTION ===")
                 for rl in remote_lines:
-                    logger.info("  %s", rl)
-                logger.info("========================")
+                    logger.debug("  %s", rl)
+                logger.debug("========================")
         except Exception as ve:
             logger.warning("Verification read failed: %s", ve)
 
@@ -602,7 +737,7 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
 
     try:
         # Pre-launch verification: re-read race.ini to ensure nothing overwrote it
-        logger.info("--- PRE-LAUNCH CHECK (500ms after write) ---")
+        logger.debug("--- PRE-LAUNCH CHECK (500ms after write) ---")
         time.sleep(0.5)
 
         try:
@@ -610,9 +745,9 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
                 pre_launch = f.read()
             sun_lines = [line for line in pre_launch.splitlines() if "SUN_ANGLE" in line]
             weather_lines = [line for line in pre_launch.splitlines() if line.startswith("NAME=")]
-            logger.info("PRE-LAUNCH SUN_ANGLE: %s", sun_lines)
-            logger.info("PRE-LAUNCH WEATHER: %s", weather_lines)
-            logger.info("PRE-LAUNCH file size: %d bytes", len(pre_launch))
+            logger.debug("PRE-LAUNCH SUN_ANGLE: %s", sun_lines)
+            logger.debug("PRE-LAUNCH WEATHER: %s", weather_lines)
+            logger.debug("PRE-LAUNCH file size: %d bytes", len(pre_launch))
         except Exception as e:
             logger.warning("PRE-LAUNCH check failed: %s", e)
 
@@ -637,14 +772,33 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
         return None
 
 
+def _resolve_sync_ac_root(source: str) -> str:
+    """Resolve the Assetto Corsa root directory from a sync source path."""
+    cleaned = source.rstrip("/\\")
+    candidates = [cleaned]
+    if os.path.basename(cleaned).lower() == "content":
+        parent = os.path.dirname(cleaned)
+        if parent:
+            candidates.append(parent)
+    client_dir = os.path.join(cleaned, "Client")
+    if os.path.isdir(client_dir):
+        candidates.append(client_dir)
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "dwrite.dll")) or os.path.isdir(os.path.join(candidate, "extension")):
+            return candidate
+    return cleaned
+
+
 def sync_mods(
     config: SledConfig,
     source_override: str | None = None,
     target_override: str | None = None,
     sync_cars: bool = True,
     sync_tracks: bool = True,
+    sync_csp: bool = False,
+    sync_weather: bool = False,
 ) -> bool:
-    """Safely sync car/track content from the admin share using Robocopy.
+    """Safely sync car/track/CSP/WeatherFX content from the admin share using Robocopy.
     
     Uses /E instead of /MIR to prevent accidental asset destruction if
     a folder is empty or unmounted. Validates source directories before copying.
@@ -661,9 +815,11 @@ def sync_mods(
         return False
 
     success = True
+    ac_root_src = _resolve_sync_ac_root(source)
 
     if sync_cars:
-        car_source = os.path.join(source, "cars")
+        nested_cars = os.path.join(source, "content", "cars")
+        car_source = nested_cars if os.path.isdir(nested_cars) else os.path.join(source, "cars")
         car_target = os.path.join(target, "content", "cars")
         if not os.path.isdir(car_source):
             logger.warning("CARS source directory does not exist: %s — skipping", car_source)
@@ -687,7 +843,8 @@ def sync_mods(
                 success = False
 
     if sync_tracks:
-        track_source = os.path.join(source, "tracks")
+        nested_tracks = os.path.join(source, "content", "tracks")
+        track_source = nested_tracks if os.path.isdir(nested_tracks) else os.path.join(source, "tracks")
         track_target = os.path.join(target, "content", "tracks")
         if not os.path.isdir(track_source):
             logger.warning("TRACKS source directory does not exist: %s — skipping", track_source)
@@ -706,6 +863,71 @@ def sync_mods(
                     success = False
             except Exception as e:
                 logger.error("Robocopy TRACKS failed: %s", e)
+                success = False
+
+    if sync_csp:
+        dwrite_src = os.path.join(ac_root_src, "dwrite.dll")
+        ext_src = os.path.join(ac_root_src, "extension")
+        if not os.path.isfile(dwrite_src) or not os.path.isdir(ext_src) or not os.listdir(ext_src):
+            logger.error(
+                "CSP sync requires sync_source_path to point to the Admin PC's Assetto Corsa root "
+                "folder containing dwrite.dll and a non-empty extension\\ folder (checked: %s)",
+                ac_root_src,
+            )
+            success = False
+        else:
+            try:
+                os.makedirs(target, exist_ok=True)
+                logger.info("Syncing CSP dwrite.dll from %s to %s", ac_root_src, target)
+                res_dll = subprocess.run(
+                    ["robocopy", ac_root_src, target, "dwrite.dll", "/Z", "/R:3", "/W:2"],
+                    check=False,
+                )
+                if res_dll.returncode >= 8:
+                    logger.error("Robocopy CSP dwrite.dll failed with code %d", res_dll.returncode)
+                    success = False
+
+                ext_target = os.path.join(target, "extension")
+                os.makedirs(ext_target, exist_ok=True)
+                logger.info("Syncing CSP extension folder from %s to %s", ext_src, ext_target)
+                res_ext = subprocess.run(
+                    ["robocopy", ext_src, ext_target, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
+                    check=False,
+                )
+                if res_ext.returncode >= 8:
+                    logger.error("Robocopy CSP extension failed with code %d", res_ext.returncode)
+                    success = False
+            except Exception as e:
+                logger.error("Robocopy CSP sync failed: %s", e)
+                success = False
+
+    if sync_weather:
+        weather_dirs: list[tuple[str, ...]] = [
+            ("content", "weather"),
+            ("system", "cfg", "ppfilters"),
+            ("apps", "lua"),
+        ]
+        if not sync_csp:
+            weather_dirs.insert(1, ("extension", "weather"))
+
+        for parts in weather_dirs:
+            w_src = os.path.join(ac_root_src, *parts)
+            w_dst = os.path.join(target, *parts)
+            if not os.path.isdir(w_src) or not os.listdir(w_src):
+                logger.warning("Weather/Pure source folder missing or empty: %s — skipping", w_src)
+                continue
+            try:
+                logger.info("Syncing Weather/Pure %s from %s to %s", os.path.join(*parts), w_src, w_dst)
+                os.makedirs(w_dst, exist_ok=True)
+                res_w = subprocess.run(
+                    ["robocopy", w_src, w_dst, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
+                    check=False,
+                )
+                if res_w.returncode >= 8:
+                    logger.error("Robocopy Weather/Pure (%s) failed with code %d", os.path.join(*parts), res_w.returncode)
+                    success = False
+            except Exception as e:
+                logger.error("Robocopy Weather/Pure (%s) failed: %s", os.path.join(*parts), e)
                 success = False
 
     return success

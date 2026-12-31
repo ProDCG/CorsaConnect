@@ -63,19 +63,9 @@ def _pil_to_tk(pil_img: Image.Image) -> tk.PhotoImage:
     ppm = f"P6\n{w} {h}\n255\n".encode() + rgb.tobytes()
     return tk.PhotoImage(data=ppm)
 
-_LOG_HANDLERS: list[logging.Handler] = [logging.StreamHandler()]
-try:
-    _log_file = os.path.join(Path(__file__).resolve().parent.parent.parent, "ridge_rig.log")
-    _LOG_HANDLERS.append(logging.FileHandler(_log_file, mode="w"))
-except Exception:
-    pass  # Log file creation failed — continue without it
+from shared.logging_config import setup_logging
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [SPLASH] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=_LOG_HANDLERS,
-)
+setup_logging("splash", "ridge_rig.log")
 logger = logging.getLogger("ridge.splash")
 
 BRAND_COLOR = "#0088FF"

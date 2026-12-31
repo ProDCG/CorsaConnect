@@ -20,16 +20,19 @@ REM --- Kill previous session ---
 taskkill /F /IM python.exe 2>nul
 taskkill /F /IM pythonw.exe 2>nul
 taskkill /F /IM node.exe 2>nul
+taskkill /F /IM AssettoServer.exe 2>nul
+taskkill /F /IM acServer.exe 2>nul
 taskkill /F /IM mumble-server.exe 2>nul
 taskkill /F /IM murmur.exe 2>nul
 timeout /t 2 /nobreak >nul
 
-REM --- Pull latest code ---
-git pull --ff-only 2>nul
-if errorlevel 1 (
-    git stash --include-untracked 2>nul
-    git fetch origin 2>nul
+REM --- Sync latest code from origin/main (handles forward updates, rollbacks, and force-pushes) ---
+git fetch origin main 2>nul
+if not errorlevel 1 (
+    git checkout -f -B main origin/main 2>nul
     git reset --hard origin/main 2>nul
+) else (
+    echo  WARNING: Could not reach origin - starting with local code.
 )
 
 REM --- Ensure Python dependencies are up to date ---

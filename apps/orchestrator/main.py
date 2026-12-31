@@ -18,15 +18,12 @@ from apps.orchestrator.services.mumble_service import MumbleService
 from apps.orchestrator.services.ridge_api import RidgeApiService
 from apps.orchestrator.state import AppState
 from shared.constants import HEARTBEAT_PORT, UI_PORT
+from shared.logging_config import setup_logging
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
+setup_logging("orchestrator", "ridge_orchestrator.log")
 logger = logging.getLogger("ridge.main")
 
 # ---------------------------------------------------------------------------
@@ -63,6 +60,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Cleanup
     reaper_task.cancel()
     transport.close()
+    server.stop_all_servers()
     mumble_svc.stop()
     ridge_svc.stop()
     logger.info("Background services stopped")
