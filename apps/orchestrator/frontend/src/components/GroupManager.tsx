@@ -50,6 +50,8 @@ interface RigGroup {
     traffic_two_way?: boolean
     traffic_car_pool?: string[]
     overtake_enabled?: boolean
+    overtake_leaderboard_enabled?: boolean
+    overtake_hud_style?: 'nohesi' | 'ridge' | 'midnight'
     weather_fx_enabled?: boolean
     rain_grip_reduction?: number
     dynamic_weather?: boolean
@@ -742,7 +744,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 race_laps: group.race_laps,
                 ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
-                car_pool: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
+                car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
             })
         })
@@ -764,7 +766,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 race_laps: group.race_laps,
                 ai_count: (group.ai_mode ?? 'race') === 'off' ? 0 : group.ai_count,
                 ai_difficulty: group.ai_difficulty,
-                car_pool: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
+                car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode === 'multiplayer',
             })
         })
@@ -791,7 +793,7 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
             body: JSON.stringify({
                 group_id: groupId,
                 track: group.track,
-                cars: activeCarPool.length > 0 ? activeCarPool : group.car_pool,
+                cars: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 race_laps: group.race_laps,
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
@@ -808,6 +810,8 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                 traffic_two_way: group.traffic_two_way ?? false,
                 traffic_car_pool: group.traffic_car_pool ?? [],
                 overtake_enabled: group.overtake_enabled ?? false,
+                overtake_leaderboard_enabled: group.overtake_leaderboard_enabled ?? true,
+                overtake_hud_style: group.overtake_hud_style ?? 'nohesi',
                 rig_cars: rigCarsMap,
                 weather_fx_enabled: group.weather_fx_enabled ?? true,
                 rain_grip_reduction: group.rain_grip_reduction ?? 0.15,
@@ -904,6 +908,23 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
     const selectedGroup = groups.find(g => g.id === selectedGroupId) || null
     const selectedServer = selectedGroupId ? getServerForGroup(selectedGroupId) : null
     const isSelectedServerRunning = selectedServer?.status === 'running'
+
+    // Keep Car Preset dropdown synced with the selected group's persisted car_pool
+    useEffect(() => {
+        if (!selectedGroup) {
+            setFilterPreset('')
+            return
+        }
+        const groupPoolKey = JSON.stringify([...(selectedGroup.car_pool || [])].sort())
+        if (!selectedGroup.car_pool || selectedGroup.car_pool.length === 0) {
+            setFilterPreset('')
+            return
+        }
+        const match = carPresets.find(
+            p => JSON.stringify([...(p.car_ids || [])].sort()) === groupPoolKey
+        )
+        setFilterPreset(match ? match.id : '')
+    }, [selectedGroup?.id, selectedGroup?.car_pool, carPresets])
 
     // Track AI spline validation for selected track + layout
     useEffect(() => {
@@ -1346,19 +1367,27 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 if (p && p.car_ids.length > 0) {
                                                     updateGroup(selectedGroup.id, { car_pool: p.car_ids })
                                                 }
+                                            } else {
+                                                updateGroup(selectedGroup.id, { car_pool: [] })
                                             }
                                         }}
                                     >
                                         {carPresets.length === 0 ? (
                                             <option value="" disabled>No presets created (create in /cars)</option>
                                         ) : (
-                                            carPresets.map(p => (
-                                                <option key={p.id} value={p.id}>
-                                                    {p.name} ({p.car_ids.length} cars)
-                                                </option>
-                                            ))
+                                            <>
+                                                <option value="">All Fleet Cars</option>
+                                                {carPresets.map(p => (
+                                                    <option key={p.id} value={p.id}>
+                                                        {p.name} ({p.car_ids.length} cars)
+                                                    </option>
+                                                ))}
+                                            </>
                                         )}
                                     </Select>
+                                    <p className="text-[9px] text-white/35 mt-1">
+                                        AI Race Bots spawn exclusively from this preset
+                                    </p>
                                 </div>
                             </div>
 
@@ -1911,16 +1940,39 @@ export default function GroupManager({ rigs, activeCarPool, activeMapPool }: Gro
                                                 Live near-miss, close-call &amp; combo points overlay pushed automatically via AssettoServer
                                             </p>
                                         </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => updateGroup(selectedGroup.id, { overtake_enabled: !(selectedGroup.overtake_enabled ?? false) })}
-                                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.overtake_enabled
-                                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-lg shadow-emerald-500/10'
-                                                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
-                                                }`}
-                                        >
-                                            <Zap size={10} /> Overtake HUD: {selectedGroup.overtake_enabled ? 'ON' : 'OFF'}
-                                        </button>
+                                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                            <select
+                                                value={selectedGroup.overtake_hud_style ?? 'nohesi'}
+                                                onChange={e => updateGroup(selectedGroup.id, { overtake_hud_style: e.target.value as 'nohesi' | 'ridge' | 'midnight' })}
+                                                className={`bg-white/5 border border-white/10 rounded-lg px-2.5 py-1.5 text-[10px] font-black uppercase tracking-wider text-white/80 outline-none focus:border-ridge-brand cursor-pointer transition-all ${selectedGroup.overtake_enabled ? '' : 'opacity-50'}`}
+                                                title="Overtake HUD visual theme"
+                                            >
+                                                <option value="nohesi" className="bg-[#121212]">No Hesi Pro</option>
+                                                <option value="ridge" className="bg-[#121212]">Ridge Apex</option>
+                                                <option value="midnight" className="bg-[#121212]">Midnight Neon</option>
+                                            </select>
+                                            <button
+                                                type="button"
+                                                onClick={() => updateGroup(selectedGroup.id, { overtake_leaderboard_enabled: !(selectedGroup.overtake_leaderboard_enabled ?? true) })}
+                                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${(selectedGroup.overtake_leaderboard_enabled ?? true)
+                                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                                    : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
+                                                    } ${selectedGroup.overtake_enabled ? '' : 'opacity-50'}`}
+                                                title="Show or hide the live Server Leaderboard card next to the Overtake HUD"
+                                            >
+                                                <Trophy size={10} /> Leaderboard: {(selectedGroup.overtake_leaderboard_enabled ?? true) ? 'ON' : 'OFF'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => updateGroup(selectedGroup.id, { overtake_enabled: !(selectedGroup.overtake_enabled ?? false) })}
+                                                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[9px] font-black uppercase tracking-widest shrink-0 transition-all ${selectedGroup.overtake_enabled
+                                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-lg shadow-emerald-500/10'
+                                                    : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20 hover:text-white/70'
+                                                    }`}
+                                            >
+                                                <Zap size={10} /> Overtake HUD: {selectedGroup.overtake_enabled ? 'ON' : 'OFF'}
+                                            </button>
+                                        </div>
                                     </div>
                                 )}
                             </div>

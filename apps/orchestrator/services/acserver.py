@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from apps.orchestrator.services.content_scanner import check_track_ai_support
+from apps.orchestrator.services.overtake_script import normalize_hud_style
 from apps.orchestrator.services.udp_plugin import ACServerUDPBridge
 from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS, UI_PORT
 
@@ -447,6 +448,8 @@ class ACServerManager:
         traffic_two_way: bool | None = None,
         traffic_car_pool: list[str] | None = None,
         overtake_enabled: bool | None = None,
+        overtake_leaderboard_enabled: bool | None = None,
+        overtake_hud_style: str | None = None,
         rig_cars: dict[str, str] | None = None,
         weather_fx_enabled: bool | None = None,
         rain_grip_reduction: float | None = None,
@@ -551,6 +554,18 @@ class ACServerManager:
             else (getattr(group, "overtake_enabled", False) if group else False)
         )
         eff_overtake = bool(raw_overtake) if isinstance(raw_overtake, (bool, int)) else False
+        raw_overtake_lb = (
+            overtake_leaderboard_enabled
+            if overtake_leaderboard_enabled is not None
+            else (getattr(group, "overtake_leaderboard_enabled", True) if group else True)
+        )
+        eff_overtake_lb = bool(raw_overtake_lb) if isinstance(raw_overtake_lb, (bool, int)) else True
+        raw_hud_style = (
+            overtake_hud_style
+            if overtake_hud_style is not None
+            else (getattr(group, "overtake_hud_style", "nohesi") if group else "nohesi")
+        )
+        eff_hud_style = normalize_hud_style(raw_hud_style if isinstance(raw_hud_style, str) else "nohesi")
         eff_weather_fx = bool(
             weather_fx_enabled
             if weather_fx_enabled is not None
@@ -715,6 +730,7 @@ class ACServerManager:
             is_assettoserver=is_assettoserver,
             ai_mode=eff_ai_mode,
             traffic_cars=validated_traffic_cars or None,
+            ai_cars=validated_cars,
             rig_cars=validated_rig_cars or None,
         )
 
@@ -756,7 +772,10 @@ class ACServerManager:
             if is_assettoserver and eff_overtake:
                 from shared.utils import get_local_ip
 
-                overtake_url = f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/overtake.lua"
+                overtake_url = (
+                    f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
+                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}.lua"
+                )
             csp_ext_content = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
@@ -1245,6 +1264,7 @@ class ACServerManager:
                 is_assettoserver=is_assettoserver,
                 ai_mode=ai_mode,
                 traffic_cars=traffic_pool or None,
+                ai_cars=cars,
             )
 
         if not csp_extra_options:
@@ -1253,11 +1273,18 @@ class ACServerManager:
             eff_wfx = bool(getattr(group, "weather_fx_enabled", True))
             eff_rain = float(getattr(group, "rain_grip_reduction", 0.15))
             disable_rain = is_assettoserver and eff_wfx and eff_rain <= 0
+            raw_ov_lb = getattr(group, "overtake_leaderboard_enabled", True)
+            eff_ov_lb = bool(raw_ov_lb) if isinstance(raw_ov_lb, (bool, int)) else True
+            raw_style = getattr(group, "overtake_hud_style", "nohesi")
+            eff_style = normalize_hud_style(raw_style if isinstance(raw_style, str) else "nohesi")
             overtake_url = None
             if is_assettoserver and eff_overtake:
                 from shared.utils import get_local_ip
 
-                overtake_url = f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/overtake.lua"
+                overtake_url = (
+                    f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
+                    f"overtake_{eff_style}_lb{1 if eff_ov_lb else 0}.lua"
+                )
             csp_extra_options = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
@@ -1476,6 +1503,8 @@ class ACServerManager:
         lines.append(f"EnableWeatherFx: {'true' if weather_fx_enabled else 'false'}")
         if weather_fx_enabled or enable_csp or enable_ai or overtake_enabled:
             lines.append("MinimumCSPVersion: 1937")
+        if overtake_enabled:
+            lines.append("EnableClientMessages: true")
         lines.extend([
             "IgnoreConfigurationErrors:",
             "  MissingCarChecksums: true",
@@ -1836,6 +1865,7 @@ class ACServerManager:
         is_assettoserver: bool = False,
         ai_mode: str = "race",
         traffic_cars: list[str] | None = None,
+        ai_cars: list[str] | None = None,
         rig_cars: dict[str, str] | None = None,
     ) -> tuple[str, list[int]]:
         """Render entry_list.ini text and return (ini_text, ai_car_ids)."""
@@ -1847,7 +1877,6 @@ class ACServerManager:
         rig_selected_cars: list[str] = []
         idx = 0
         default_car = cars[0] if cars else "ks_ferrari_488_gt3"
-        ai_pool = traffic_cars if (mode == "traffic" and traffic_cars) else cars
 
         # ── Human rig slots (one per rig) ──
         for rig_id in rig_ids:
@@ -1889,6 +1918,10 @@ class ACServerManager:
             idx += 1
 
         # ── AI / traffic slots ──
+        if mode == "traffic":
+            ai_pool = traffic_cars if traffic_cars else (ai_cars if ai_cars else cars)
+        else:
+            ai_pool = ai_cars if ai_cars else (rig_selected_cars if rig_selected_cars else cars)
         ai_flag = "fixed" if is_assettoserver else "auto"
         driver_prefix = "Traffic Car" if mode == "traffic" else "AI Driver"
         team_name = "Traffic" if mode == "traffic" else "AI"
@@ -1944,6 +1977,7 @@ class ACServerManager:
         is_assettoserver: bool = False,
         ai_mode: str = "race",
         traffic_cars: list[str] | None = None,
+        ai_cars: list[str] | None = None,
         rig_cars: dict[str, str] | None = None,
         write_to_disk: bool = True,
     ) -> list[int]:
@@ -1957,6 +1991,7 @@ class ACServerManager:
             is_assettoserver=is_assettoserver,
             ai_mode=ai_mode,
             traffic_cars=traffic_cars,
+            ai_cars=ai_cars,
             rig_cars=rig_cars,
         )
         if write_to_disk:

@@ -17,7 +17,7 @@ from apps.orchestrator.services.acserver import (
     get_assettoserver_status,
     install_assettoserver,
 )
-from apps.orchestrator.services.overtake_script import render_overtake_lua
+from apps.orchestrator.services.overtake_script import normalize_hud_style, render_overtake_lua
 from apps.orchestrator.services.spectator import SpectatorService
 from apps.orchestrator.state import AppState
 
@@ -51,6 +51,8 @@ class StartServerRequest(BaseModel):
     traffic_two_way: bool | None = None
     traffic_car_pool: list[str] | None = None
     overtake_enabled: bool | None = None
+    overtake_leaderboard_enabled: bool | None = None
+    overtake_hud_style: str | None = None
     rig_cars: dict[str, str] | None = None
     weather_fx_enabled: bool | None = None
     rain_grip_reduction: float | None = None
@@ -140,6 +142,8 @@ def create_router(state: AppState) -> APIRouter:
             traffic_two_way=req.traffic_two_way,
             traffic_car_pool=req.traffic_car_pool,
             overtake_enabled=req.overtake_enabled,
+            overtake_leaderboard_enabled=req.overtake_leaderboard_enabled,
+            overtake_hud_style=req.overtake_hud_style,
             rig_cars=req.rig_cars,
             weather_fx_enabled=req.weather_fx_enabled,
             rain_grip_reduction=req.rain_grip_reduction,
@@ -236,11 +240,37 @@ def create_router(state: AppState) -> APIRouter:
         return result
 
     @router.get("/scripts/overtake.lua")
-    async def get_overtake_script(min_speed: int = 80) -> PlainTextResponse:
+    async def get_overtake_script(
+        min_speed: int = 80,
+        leaderboard: int = 1,
+        style: str = "nohesi",
+    ) -> PlainTextResponse:
         """Serve self-hosted CSP online Lua script for No Hesi-style overtake scoring."""
         clamped = max(30, min(200, int(min_speed)))
         return PlainTextResponse(
-            content=render_overtake_lua(min_speed_kph=clamped),
+            content=render_overtake_lua(
+                min_speed_kph=clamped,
+                show_leaderboard=int(leaderboard) != 0,
+                style=normalize_hud_style(style),
+            ),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/scripts/overtake_{style}_lb{lb}.lua")
+    async def get_overtake_script_variant(
+        style: str,
+        lb: int,
+        min_speed: int = 80,
+    ) -> PlainTextResponse:
+        """Serve a specific theme + leaderboard variant of the overtake Lua HUD script."""
+        clamped = max(30, min(200, int(min_speed)))
+        return PlainTextResponse(
+            content=render_overtake_lua(
+                min_speed_kph=clamped,
+                show_leaderboard=int(lb) != 0,
+                style=normalize_hud_style(style),
+            ),
             media_type="text/plain; charset=utf-8",
             headers={"Cache-Control": "no-store"},
         )

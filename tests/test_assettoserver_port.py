@@ -1559,30 +1559,45 @@ class TestOvertakeHudAndScript(unittest.TestCase):
     def test_render_overtake_lua_contents_and_syntax(self) -> None:
         import shutil
         import subprocess
-        from apps.orchestrator.services.overtake_script import render_overtake_lua
+        from apps.orchestrator.services.overtake_script import VALID_HUD_STYLES, render_overtake_lua
 
-        lua = render_overtake_lua(min_speed_kph=95)
-        for token in (
-            "function script.update(dt)",
-            "function script.drawUI()",
-            "ac.getCar(0)",
-            "REQUIRED_SPEED = 95",
-            "NO HESI!",
-            "NEAR MISS!",
-            "CLOSE CALL!",
-            "ONCOMING",
-        ):
-            self.assertIn(token, lua)
+        distinct_mults: set[str] = set()
+        for style in VALID_HUD_STYLES:
+            for show_lb in (True, False):
+                lua = render_overtake_lua(min_speed_kph=95, show_leaderboard=show_lb, style=style)
+                for token in (
+                    "function script.update(dt)",
+                    "function script.drawUI()",
+                    "ac.getCar(0)",
+                    "REQUIRED_SPEED = 95",
+                    "NO HESI!",
+                    "NEAR MISS!",
+                    "CLOSE CALL!",
+                    "ONCOMING",
+                    "PTS",
+                    "Weight=",
+                    "Black",
+                    "ac.OnlineEvent",
+                    f"SHOW_LEADERBOARD = {'true' if show_lb else 'false'}",
+                    f'HUD_STYLE = "{style}"',
+                ):
+                    self.assertIn(token, lua, msg=f"style={style} lb={show_lb} missing {token}")
 
-        if shutil.which("luac"):
-            proc = subprocess.run(
-                ["luac", "-p", "-"],
-                input=lua,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                # Track multBg line so we prove all 3 themes have distinct colors
+                mult_line = next(line.strip() for line in lua.splitlines() if line.strip().startswith("multBg = "))
+                distinct_mults.add(mult_line)
+
+                if shutil.which("luac"):
+                    proc = subprocess.run(
+                        ["luac", "-p", "-"],
+                        input=lua,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=f"style={style} lb={show_lb}: {proc.stderr}")
+
+        self.assertEqual(len(distinct_mults), 3)
 
     def test_render_csp_extra_options(self) -> None:
         self.assertEqual(ACServerManager._render_csp_extra_options(), "")
@@ -1683,14 +1698,37 @@ class TestOvertakeHudAndScript(unittest.TestCase):
             self.assertEqual(res["status"], "success")
             csp_opts = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
             self.assertIn(
-                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake.lua'\nREQUIRED = 0",
+                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_nohesi_lb1.lua'\nREQUIRED = 0",
                 csp_opts,
             )
             extra_yml = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
             self.assertIn("MinimumCSPVersion: 1937", extra_yml)
+            self.assertIn("EnableClientMessages: true", extra_yml)
             self.assertIn("[SCRIPT_1]", str(preview["csp_extra_options"]))
 
-            # Disabling overtake_enabled removes [SCRIPT_1]
+            # Custom style + leaderboard disabled emits variant URL
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False), patch(
+                "shared.utils.get_local_ip", return_value="192.168.108.100"
+            ):
+                res_ridge = manager.start_server(
+                    group_id="grp-ov",
+                    group_name="Highway",
+                    track="monza",
+                    cars=["valid_car"],
+                    overtake_enabled=True,
+                    overtake_leaderboard_enabled=False,
+                    overtake_hud_style="ridge",
+                )
+            self.assertEqual(res_ridge["status"], "success")
+            csp_ridge = (work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").read_text(encoding="utf-8")
+            self.assertIn(
+                "[SCRIPT_1]\nSCRIPT = 'http://192.168.108.100:8000/api/server/scripts/overtake_ridge_lb0.lua'\nREQUIRED = 0",
+                csp_ridge,
+            )
+
+            # Disabling overtake_enabled removes [SCRIPT_1] and EnableClientMessages
             with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
                 "apps.orchestrator.services.acserver.time.sleep"
             ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
@@ -1703,6 +1741,8 @@ class TestOvertakeHudAndScript(unittest.TestCase):
                 )
             self.assertEqual(res_off["status"], "success")
             self.assertFalse((work_dir / "grp-ov" / "cfg" / "csp_extra_options.ini").exists())
+            extra_yml_off = (work_dir / "grp-ov" / "cfg" / "extra_cfg.yml").read_text(encoding="utf-8")
+            self.assertNotIn("EnableClientMessages", extra_yml_off)
 
 
 class TestOfflineAiScaling(unittest.TestCase):
@@ -2102,6 +2142,68 @@ class TestSlotAllocationAndRainFx(unittest.TestCase):
             ai_entries = [e for e in entries if e.get("AI") == "fixed"]
             self.assertEqual(len(ai_entries), 10)
             self.assertGreaterEqual(len(human_entries), 12)  # 6 rigs + 6 spare
+
+    def test_ai_race_bots_use_selected_car_preset_only(self) -> None:
+        from unittest.mock import patch
+
+        preset_cars = ["ferrari_488", "ferrari_laferrari"]
+        other_cars = ["abarth_500", "fiat_tiny"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            state, manager, work_dir = self._make_start_env(root, preset_cars + other_cars)
+
+            group = MagicMock()
+            group.name = "FerrariCup"
+            group.rig_ids = ["SR1", "SR2"]
+            group.track_layout = None
+            group.ai_mode = "race"
+            group.traffic_density = 10
+            group.traffic_max_speed_kph = 100
+            group.traffic_aggression = 0.5
+            group.traffic_two_way = False
+            group.traffic_car_pool = []
+            group.overtake_enabled = False
+            group.weather_fx_enabled = True
+            group.rain_grip_reduction = 0.15
+            group.dynamic_weather = False
+            group.weather_transition_sec = 180
+            group.practice_enabled = True
+            group.qualy_enabled = False
+            group.race_enabled = True
+            group.allow_wrong_way = False
+            group.unlimited_fuel = False
+            group.damage_enabled = True
+            group.penalties_enabled = False
+            state.get_group.return_value = group
+
+            fake_proc = MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.pid = 9999
+
+            with patch("apps.orchestrator.services.acserver.subprocess.Popen", return_value=fake_proc), patch(
+                "apps.orchestrator.services.acserver.time.sleep"
+            ), patch("apps.orchestrator.services.acserver.ACServerUDPBridge.start", return_value=False):
+                res = manager.start_server(
+                    group_id="grp-ferrari",
+                    group_name="FerrariCup",
+                    track="monza",
+                    cars=preset_cars,
+                    ai_count=6,
+                    rig_cars={"SR1": "abarth_500", "SR2": "ferrari_488"},
+                )
+
+            self.assertEqual(res["status"], "success")
+            entries = self._parse_entry_list(
+                (work_dir / "grp-ferrari" / "cfg" / "entry_list.ini").read_text(encoding="utf-8")
+            )
+            ai_entries = [e for e in entries if e.get("AI") == "fixed"]
+            self.assertEqual(len(ai_entries), 6)
+            self.assertTrue(
+                all(e.get("MODEL") in preset_cars for e in ai_entries),
+                msg=f"Unexpected AI cars: {[e.get('MODEL') for e in ai_entries]}",
+            )
+            # Human override car is still included so SR1 can join
+            self.assertIn("abarth_500", [e.get("MODEL") for e in entries if e.get("AI") == "none"])
 
     def test_multiplayer_launch_race_staggers_rig_dispatch(self) -> None:
         import asyncio
