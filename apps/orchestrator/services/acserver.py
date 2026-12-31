@@ -932,6 +932,9 @@ class ACServerManager:
             except Exception:
                 pass  # Non-critical
 
+        if hasattr(self.state, "clear_live_overtakes"):
+            self.state.clear_live_overtakes(group_id=group_id)
+
         # Start bidirectional ACSP UDP bridge before server boot so startup handshakes are captured
         udp_bridge = ACServerUDPBridge(
             group_id=group_id,

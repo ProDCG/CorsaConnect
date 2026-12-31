@@ -1,5 +1,13 @@
-import { useState, useEffect, useMemo } from 'react'
-import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, MapPin } from 'lucide-react'
+import { useState, useEffect, useMemo, useRef } from 'react'
+import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, MapPin, RotateCw } from 'lucide-react'
+import {
+    computeTightBounds,
+    computeOptimalMapTransform,
+    projectWorldToFittedPercent,
+    type MapOrientationMode,
+    type MapTransform,
+    type TrackBounds,
+} from './utils/trackMapFit'
 
 interface DriverSessionStats {
     position: number
@@ -84,6 +92,13 @@ interface LobbyData {
         status: string
         selected_car: string | null
     }>
+    active_servers?: Array<{
+        group_id: string
+        group_name: string
+        track: string
+        track_layout?: string | null
+        ai_mode?: string
+    }>
     total_rigs: number
     server_status: string
     sessions?: RaceSession[]
@@ -145,27 +160,49 @@ export default function Lobby() {
     const [activeScreen, setActiveScreen] = useState<'sessions' | 'nohesi' | 'records'>('sessions')
     const [focusedSessionIdx, setFocusedSessionIdx] = useState(0)
     const [autoRotate, setAutoRotate] = useState<boolean>(true)
+    const [manualScreenOverride, setManualScreenOverride] = useState<boolean>(false)
     const [countdown, setCountdown] = useState<number>(18)
     const [mapInfo, setMapInfo] = useState<TrackMapInfo | null>(null)
+    const [orientationMode, setOrientationMode] = useState<MapOrientationMode>('auto')
+    const [mapBoxSize, setMapBoxSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
+    const [rawMapAsset, setRawMapAsset] = useState<{
+        url: string
+        img: HTMLImageElement
+        natW: number
+        natH: number
+        bounds: TrackBounds | null
+    } | null>(null)
+    const mapContainerRef = useRef<HTMLDivElement | null>(null)
+    const prevLiveRef = useRef<boolean>(false)
 
     const ROTATION_INTERVAL = 18
-    const hasLiveRacing = useMemo(
-        () => Boolean(data?.sessions?.some(s => s.status === 'racing')),
-        [data?.sessions]
-    )
+    const hasLiveActivity = useMemo(() => {
+        const hasRacingSession = Boolean(data?.sessions?.some(s => s.status === 'racing'))
+        const hasActiveServer = Boolean(
+            (data?.active_servers && data.active_servers.length > 0) ||
+            data?.server_status === 'online'
+        )
+        const hasActiveRigs = Boolean(data?.active_rigs && data.active_rigs.length > 0)
+        return hasRacingSession || hasActiveServer || hasActiveRigs
+    }, [data?.sessions, data?.active_servers, data?.server_status, data?.active_rigs])
 
     useEffect(() => {
         let es: EventSource | null = null
         let active = true
+        let inFlight = false
 
         const fetchLobby = async () => {
+            if (inFlight || !active) return
+            inFlight = true
             try {
-                const res = await fetch('/api/lobby')
+                const res = await fetch('/api/lobby', { cache: 'no-store' })
                 if (!res.ok || !active) return
                 const json = await res.json()
                 if (active) setData(json)
             } catch (err) {
                 console.error('Lobby fetch failed:', err)
+            } finally {
+                inFlight = false
             }
         }
 
@@ -180,17 +217,50 @@ export default function Lobby() {
             // Fallback polling handles updates
         }
 
-        const interval = setInterval(fetchLobby, hasLiveRacing ? 1000 : 4000)
+        const interval = setInterval(fetchLobby, hasLiveActivity ? 1000 : 4000)
         return () => {
             active = false
             clearInterval(interval)
             es?.close()
         }
-    }, [hasLiveRacing])
+    }, [hasLiveActivity])
 
     const sessions = data?.sessions || []
     const safeSessionIdx = sessions.length > 0 ? Math.min(focusedSessionIdx, sessions.length - 1) : 0
     const activeSession = sessions[safeSessionIdx] || null
+
+    // Lock Lobby TV onto Live Session while races or dedicated servers are actively open
+    useEffect(() => {
+        const wasLive = prevLiveRef.current
+        prevLiveRef.current = hasLiveActivity
+
+        if (hasLiveActivity && !wasLive) {
+            setManualScreenOverride(false)
+            setActiveScreen('sessions')
+            const firstRacing = sessions.findIndex(s => s.status === 'racing')
+            setFocusedSessionIdx(firstRacing >= 0 ? firstRacing : 0)
+            setCountdown(ROTATION_INTERVAL)
+            return
+        }
+
+        if (hasLiveActivity && !manualScreenOverride) {
+            if (activeScreen !== 'sessions') {
+                setActiveScreen('sessions')
+            }
+            if (sessions.length > 0 && sessions[safeSessionIdx]?.status !== 'racing') {
+                const firstRacing = sessions.findIndex(s => s.status === 'racing')
+                if (firstRacing >= 0) {
+                    setFocusedSessionIdx(firstRacing)
+                }
+            }
+            return
+        }
+
+        if (!hasLiveActivity && wasLive) {
+            setManualScreenOverride(false)
+            setCountdown(ROTATION_INTERVAL)
+        }
+    }, [hasLiveActivity, manualScreenOverride, activeScreen, sessions, safeSessionIdx])
 
     // Fetch track map projection metadata whenever active track changes
     useEffect(() => {
@@ -218,9 +288,136 @@ export default function Lobby() {
         }
     }, [activeSession?.track, activeSession?.track_layout])
 
-    // Auto-rotation across Live Session -> No Hesi -> Records
+    const activeMapImgUrl = useMemo(() => {
+        if (!activeSession?.track || !mapInfo?.has_map) return ''
+        const trackId = activeSession.track
+        const layoutId = activeSession.track_layout || ''
+        return layoutId
+            ? `/api/tracks/${encodeURIComponent(trackId)}/${encodeURIComponent(layoutId)}/map`
+            : `/api/tracks/${encodeURIComponent(trackId)}/map`
+    }, [activeSession?.track, activeSession?.track_layout, mapInfo?.has_map])
+
+    // Reset manual orientation preference when switching tracks
     useEffect(() => {
-        if (!autoRotate) return
+        setOrientationMode('auto')
+    }, [activeSession?.track, activeSession?.track_layout])
+
+    // Track inner map panel dimensions so auto-crop & orientation fit the live viewport cleanly
+    useEffect(() => {
+        if (activeScreen !== 'sessions' || !activeSession?.track) return
+        const el = mapContainerRef.current
+        if (!el) return
+
+        const updateSize = () => {
+            const rect = el.getBoundingClientRect()
+            const w = Math.max(0, Math.floor(rect.width - 24))
+            const h = Math.max(0, Math.floor(rect.height - 24))
+            setMapBoxSize(prev => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+        }
+        updateSize()
+
+        if (typeof ResizeObserver !== 'undefined') {
+            const observer = new ResizeObserver(updateSize)
+            observer.observe(el)
+            return () => observer.disconnect()
+        }
+        window.addEventListener('resize', updateSize)
+        return () => window.removeEventListener('resize', updateSize)
+    }, [activeScreen, activeSession?.track, mapInfo?.has_map])
+
+    // Load map PNG once per track and detect tight non-empty bounds for seamless auto-crop
+    useEffect(() => {
+        if (!activeMapImgUrl) {
+            setRawMapAsset(null)
+            return
+        }
+        let cancelled = false
+        const img = new Image()
+        img.onload = () => {
+            if (cancelled) return
+            const natW = img.naturalWidth || img.width
+            const natH = img.naturalHeight || img.height
+            let bounds: TrackBounds | null = null
+            if (natW > 0 && natH > 0) {
+                try {
+                    const scanCanvas = document.createElement('canvas')
+                    scanCanvas.width = natW
+                    scanCanvas.height = natH
+                    const sCtx = scanCanvas.getContext('2d')
+                    if (sCtx) {
+                        sCtx.drawImage(img, 0, 0)
+                        const data = sCtx.getImageData(0, 0, natW, natH).data
+                        bounds = computeTightBounds(data, natW, natH)
+                    }
+                } catch {
+                    bounds = null
+                }
+            }
+            setRawMapAsset({ url: activeMapImgUrl, img, natW, natH, bounds })
+        }
+        img.onerror = () => {
+            if (!cancelled) setRawMapAsset(null)
+        }
+        img.src = activeMapImgUrl
+        return () => {
+            cancelled = true
+        }
+    }, [activeMapImgUrl])
+
+    // Produce cropped, padded, and optionally 90°-rotated image matching container aspect
+    const fittedMap = useMemo<{ dataUrl: string; transform: MapTransform } | null>(() => {
+        if (!rawMapAsset || rawMapAsset.url !== activeMapImgUrl || rawMapAsset.natW <= 0 || rawMapAsset.natH <= 0) {
+            return null
+        }
+        const boxW = mapBoxSize.width > 0 ? mapBoxSize.width : 840
+        const boxH = mapBoxSize.height > 0 ? mapBoxSize.height : 640
+        const transform = computeOptimalMapTransform({
+            natW: rawMapAsset.natW,
+            natH: rawMapAsset.natH,
+            bounds: rawMapAsset.bounds,
+            boxW,
+            boxH,
+            orientationMode,
+        })
+        try {
+            const maxDim = Math.max(transform.outW, transform.outH, 1)
+            const canvasScale = maxDim > 1600 ? 1600 / maxDim : 1
+            const canvasW = Math.max(1, Math.round(transform.outW * canvasScale))
+            const canvasH = Math.max(1, Math.round(transform.outH * canvasScale))
+            const canvas = document.createElement('canvas')
+            canvas.width = canvasW
+            canvas.height = canvasH
+            const ctx = canvas.getContext('2d')
+            if (!ctx) return { dataUrl: rawMapAsset.url, transform }
+            ctx.imageSmoothingEnabled = true
+            ctx.imageSmoothingQuality = 'high'
+            if (transform.rotated) {
+                ctx.translate(canvasW, 0)
+                ctx.rotate(Math.PI / 2)
+            }
+            const padS = transform.pad * canvasScale
+            const cropWS = transform.cropW * canvasScale
+            const cropHS = transform.cropH * canvasScale
+            ctx.drawImage(
+                rawMapAsset.img,
+                transform.cropX,
+                transform.cropY,
+                transform.cropW,
+                transform.cropH,
+                padS,
+                padS,
+                cropWS,
+                cropHS
+            )
+            return { dataUrl: canvas.toDataURL('image/png'), transform }
+        } catch {
+            return { dataUrl: rawMapAsset.url, transform }
+        }
+    }, [rawMapAsset, activeMapImgUrl, mapBoxSize, orientationMode])
+
+    // Auto-rotation across Live Session -> No Hesi -> Records (paused while live activity is open)
+    useEffect(() => {
+        if (!autoRotate || hasLiveActivity) return
         const timer = setInterval(() => {
             setCountdown(prev => {
                 if (prev <= 1) {
@@ -233,18 +430,21 @@ export default function Lobby() {
             })
         }, 1000)
         return () => clearInterval(timer)
-    }, [autoRotate])
+    }, [autoRotate, hasLiveActivity])
 
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
             if (e.key === '1') {
+                setManualScreenOverride(false)
                 setActiveScreen('sessions')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === '2') {
+                setManualScreenOverride(true)
                 setActiveScreen('nohesi')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === '3') {
+                setManualScreenOverride(true)
                 setActiveScreen('records')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === ' ') {
@@ -270,22 +470,18 @@ export default function Lobby() {
     const overtakeAllTime = data.overtake_all_time || []
 
     const projectDriverDot = (drv: DriverSessionStats) => {
-        if (
-            !drv.world_pos ||
-            !mapInfo?.has_map_ini ||
-            !mapInfo.width ||
-            !mapInfo.height ||
-            !mapInfo.scale_factor
-        ) {
+        if (!drv.world_pos || !mapInfo?.has_map_ini) {
             return null
         }
-        const [wx, , wz] = drv.world_pos
-        const px = (wx + mapInfo.x_offset) / mapInfo.scale_factor
-        const py = (wz + mapInfo.z_offset) / mapInfo.scale_factor
-        const leftPct = Math.max(3, Math.min(97, (px / mapInfo.width) * 100))
-        const topPct = Math.max(3, Math.min(97, (py / mapInfo.height) * 100))
-        return { leftPct, topPct }
+        return projectWorldToFittedPercent(drv.world_pos, mapInfo, fittedMap?.transform ?? null)
     }
+
+    const cycleOrientationMode = () => {
+        setOrientationMode(prev => (prev === 'auto' ? 'rotated' : prev === 'rotated' ? 'normal' : 'auto'))
+    }
+
+    const orientationLabel =
+        orientationMode === 'auto' ? 'Auto' : orientationMode === 'rotated' ? '90°' : '0°'
 
     const renderMapPanel = (session: RaceSession) => {
         const trackId = session.track || ''
@@ -311,20 +507,42 @@ export default function Lobby() {
                             </p>
                         </div>
                     </div>
-                    <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 border border-white/10 text-white/60">
-                        {session.drivers.length} {session.drivers.length === 1 ? 'Driver' : 'Drivers'}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                        {mapInfo?.has_map && (
+                            <button
+                                type="button"
+                                onClick={cycleOrientationMode}
+                                title="Switch map orientation (Auto / 90° / 0°)"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 hover:bg-white/10 border border-white/10 text-white/65 hover:text-white transition-all"
+                            >
+                                <RotateCw size={11} />
+                                <span>{orientationLabel}</span>
+                            </button>
+                        )}
+                        <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 border border-white/10 text-white/60">
+                            {session.drivers.length} {session.drivers.length === 1 ? 'Driver' : 'Drivers'}
+                        </span>
+                    </div>
                 </div>
 
                 {/* Map Canvas */}
-                <div className="flex-1 flex items-center justify-center min-h-[260px] rounded-2xl bg-[#07070b] border border-white/5 overflow-hidden p-4 relative">
+                <div
+                    ref={mapContainerRef}
+                    className="flex-1 flex items-center justify-center min-h-[260px] rounded-2xl bg-[#07070b] border border-white/5 overflow-hidden p-3 relative"
+                >
                     {mapInfo?.has_map ? (
-                        <div className="relative max-w-full max-h-full flex items-center justify-center">
-                            <div className="relative inline-block leading-none">
+                        fittedMap ? (
+                            <div
+                                className="relative shrink-0 leading-none"
+                                style={{
+                                    width: `${fittedMap.transform.renderW}px`,
+                                    height: `${fittedMap.transform.renderH}px`,
+                                }}
+                            >
                                 <img
-                                    src={mapImgUrl}
+                                    src={fittedMap.dataUrl}
                                     alt={formatTrack(trackId)}
-                                    className="block max-h-[58vh] max-w-full w-auto h-auto opacity-90 drop-shadow-[0_0_24px_rgba(255,255,255,0.08)]"
+                                    className="w-full h-full block select-none opacity-95 drop-shadow-[0_0_24px_rgba(255,255,255,0.10)]"
                                 />
                                 {hasProjectedDots &&
                                     session.drivers.map((drv, idx) => {
@@ -355,7 +573,17 @@ export default function Lobby() {
                                         )
                                     })}
                             </div>
-                        </div>
+                        ) : (
+                            <div className="relative max-w-full max-h-full flex items-center justify-center">
+                                <div className="relative inline-block leading-none">
+                                    <img
+                                        src={mapImgUrl}
+                                        alt={formatTrack(trackId)}
+                                        className="block max-h-[58vh] max-w-full w-auto h-auto opacity-90 drop-shadow-[0_0_24px_rgba(255,255,255,0.08)]"
+                                    />
+                                </div>
+                            </div>
+                        )
                     ) : (
                         <div className="text-center text-white/25 space-y-2">
                             <MapPin size={34} className="mx-auto opacity-30" />
@@ -660,14 +888,19 @@ export default function Lobby() {
 
     return (
         <div className="h-screen w-screen bg-[#050507] text-white overflow-hidden font-sans flex flex-col">
-            {/* Slim Auto-Rotate Bar */}
+            {/* Slim Auto-Rotate / Live-Lock Bar */}
             <div className="w-full h-1 bg-white/5 shrink-0">
                 <div
-                    className="h-full bg-ridge-brand transition-all duration-1000 ease-linear"
+                    className={`h-full transition-all duration-1000 ease-linear ${
+                        hasLiveActivity && activeScreen === 'sessions' ? 'bg-emerald-400' : 'bg-ridge-brand'
+                    }`}
                     style={{
-                        width: autoRotate
-                            ? `${((ROTATION_INTERVAL - countdown) / ROTATION_INTERVAL) * 100}%`
-                            : '100%',
+                        width:
+                            hasLiveActivity && activeScreen === 'sessions'
+                                ? '100%'
+                                : autoRotate
+                                ? `${((ROTATION_INTERVAL - countdown) / ROTATION_INTERVAL) * 100}%`
+                                : '100%',
                     }}
                 />
             </div>
@@ -687,6 +920,7 @@ export default function Lobby() {
                 <div className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-2xl border border-white/10">
                     <button
                         onClick={() => {
+                            setManualScreenOverride(false)
                             setActiveScreen('sessions')
                             setCountdown(ROTATION_INTERVAL)
                         }}
@@ -700,6 +934,7 @@ export default function Lobby() {
                     </button>
                     <button
                         onClick={() => {
+                            setManualScreenOverride(true)
                             setActiveScreen('nohesi')
                             setCountdown(ROTATION_INTERVAL)
                         }}
@@ -713,6 +948,7 @@ export default function Lobby() {
                     </button>
                     <button
                         onClick={() => {
+                            setManualScreenOverride(true)
                             setActiveScreen('records')
                             setCountdown(ROTATION_INTERVAL)
                         }}
@@ -727,18 +963,33 @@ export default function Lobby() {
                 </div>
 
                 <div className="flex items-center gap-3">
-                    <button
-                        onClick={() => setAutoRotate(prev => !prev)}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
-                            autoRotate
-                                ? 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'
-                                : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        }`}
-                        title="Pause or resume rotation (Space)"
-                    >
-                        {autoRotate ? <Pause size={12} /> : <Play size={12} />}
-                        <span>{autoRotate ? `${countdown}s` : 'Paused'}</span>
-                    </button>
+                    {hasLiveActivity && activeScreen === 'sessions' ? (
+                        <button
+                            onClick={() => {
+                                setManualScreenOverride(true)
+                                setActiveScreen('nohesi')
+                                setCountdown(ROTATION_INTERVAL)
+                            }}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25"
+                            title="Locked to Live Session while a server or race is open (click or press 2/3 to browse)"
+                        >
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                            <span>Live Locked</span>
+                        </button>
+                    ) : (
+                        <button
+                            onClick={() => setAutoRotate(prev => !prev)}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
+                                autoRotate
+                                    ? 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'
+                                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                            }`}
+                            title="Pause or resume rotation (Space)"
+                        >
+                            {autoRotate ? <Pause size={12} /> : <Play size={12} />}
+                            <span>{autoRotate ? `${countdown}s` : 'Paused'}</span>
+                        </button>
+                    )}
                     <div className="flex items-center gap-2 bg-white/[0.04] px-3 py-1.5 rounded-xl border border-white/10">
                         <span
                             className={`w-2 h-2 rounded-full ${

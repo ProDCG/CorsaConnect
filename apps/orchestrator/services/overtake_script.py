@@ -220,7 +220,7 @@ local function reportScoreToOrchestrator(force)
     local curScore = math.max(0, math.floor(score))
     local curPB = math.max(0, math.floor(pb))
     local changed = (curScore ~= reportLastScore) or (curPB ~= reportLastPB)
-    if not force and not (changed and reportTimer >= 2.0) and not (curScore > 0 and reportTimer >= 5.0) then
+    if not force and not (changed and reportTimer >= 1.0) and not (curScore > 0 and reportTimer >= 3.0) then
         return
     end
     if curScore == 0 and curPB == 0 and not force then
@@ -784,6 +784,7 @@ local function updateInner(dt)
                                 local label = isOncoming and ("ONCOMING " .. tier) or tier
                                 pushPopup(label .. " +" .. formatNumber(pts), color)
                                 broadcastScore(hitNewPB or true)
+                                reportScoreToOrchestrator(hitNewPB)
                             end
                         end
                     end

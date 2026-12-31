@@ -801,10 +801,11 @@ class ACServerUDPBridge:
             return None, car_info
         if _is_bot_or_spectator_name(driver_name):
             return None, car_info
+        d_low = driver_name.lower()
         for rig in self.state.get_group_rigs(self.group_id):
             r_id = str(rig.get("rig_id", ""))
             r_driver = str(rig.get("driver_name") or "").strip()
-            if driver_name and (driver_name == r_driver or driver_name == r_id):
+            if d_low and (d_low == r_driver.lower() or d_low == r_id.lower() or (r_id and d_low.endswith(r_id.lower()))):
                 return rig, car_info
         return None, car_info
 
@@ -929,10 +930,17 @@ class ACServerUDPBridge:
         if existing and existing.get("source") == "lua" and (now - float(existing.get("updated_at", 0))) < 5.0:
             return
         driver_name = str(matched_rig.get("driver_name") or car_info.get("driver_name") or rig_id)
+        active_group_sid = ""
+        if hasattr(self.state, "get_all_sessions"):
+            for s in self.state.get_all_sessions():
+                if s.get("status") == "racing" and str(s.get("group_id") or "") == self.group_id:
+                    active_group_sid = str(s.get("session_id") or "")
+                    break
         session_id = str(
-            self.session_id
-            or matched_rig.get("current_session_id")
+            matched_rig.get("current_session_id")
+            or active_group_sid
             or self.state.get_latest_session_id()
+            or self.session_id
             or self.group_id
         )
         score = int(float(snapshot.get("score", 0)))
