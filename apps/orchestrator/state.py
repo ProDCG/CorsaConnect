@@ -939,7 +939,12 @@ class AppState:
         logger.info("Started new race session: %s (%s @ %s, rigs=%s)", session_id, group_name, track, rig_ids)
         return session_id
 
-    def finish_race_session(self, session_id: str | None = None, rig_ids: list[str] | None = None) -> list[str]:
+    def finish_race_session(
+        self,
+        session_id: str | None = None,
+        rig_ids: list[str] | None = None,
+        group_id: str | None = None,
+    ) -> list[str]:
         """Mark sessions as finished and return newly finished session IDs (idempotent)."""
         finished_sids: list[str] = []
         with self._lock:
@@ -975,33 +980,40 @@ class AppState:
                 if self._active_session and self._active_session.get("session_id") == session_id:
                     self._active_session["status"] = "finished"
                     self._active_session["finished_at"] = now
-            elif rig_ids:
+            elif rig_ids or group_id:
                 for sid, sdata in self._sessions.items():
                     s_rids = sdata.get("rig_ids", [])
-                    if isinstance(s_rids, (list, tuple, set)) and any(r in s_rids for r in rig_ids):
+                    matches_group = bool(group_id and str(sdata.get("group_id") or "") == str(group_id))
+                    matches_rig = bool(
+                        rig_ids
+                        and isinstance(s_rids, (list, tuple, set))
+                        and any(r in s_rids for r in rig_ids)
+                    )
+                    if matches_group or matches_rig:
                         if sdata.get("status") != "finished":
                             sdata["status"] = "finished"
                             sdata["finished_at"] = now
                             _record_finished(sid)
-                            logger.info("Finished race session for rigs %s: %s", rig_ids, sid)
+                            logger.info("Finished race session (group=%s, rigs=%s): %s", group_id, rig_ids, sid)
                         _clear_rigs_for_session(sid, s_rids)
                         if self._active_session and self._active_session.get("session_id") == sid:
                             self._active_session["status"] = "finished"
                             self._active_session["finished_at"] = now
-                for rid in rig_ids:
-                    r_obj = self._rigs.get(rid)
-                    if r_obj and r_obj.get("current_session_id"):
-                        csid = str(r_obj["current_session_id"])
-                        r_obj["current_session_id"] = None
-                        sess = self._sessions.get(csid)
-                        if sess is not None:
-                            if sess.get("status") != "finished":
-                                sess["status"] = "finished"
-                                sess["finished_at"] = now
+                if rig_ids:
+                    for rid in rig_ids:
+                        r_obj = self._rigs.get(rid)
+                        if r_obj and r_obj.get("current_session_id"):
+                            csid = str(r_obj["current_session_id"])
+                            r_obj["current_session_id"] = None
+                            sess = self._sessions.get(csid)
+                            if sess is not None:
+                                if sess.get("status") != "finished":
+                                    sess["status"] = "finished"
+                                    sess["finished_at"] = now
+                                    _record_finished(csid)
+                                _clear_rigs_for_session(csid, sess.get("rig_ids"))
+                            else:
                                 _record_finished(csid)
-                            _clear_rigs_for_session(csid, sess.get("rig_ids"))
-                        else:
-                            _record_finished(csid)
             else:
                 for sid, sdata in self._sessions.items():
                     if sdata.get("status") == "racing":

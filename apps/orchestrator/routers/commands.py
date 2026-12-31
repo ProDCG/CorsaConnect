@@ -75,9 +75,14 @@ def create_router(state: AppState) -> APIRouter:
         return payload
 
     def _check_and_notify_podiums(finished_sids: list[str], bg_tasks: BackgroundTasks) -> None:
+        from apps.orchestrator.services.discord import notify_session_podium
+        from apps.orchestrator.services.leaderboard_db import is_unregistered_rig_driver
+
         webhook_url = getattr(state.settings, "discord_webhook_url", None)
         notify_podiums = getattr(state.settings, "discord_notify_podiums", False)
         ridge_svc = getattr(state, "ridge_service", None)
+        all_sessions = state.get_all_sessions() if hasattr(state, "get_all_sessions") else []
+        live_overtakes = state.get_all_live_overtakes() if hasattr(state, "get_all_live_overtakes") else {}
 
         for sid in dict.fromkeys(finished_sids):
             # Finalize & sync laps with Ridge API if auto-sync is enabled (once per session)
@@ -89,11 +94,99 @@ def create_router(state: AppState) -> APIRouter:
             ):
                 bg_tasks.add_task(ridge_svc.sync_session_laps, sid, True)
 
-            if webhook_url and notify_podiums and state.mark_session_podium_notified(sid):
-                from apps.orchestrator.services.discord import notify_session_podium
-                standings = state.leaderboard_db.get_session_standings(sid)
-                if standings:
-                    bg_tasks.add_task(notify_session_podium, str(webhook_url), standings)
+            if not (webhook_url and notify_podiums and state.mark_session_podium_notified(sid)):
+                continue
+
+            s_info = next((s for s in all_sessions if str(s.get("session_id") or "") == sid), None)
+            group_id = str(s_info.get("group_id") or "") if s_info else ""
+            group_name = str(s_info.get("group_name") or "") if s_info else ""
+            group_obj = state.get_group(group_id) if group_id else None
+            if not group_obj and group_name:
+                group_obj = next((g for g in state.get_groups() if g.name == group_name), None)
+                if group_obj:
+                    group_id = group_obj.id
+
+            lap_standings = state.leaderboard_db.get_session_standings(sid)
+
+            # Build merged No Hesi score standings (persistent DB + live memory), excluding SR1-SR6 / unnamed rigs
+            ot_by_rig: dict[str, dict[str, object]] = {}
+
+            def _merge_ot(row: dict[str, object]) -> None:
+                rig_id = str(row.get("rig_id") or "").strip()
+                d_name = str(row.get("driver_name") or "").strip()
+                if not rig_id or is_unregistered_rig_driver(d_name, rig_id):
+                    return
+                score_val = max(
+                    int(float(str(row.get("best_score") or 0))),
+                    int(float(str(row.get("score") or 0))),
+                )
+                if score_val <= 0:
+                    return
+                combo_val = float(str(row.get("best_combo") or row.get("combo") or 1.0))
+                passes_val = int(float(str(row.get("overtakes") or 0)))
+                near_val = int(float(str(row.get("near_misses") or 0)))
+                car_val = str(row.get("car") or "").strip()
+                existing = ot_by_rig.get(rig_id)
+                if existing is None:
+                    ot_by_rig[rig_id] = {
+                        "rig_id": rig_id,
+                        "driver_name": d_name,
+                        "car": car_val,
+                        "score": score_val,
+                        "best_combo": combo_val,
+                        "overtakes": passes_val,
+                        "near_misses": near_val,
+                    }
+                else:
+                    existing["score"] = max(int(existing["score"]), score_val)  # type: ignore[arg-type]
+                    existing["best_combo"] = max(float(existing["best_combo"]), combo_val)  # type: ignore[arg-type]
+                    existing["overtakes"] = max(int(existing["overtakes"]), passes_val)  # type: ignore[arg-type]
+                    existing["near_misses"] = max(int(existing["near_misses"]), near_val)  # type: ignore[arg-type]
+                    if car_val and not existing.get("car"):
+                        existing["car"] = car_val
+
+            for db_row in state.leaderboard_db.get_overtake_session(session_id=sid, limit=50):
+                _merge_ot(db_row)
+            for live_row in live_overtakes.values():
+                row_sid = str(live_row.get("session_id") or "")
+                row_gid = str(live_row.get("group_id") or "")
+                if row_sid == sid or (group_id and row_gid == group_id):
+                    _merge_ot(live_row)
+
+            ot_drivers = sorted(
+                ot_by_rig.values(),
+                key=lambda d: (
+                    int(d["score"]),  # type: ignore[arg-type]
+                    float(d["best_combo"]),  # type: ignore[arg-type]
+                    int(d["overtakes"]),  # type: ignore[arg-type]
+                ),
+                reverse=True,
+            )
+
+            is_nohesi_session = bool(
+                group_obj and (group_obj.mode == "nohesi" or getattr(group_obj, "overtake_enabled", False))
+            ) or (bool(ot_drivers) and not lap_standings)
+
+            if is_nohesi_session and ot_drivers:
+                nohesi_standings: dict[str, object] = {
+                    "session_id": sid,
+                    "track": (
+                        (s_info.get("track") if s_info else None)
+                        or (group_obj.track if group_obj else None)
+                        or "Highway"
+                    ),
+                    "group_name": (
+                        (s_info.get("group_name") if s_info else None)
+                        or (group_obj.name if group_obj else None)
+                        or "No Hesi Session"
+                    ),
+                    "mode": "nohesi",
+                    "overtake_enabled": True,
+                    "drivers": ot_drivers,
+                }
+                bg_tasks.add_task(notify_session_podium, str(webhook_url), nohesi_standings)
+            elif lap_standings:
+                bg_tasks.add_task(notify_session_podium, str(webhook_url), lap_standings)
 
     def _reuse_or_start_session(
         track: str,
@@ -379,7 +472,7 @@ def create_router(state: AppState) -> APIRouter:
                 state.update_rig_field(rid, "kill_requested_at", time.time())
                 state.update_rig_field(rid, "last_lap_count", 0)
                 state.update_rig_field(rid, "race_armed", False)
-            finished_sids = state.finish_race_session(rig_ids=list(group.rig_ids))
+            finished_sids = state.finish_race_session(rig_ids=list(group.rig_ids), group_id=group.id)
             _check_and_notify_podiums(finished_sids, background_tasks)
             if finished_sids or was_any_active:
                 background_tasks.add_task(

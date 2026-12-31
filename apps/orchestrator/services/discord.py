@@ -53,7 +53,11 @@ def _is_duplicate_webhook(
 
 
 def send_discord_webhook(
-    webhook_url: str, title: str, description: str, fields: list[dict[str, Any]] | None = None
+    webhook_url: str,
+    title: str,
+    description: str,
+    fields: list[dict[str, Any]] | None = None,
+    color: int = 0x6366F1,
 ) -> None:
     """Send a rich embed message to a Discord webhook."""
     if not webhook_url:
@@ -68,7 +72,7 @@ def send_discord_webhook(
             {
                 "title": title,
                 "description": description,
-                "color": 0x6366F1,  # Indigo color (ridge-brand)
+                "color": color,
                 "fields": fields or [],
             }
         ]
@@ -150,16 +154,71 @@ def notify_session_podium(
     track_display = track.replace("_", " ").title()
     group_name = str(session_standings.get("group_name") or "Race Group")
 
-    # Filter to drivers with valid lap times
+    def _extract_score(entry: dict[str, Any]) -> int:
+        return max(
+            int(entry.get("best_score") or 0),
+            int(entry.get("overtake_best") or 0),
+            int(entry.get("score") or 0),
+            int(entry.get("overtake_score") or 0),
+        )
+
+    has_lap_times = any(
+        d.get("best_lap_time_ms") and d.get("best_lap_time_ms", 0) > 0 for d in drivers
+    )
+    has_scores = any(_extract_score(d) > 0 for d in drivers)
+    is_nohesi = (
+        bool(session_standings.get("overtake_enabled"))
+        or str(session_standings.get("mode") or "").strip().lower() == "nohesi"
+        or (not has_lap_times and has_scores)
+    )
+
+    medals = ["🥇 1st Place", "🥈 2nd Place", "🥉 3rd Place"]
+    fields: list[dict[str, Any]] = []
+
+    if is_nohesi:
+        scored_drivers = [d for d in drivers if _extract_score(d) > 0]
+        if not scored_drivers:
+            return
+        scored_drivers.sort(
+            key=lambda d: (
+                _extract_score(d),
+                float(d.get("best_combo") or d.get("overtake_combo") or 1.0),
+                int(d.get("overtakes") or 0),
+            ),
+            reverse=True,
+        )
+        title = f"🏆 Session Completed: {group_name}"
+        description = f"The No Hesi session at **{track_display}** has concluded! Final rankings by score:"
+
+        for idx, d in enumerate(scored_drivers[:10]):
+            d_name = d.get("driver_name") or f"Rig {d.get('rig_id')}"
+            rank_label = medals[idx] if idx < 3 else f"#{idx + 1}"
+            score_val = _extract_score(d)
+            combo_val = float(d.get("best_combo") or d.get("overtake_combo") or 1.0)
+            overtakes_val = int(d.get("overtakes") or 0)
+            near_misses_val = int(d.get("near_misses") or 0)
+            car_str = str(d.get("car") or "").replace("_", " ").title()
+            val = (
+                f"**Score:** {score_val:,} PTS\n"
+                f"**Combo:** {combo_val:.1f}x · **Passes:** {overtakes_val} · **Near Misses:** {near_misses_val}\n"
+                f"**Car:** {car_str or 'N/A'}"
+            )
+            fields.append({
+                "name": f"{rank_label} — {d_name}",
+                "value": val,
+                "inline": False,
+            })
+
+        send_discord_webhook(webhook_url, title, description, fields, color=0x9333EA)
+        return
+
+    # Standard Racing mode: filter to drivers with valid lap times
     valid_drivers = [d for d in drivers if d.get("best_lap_time_ms") and d.get("best_lap_time_ms", 0) > 0]
     if not valid_drivers:
         return
 
     title = f"🏆 Session Completed: {group_name}"
     description = f"The race session at **{track_display}** has concluded! Here are the podium standings:"
-
-    medals = ["🥇 1st Place", "🥈 2nd Place", "🥉 3rd Place"]
-    fields: list[dict[str, Any]] = []
 
     for idx, d in enumerate(valid_drivers[:3]):
         d_name = d.get("driver_name") or f"Rig {d.get('rig_id')}"
