@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks, Request
 from pydantic import BaseModel
 
 from apps.orchestrator.services.discord import format_lap_time, send_debug_notification
+from apps.orchestrator.services.leaderboard_db import is_unregistered_rig_driver
 from apps.orchestrator.state import AppState
 from shared.models import LeaderboardEntry, RigStatusUpdate
 
@@ -196,7 +197,14 @@ def create_router(state: AppState) -> APIRouter:
 
             if current_status == "racing" and isinstance(completed, (int, float)):
                 is_new_lap, _prev_laps = state.claim_lap_completion(rig_id, int(completed))
-                if is_new_lap:
+                driver_name_val = str(rig.get("driver_name") or "").strip()
+                if is_new_lap and is_unregistered_rig_driver(driver_name_val, rig_id):
+                    logger.debug(
+                        "Rig %s lap %d completed without a registered driver name — skipping leaderboard",
+                        rig_id,
+                        completed,
+                    )
+                elif is_new_lap:
                     # Lap validation check (reject out-laps and cut laps)
                     is_valid = update.telemetry.get("last_lap_valid")
                     if is_valid is None:

@@ -353,19 +353,22 @@ def create_router(state: AppState) -> APIRouter:
             source=str(payload.get("source") or "lua"),
         )
         if int(live["best_score"]) > 0:  # type: ignore[arg-type]
-            state.leaderboard_db.upsert_overtake_score(
-                rig_id=rig_id,
-                session_id=session_id,
-                score=int(live["best_score"]),  # type: ignore[arg-type]
-                driver_name=resolved_driver,
-                driver_uuid=str((rig_obj or {}).get("driver_uuid") or "") or None,
-                car=car or None,
-                track=track or None,
-                group_name=group_name or None,
-                best_combo=combo,
-                overtakes=overtakes,
-                near_misses=near_misses,
-            )
+            from apps.orchestrator.services.leaderboard_db import is_unregistered_rig_driver
+
+            if not is_unregistered_rig_driver(resolved_driver, rig_id):
+                state.leaderboard_db.upsert_overtake_score(
+                    rig_id=rig_id,
+                    session_id=session_id,
+                    score=int(live["best_score"]),  # type: ignore[arg-type]
+                    driver_name=resolved_driver,
+                    driver_uuid=str((rig_obj or {}).get("driver_uuid") or "") or None,
+                    car=car or None,
+                    track=track or None,
+                    group_name=group_name or None,
+                    best_combo=combo,
+                    overtakes=overtakes,
+                    near_misses=near_misses,
+                )
         return {"status": "success", "entry": live}
 
     @router.get("/leaderboard/overtake")

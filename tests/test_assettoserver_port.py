@@ -4542,6 +4542,224 @@ class TestSessionModesAndMapCategories(unittest.TestCase):
             finally:
                 server_router._manager = prev_mgr
 
+    def test_unregistered_rig_laps_and_overtakes_blocked_and_purged(self) -> None:
+        import sqlite3
+        import sys
+        import time
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.leaderboard_db import LeaderboardDB, is_unregistered_rig_driver
+            from apps.orchestrator.state import AppState
+            from shared.models import LeaderboardEntry
+
+            # Helper classification checks
+            for bad in (None, "", "   ", "SR1", "SR2", "SR3", "SR4", "SR5", "SR6", "sr-3", "RIG-01", "Unassigned", "Driver"):
+                self.assertTrue(is_unregistered_rig_driver(bad, "SR1"), msg=f"Expected blocked: {bad!r}")
+            self.assertTrue(is_unregistered_rig_driver("CustomRigA", "CustomRigA"))
+            for good in ("Alex", "Mason (Guest)", "Guest", "DeltaSR4", "Rig SR6"):
+                self.assertFalse(is_unregistered_rig_driver(good, "SR1"), msg=f"Expected allowed: {good!r}")
+
+            state = AppState(data_dir=tmpdir)
+            db = state.leaderboard_db
+            now = time.time()
+
+            # Unregistered laps & overtake scores are NOT persisted or cached
+            for rig_id, dname in (("SR1", None), ("SR2", ""), ("SR3", "SR3"), ("SR4", "sr4"), ("SR5", "Unassigned")):
+                rec, prev = state.record_lap_atomic(
+                    LeaderboardEntry(
+                        rig_id=rig_id,
+                        driver_name=dname,
+                        car="bmw_m4",
+                        track="monza",
+                        lap=2,
+                        lap_time_ms=101_000,
+                        session_id="s-unreg",
+                        timestamp=now,
+                    )
+                )
+                self.assertFalse(rec)
+                self.assertIsNone(prev)
+                db.upsert_overtake_score(
+                    rig_id, "ot-unreg", 55_000, driver_name=dname, car="bmw_m4", track="srp", timestamp=now
+                )
+
+            # Registered driver IS persisted
+            rec_ok, _ = state.record_lap_atomic(
+                LeaderboardEntry(
+                    rig_id="SR1",
+                    driver_name="Alex",
+                    car="bmw_m4",
+                    track="monza",
+                    lap=2,
+                    lap_time_ms=99_500,
+                    session_id="s-reg",
+                    timestamp=now,
+                )
+            )
+            self.assertTrue(rec_ok)
+            db.upsert_overtake_score(
+                "SR1", "ot-reg", 88_000, driver_name="Alex", car="bmw_m4", track="srp", timestamp=now
+            )
+
+            self.assertEqual(len(state._leaderboard), 1)
+            self.assertEqual([e.driver_name for e in db.get_session_best_all()], ["Alex"])
+            self.assertEqual([r["driver_name"] for r in db.get_overtake_all_time()], ["Alex"])
+
+            # Seed stale SR1-SR6 / NULL rows directly into SQLite and confirm auto-purge on startup
+            db_path = os.path.join(tmpdir, "leaderboard.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """INSERT INTO laps (rig_id, driver_name, car, track, lap, lap_time_ms, session_id, timestamp, is_valid)
+                   VALUES ('SR4', 'SR4', 'car', 'monza', 1, 120000, 'old-s', ?, 1),
+                          ('SR6', NULL, 'car', 'monza', 1, 121000, 'old-s', ?, 1)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO session_best (rig_id, driver_name, car, track, lap, lap_time_ms, session_id, timestamp)
+                   VALUES ('SR4', 'SR4', 'car', 'monza', 1, 120000, 'old-s', ?),
+                          ('SR6', NULL, 'car', 'monza', 1, 121000, 'old-s', ?)""",
+                (now, now),
+            )
+            conn.execute(
+                """INSERT INTO overtake_scores (rig_id, driver_name, car, track, session_id, score, timestamp)
+                   VALUES ('SR2', 'SR2', 'car', 'srp', 'old-ot', 42000, ?),
+                          ('SR5', '', 'car', 'srp', 'old-ot', 31000, ?)""",
+                (now, now),
+            )
+            conn.commit()
+            conn.close()
+
+            reopened = LeaderboardDB(db_path)
+            self.assertEqual([e.driver_name for e in reopened.get_raw_laps()], ["Alex"])
+            self.assertEqual([e.driver_name for e in reopened.get_session_best_all()], ["Alex"])
+            self.assertEqual([r["driver_name"] for r in reopened.get_overtake_all_time()], ["Alex"])
+
+    def test_nohesi_session_completed_discord_embed_ranked_by_score(self) -> None:
+        import asyncio
+        import json
+        import sys
+        from unittest import mock
+        import shared.utils  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        if "fastapi" in stubs and not hasattr(stubs["fastapi"], "Query"):
+            stubs["fastapi"].Query = lambda default=None, **_kw: default  # type: ignore[attr-defined]
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.services.discord import clear_webhook_dedup_cache, notify_session_podium
+            from apps.orchestrator.state import AppState
+            from shared.models import Command
+
+            clear_webhook_dedup_cache()
+            sent_payloads: list[dict[str, object]] = []
+
+            class _FakeResp:
+                status = 204
+                def __enter__(self): return self
+                def __exit__(self, *_a): return False
+
+            def _fake_urlopen(req, timeout=5.0):  # noqa: ARG001
+                sent_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            # 1) Direct notify_session_podium sorting & formatting check
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                notify_session_podium(
+                    "https://discord.com/api/webhooks/test/nh-direct",
+                    {
+                        "session_id": "nh-direct",
+                        "track": "shutoko_revival_project",
+                        "group_name": "Night Cut-Up",
+                        "mode": "nohesi",
+                        "overtake_enabled": True,
+                        "drivers": [
+                            {"rig_id": "SR1", "driver_name": "Alex", "car": "bmw_m4", "score": 50_000, "best_combo": 5.2, "overtakes": 12, "near_misses": 6},
+                            {"rig_id": "SR2", "driver_name": "Mason", "car": "porsche_911", "score": 145_500, "best_combo": 9.8, "overtakes": 34, "near_misses": 19},
+                            {"rig_id": "SR3", "driver_name": "Jordan", "car": "gtr_r35", "score": 82_100, "best_combo": 6.4, "overtakes": 21, "near_misses": 10},
+                            {"rig_id": "SR5", "driver_name": "Riley", "car": "supra_mk5", "score": 19_000, "best_combo": 3.0, "overtakes": 7, "near_misses": 3},
+                        ],
+                    },
+                )
+            self.assertEqual(len(sent_payloads), 1)
+            embed = sent_payloads[0]["embeds"][0]  # type: ignore[index]
+            self.assertEqual(embed["color"], 0x9333EA)
+            self.assertIn("No Hesi", embed["description"])
+            fields = embed["fields"]
+            self.assertEqual(len(fields), 4)
+            self.assertIn("Mason", fields[0]["name"])
+            self.assertIn("1st Place", fields[0]["name"])
+            self.assertIn("145,500 PTS", fields[0]["value"])
+            self.assertIn("Jordan", fields[1]["name"])
+            self.assertIn("Alex", fields[2]["name"])
+            self.assertIn("#4 — Riley", fields[3]["name"])
+
+            # 2) End-to-end group LAUNCH_RACE -> scores (incl. unnamed SR4) -> KILL_RACE twice -> 1 Discord embed
+            clear_webhook_dedup_cache()
+            sent_payloads.clear()
+            state = AppState(data_dir=tmpdir)
+            state.settings.discord_webhook_url = "https://discord.com/api/webhooks/test/nh-e2e"
+            state.settings.discord_notify_podiums = True
+
+            grp = state.create_group("SRP Lounge", mode="nohesi")
+            for rid, ip, dname in (
+                ("SR1", "10.0.0.11", "Alex"),
+                ("SR2", "10.0.0.12", "Mason"),
+                ("SR3", "10.0.0.13", "Jordan"),
+                ("SR4", "10.0.0.14", None),
+            ):
+                state.upsert_rig(rid, {"ip": ip, "status": "idle", "driver_name": dname, "selected_car": "bmw_m4"})
+                state.add_rig_to_group(grp.id, rid)
+
+            cmd_router = create_commands_router(state)
+            send_group_cmd = cmd_router.method_routes[("POST", "/command/group/{group_id}")]
+
+            with mock.patch("apps.orchestrator.routers.commands.dispatch_command"), \
+                 mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                bg_start = BackgroundTasks()
+                asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="LAUNCH_RACE"), bg_start))
+                bg_start.run_all()
+                sid = state.get_latest_session_id()
+                self.assertIsNotNone(sid)
+                assert sid is not None
+
+                # Persist scores for Alex and Jordan, live-only score for Mason, and unnamed SR4 (must be excluded)
+                state.leaderboard_db.upsert_overtake_score(
+                    "SR1", sid, 60_000, driver_name="Alex", car="bmw_m4", track=grp.track, best_combo=5.0, overtakes=14, near_misses=7
+                )
+                state.leaderboard_db.upsert_overtake_score(
+                    "SR3", sid, 25_000, driver_name="Jordan", car="gtr_r35", track=grp.track, best_combo=3.2, overtakes=8, near_misses=4
+                )
+                state.update_live_overtake(
+                    "SR2", driver_name="Mason", group_id=grp.id, session_id=sid, score=90_000, best_score=110_000, combo=8.5, overtakes=28, near_misses=15, track=grp.track, car="porsche_911"
+                )
+                state.update_live_overtake(
+                    "SR4", driver_name="SR4", group_id=grp.id, session_id=sid, score=999_999, best_score=999_999, combo=15.0, overtakes=99, near_misses=99, track=grp.track, car="bmw_m4"
+                )
+
+                bg_stop1 = BackgroundTasks()
+                bg_stop2 = BackgroundTasks()
+                asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="KILL_RACE"), bg_stop1))
+                asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="KILL_RACE"), bg_stop2))
+                bg_stop1.run_all()
+                bg_stop2.run_all()
+
+            self.assertEqual(len(sent_payloads), 1)
+            e2e_embed = sent_payloads[0]["embeds"][0]  # type: ignore[index]
+            e2e_fields = e2e_embed["fields"]
+            self.assertEqual(len(e2e_fields), 3)
+            self.assertIn("Mason", e2e_fields[0]["name"])
+            self.assertIn("110,000 PTS", e2e_fields[0]["value"])
+            self.assertIn("Alex", e2e_fields[1]["name"])
+            self.assertIn("Jordan", e2e_fields[2]["name"])
+            for f in e2e_fields:
+                self.assertNotIn("SR4", f["name"])
+
 
 if __name__ == "__main__":
     unittest.main()

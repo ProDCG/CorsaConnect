@@ -688,6 +688,16 @@ class ACServerUDPBridge:
 
         rig_id = str(matched_rig.get("rig_id", ""))
         resolved_driver = str(matched_rig.get("driver_name") or driver_name or rig_id)
+        from apps.orchestrator.services.leaderboard_db import is_unregistered_rig_driver
+
+        if is_unregistered_rig_driver(resolved_driver, rig_id):
+            logger.debug(
+                "UDP bridge skipping lap %d for unregistered rig %s (%s)",
+                lap_num,
+                rig_id,
+                resolved_driver,
+            )
+            return
         session_id = str(
             matched_rig.get("current_session_id")
             or self.state.get_latest_session_id()
@@ -982,20 +992,23 @@ class ACServerUDPBridge:
             source="udp",
         )
         if best > 0:
-            self.state.leaderboard_db.upsert_overtake_score(
-                rig_id=rig_id,
-                session_id=session_id,
-                score=best,
-                driver_name=driver_name,
-                driver_uuid=str(matched_rig.get("driver_uuid") or "") or None,
-                car=car_model,
-                track=self.track,
-                group_name=self.group_name,
-                best_combo=combo,
-                overtakes=overtakes,
-                near_misses=near_misses,
-                timestamp=now,
-            )
+            from apps.orchestrator.services.leaderboard_db import is_unregistered_rig_driver
+
+            if not is_unregistered_rig_driver(driver_name, rig_id):
+                self.state.leaderboard_db.upsert_overtake_score(
+                    rig_id=rig_id,
+                    session_id=session_id,
+                    score=best,
+                    driver_name=driver_name,
+                    driver_uuid=str(matched_rig.get("driver_uuid") or "") or None,
+                    car=car_model,
+                    track=self.track,
+                    group_name=self.group_name,
+                    best_combo=combo,
+                    overtakes=overtakes,
+                    near_misses=near_misses,
+                    timestamp=now,
+                )
 
     def get_human_positions(self) -> list[dict[str, object]]:
         """Return latest live positions for connected human drivers (no AI/Spectator)."""
