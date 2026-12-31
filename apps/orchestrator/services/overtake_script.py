@@ -63,6 +63,7 @@ local HUD_STYLE = "__HUD_STYLE__"
 local SHOW_LEADERBOARD = __SHOW_LEADERBOARD__
 local PENALTIES_ENABLED = __PENALTIES_ENABLED__
 local SESSION_ID = "__SESSION_ID__"
+local REPORT_URL = "__REPORT_URL__"
 local COMBO_DURATION = 8.0
 local SLOW_GRACE_TIME = 3.0
 local PASS_COOLDOWN = 2.5
@@ -121,6 +122,9 @@ local lbBroadcastTimer = 0.0
 local lbLastSentScore = -1
 local lbLastSentPB = -1
 local lbLastSentCombo10 = -1
+local reportTimer = 0.0
+local reportLastScore = -1
+local reportLastPB = -1
 
 do
     if ac and ac.OnlineEvent and ac.StructItem then
@@ -183,6 +187,61 @@ local function formatTimer(seconds)
     return string.format("%02d:%02d", mins, secs)
 end
 
+local function jsonEscape(str)
+    local s = tostring(str or "")
+    s = string.gsub(s, "\\", "\\\\")
+    s = string.gsub(s, '"', '\\"')
+    s = string.gsub(s, "\r", "")
+    s = string.gsub(s, "\n", " ")
+    return s
+end
+
+local function isSpectatorName(name)
+    if type(name) ~= "string" then
+        return false
+    end
+    return string.lower(name) == "spectator"
+end
+
+local function reportScoreToOrchestrator(force)
+    if REPORT_URL == "" or not web or not web.post then
+        return
+    end
+    local selfName = ""
+    if ac and ac.getDriverName then
+        local okN, resN = pcall(ac.getDriverName, 0)
+        if okN and type(resN) == "string" then
+            selfName = resN
+        end
+    end
+    if isSpectatorName(selfName) then
+        return
+    end
+    local curScore = math.max(0, math.floor(score))
+    local curPB = math.max(0, math.floor(pb))
+    local changed = (curScore ~= reportLastScore) or (curPB ~= reportLastPB)
+    if not force and not (changed and reportTimer >= 2.0) and not (curScore > 0 and reportTimer >= 5.0) then
+        return
+    end
+    if curScore == 0 and curPB == 0 and not force then
+        return
+    end
+    reportTimer = 0.0
+    reportLastScore = curScore
+    reportLastPB = curPB
+    local body = string.format(
+        '{"driver_name":"%s","score":%d,"best_score":%d,"combo":%.2f,"overtakes":%d,"near_misses":%d,"session_id":"%s"}',
+        jsonEscape(selfName),
+        curScore,
+        curPB,
+        combo,
+        overtakeCount,
+        nearMissCount,
+        jsonEscape(SESSION_ID)
+    )
+    pcall(web.post, REPORT_URL, { ["Content-Type"] = "application/json" }, body, function() end)
+end
+
 local function broadcastScore(force)
     if not lbEvent then
         return
@@ -240,15 +299,45 @@ local function bankScoreAndReset(endReasonText, endColor)
     overtakeCount = 0
     nearMissCount = 0
     broadcastScore(true)
+    reportScoreToOrchestrator(true)
 end
 
 local function isAiOrTrafficName(name)
     if type(name) ~= "string" or name == "" then
         return false
     end
-    local lower = string.lower(name)
-    if string.find(lower, "^ai driver") or string.find(lower, "^traffic car") then
+    local trimmed = string.match(name, "^%s*(.-)%s*$") or ""
+    local lower = string.lower(trimmed)
+    if lower == "spectator"
+        or lower == "traffic"
+        or lower == "ai"
+        or string.find(lower, "^traffic[%s_%-%d]")
+        or string.find(lower, "^ai[%s_%-%d]")
+        or string.find(lower, "^bot[%s_%-%d]")
+    then
         return true
+    end
+    return false
+end
+
+local function isAiOrTrafficCar(carIdx, carObj, name)
+    if carObj then
+        local okAi, isAi = pcall(function() return carObj.isAIControlled end)
+        if okAi and isAi then
+            return true
+        end
+    end
+    if isAiOrTrafficName(name) then
+        return true
+    end
+    if ac and ac.getDriverTeam then
+        local okT, team = pcall(ac.getDriverTeam, carIdx)
+        if okT and type(team) == "string" and team ~= "" then
+            local tLower = string.lower(string.match(team, "^%s*(.-)%s*$") or "")
+            if tLower == "traffic" or tLower == "ai" or tLower == "spectator" then
+                return true
+            end
+        end
     end
     return false
 end
@@ -386,6 +475,7 @@ local function updateInner(dt)
     end
     simTime = simTime + dt
     lbBroadcastTimer = lbBroadcastTimer + dt
+    reportTimer = reportTimer + dt
 
     -- Advance visual timers and popups even while waiting between events
     if pitGrace > 0 then
@@ -446,6 +536,13 @@ local function updateInner(dt)
     lastSessionType = curSessType
     if sim.isReplayActive or sim.isInMainMenu or sim.isPaused then
         return
+    end
+    -- Skip scoring on the ghost Spectator client
+    if ac.getDriverName then
+        local okSelf, selfName = pcall(ac.getDriverName, 0)
+        if okSelf and isSpectatorName(selfName) then
+            return
+        end
     end
 
     -- Pit / spawn protection
@@ -548,6 +645,7 @@ local function updateInner(dt)
 
     -- Periodic leaderboard sync
     broadcastScore(false)
+    reportScoreToOrchestrator(false)
 
     -- Overtake / near-miss detection across all other cars
     local pPos = player.position
@@ -710,7 +808,7 @@ local function buildLeaderboardRows(sim, player)
     local selfBest = math.max(math.floor(score), math.floor(pb))
     table.insert(rows, {
         carIdx = 0,
-        name = truncateName(selfName, 13),
+        name = truncateName(selfName, 20),
         score = selfBest,
         isSelf = true,
     })
@@ -718,9 +816,9 @@ local function buildLeaderboardRows(sim, player)
     local carsCount = (sim and sim.carsCount) or 1
     for i = 1, carsCount - 1 do
         local other = ac.getCar(i)
-        if other and other.isConnected and not other.isAIControlled then
+        if other and other.isConnected then
             local name = getCarDisplayName(i, other)
-            if not isAiOrTrafficName(name) then
+            if not isAiOrTrafficCar(i, other, name) then
                 local peer = lbPeers[i]
                 local peerScore = 0
                 if peer and (not peer.driverName or peer.driverName == name) then
@@ -728,7 +826,7 @@ local function buildLeaderboardRows(sim, player)
                 end
                 table.insert(rows, {
                     carIdx = i,
-                    name = truncateName(name, 13),
+                    name = truncateName(name, 20),
                     score = peerScore,
                     isSelf = false,
                 })
@@ -904,39 +1002,13 @@ local function drawHudContents(sim, player, cardW, cardH, cardY)
         end
     end
 
-    -- Floating pop-up callout feed below main card
-    for idx = 1, #popups do
-        local p = popups[idx]
-        local t = math.max(0.0, math.min(1.0, p.age / POPUP_LIFETIME))
-        local alpha = 1.0
-        if t > 0.65 then
-            alpha = math.max(0.0, 1.0 - (t - 0.65) / 0.35)
-        end
-        local driftY = (1.0 - t) * 8.0
-        local rowY = cardY2 + 14 + (idx - 1) * 30 - driftY
-        local pushed = pushFont("Black")
-        local textW = measureTextW(p.text, 14)
-        local halfPill = math.floor(textW * 0.5) + 14
-        ui.drawRectFilled(
-            vec2(220 - halfPill, rowY - 2),
-            vec2(220 + halfPill, rowY + 22),
-            rgbm(0.04, 0.04, 0.06, 0.86 * alpha),
-            8
-        )
-        pcall(
-            ui.dwriteDrawText,
-            p.text,
-            14,
-            vec2(220 - textW * 0.5, rowY + 1),
-            rgbm(p.color.r, p.color.g, p.color.b, alpha)
-        )
-        popFont(pushed)
-    end
-
-    -- Optional right-side Server Leaderboard card (toggleable from orchestrator)
+    -- Optional Server Leaderboard card stacked cleanly below the Score Card
+    local feedBaseY = cardY2 + 12
     if SHOW_LEADERBOARD then
-        local lbX1, lbY1 = 454, cardY1
-        local lbX2, lbY2 = 706, cardY1 + 178
+        local topRows = buildLeaderboardRows(sim, player)
+        local visibleRows = math.max(1, #topRows)
+        local lbX1, lbY1 = 0, cardY2 + 10
+        local lbX2, lbY2 = cardW, lbY1 + 42 + visibleRows * 26 + 6
         ui.drawRectFilled(vec2(lbX1, lbY1), vec2(lbX2, lbY2), THEME.cardBg, 16)
         if THEME.topAccent ~= nil then
             ui.drawRectFilled(vec2(lbX1 + 20, lbY1), vec2(lbX2 - 20, lbY1 + 3), THEME.topAccent, 2)
@@ -947,8 +1019,7 @@ local function drawHudContents(sim, player, cardW, cardH, cardY)
         drawTextW("Server Leaderboard", 13.5, lbX1 + 32, lbY1 + 10, whiteTxt, "Bold")
         ui.drawRectFilled(vec2(lbX1 + 10, lbY1 + 34), vec2(lbX2 - 10, lbY1 + 35), rgbm(1.0, 1.0, 1.0, 0.08), 0)
 
-        local topRows = buildLeaderboardRows(sim, player)
-        for r = 1, 5 do
+        for r = 1, visibleRows do
             local entry = topRows[r]
             local ry1 = lbY1 + 41 + (r - 1) * 26
             local ry2 = ry1 + 23
@@ -991,12 +1062,40 @@ local function drawHudContents(sim, player, cardW, cardH, cardY)
 
                 local nameCol = entry.isSelf and whiteTxt or (r == 3 and THEME.rank3Text or rgbm(0.90, 0.92, 0.96, 0.95))
                 drawTextW(entry.name, 11, lbX1 + 56, ry1 + 4, nameCol, entry.isSelf and "Bold" or "SemiBold")
-                drawRightTextW(formatNumber(entry.score), 11, lbX2 - 14, ry1 + 4, r == 3 and THEME.rank3Text or whiteTxt, "Bold")
-            else
-                drawTextW("#" .. tostring(r), 10.5, lbX1 + 14, ry1 + 4, rgbm(1.0, 1.0, 1.0, 0.25), "Bold")
-                drawTextW("---", 10.5, lbX1 + 56, ry1 + 4, rgbm(1.0, 1.0, 1.0, 0.20), "SemiBold")
+                drawRightTextW(formatNumber(entry.score), 11, lbX2 - 16, ry1 + 4, r == 3 and THEME.rank3Text or whiteTxt, "Bold")
             end
         end
+        feedBaseY = lbY2 + 12
+    end
+
+    -- Floating pop-up callout feed below the bottom-most HUD card
+    for idx = 1, #popups do
+        local p = popups[idx]
+        local t = math.max(0.0, math.min(1.0, p.age / POPUP_LIFETIME))
+        local alpha = 1.0
+        if t > 0.65 then
+            alpha = math.max(0.0, 1.0 - (t - 0.65) / 0.35)
+        end
+        local driftY = (1.0 - t) * 8.0
+        local rowY = feedBaseY + (idx - 1) * 30 - driftY
+        local pushed = pushFont("Black")
+        local textW = measureTextW(p.text, 14)
+        local halfPill = math.floor(textW * 0.5) + 14
+        local centerX = cardW * 0.5
+        ui.drawRectFilled(
+            vec2(centerX - halfPill, rowY - 2),
+            vec2(centerX + halfPill, rowY + 22),
+            rgbm(0.04, 0.04, 0.06, 0.86 * alpha),
+            8
+        )
+        pcall(
+            ui.dwriteDrawText,
+            p.text,
+            14,
+            vec2(centerX - textW * 0.5, rowY + 1),
+            rgbm(p.color.r, p.color.g, p.color.b, alpha)
+        )
+        popFont(pushed)
     end
 end
 
@@ -1011,6 +1110,12 @@ local function drawUIInner()
     end
     if sim.isReplayActive or sim.isInMainMenu then
         return
+    end
+    if ac.getDriverName then
+        local okSelf, selfName = pcall(ac.getDriverName, 0)
+        if okSelf and isSpectatorName(selfName) then
+            return
+        end
     end
 
     local screenW = nil
@@ -1030,11 +1135,10 @@ local function drawUIInner()
     local cardW = 440
     local cardH = 126
     local cardY = 0
-    local winW = SHOW_LEADERBOARD and 716 or 440
-    local winH = 272
-    -- Keep main score card centered over the steering wheel / horizon regardless of leaderboard toggle
-    local winX = math.floor((screenW - cardW) * 0.5)
-    winX = math.max(8, math.min(winX, math.max(8, screenW - winW - 8)))
+    local winW = cardW
+    local winH = SHOW_LEADERBOARD and 428 or 248
+    -- Anchor score card and stacked leaderboard to the top-right, clear of the center mirror
+    local winX = math.max(8, screenW - winW - 24)
     local winY = 20
 
     ui.beginTransparentWindow("corsaConnectOvertakeHUD", vec2(winX, winY), vec2(winW, winH), true)
@@ -1080,6 +1184,7 @@ def render_overtake_lua(
     style: str = "nohesi",
     penalties_enabled: bool = False,
     session_id: str = "",
+    report_url: str = "",
 ) -> str:
     """Render the self-hosted CSP online Lua overtake/near-miss script."""
     clamped_speed = max(30, min(200, int(min_speed_kph)))
@@ -1087,6 +1192,7 @@ def render_overtake_lua(
     if not cleaned_title:
         cleaned_title = "CORSA OVERTAKE"
     cleaned_session = re.sub(r"[^a-zA-Z0-9_-]+", "", str(session_id or ""))[:24]
+    cleaned_report_url = re.sub(r'["\\\r\n]+', "", str(report_url or "")).strip()
     norm_style = normalize_hud_style(style)
     palette = _STYLE_PALETTES[norm_style]
     return (
@@ -1097,6 +1203,7 @@ def render_overtake_lua(
         .replace("__SHOW_LEADERBOARD__", "true" if show_leaderboard else "false")
         .replace("__PENALTIES_ENABLED__", "true" if penalties_enabled else "false")
         .replace("__SESSION_ID__", cleaned_session)
+        .replace("__REPORT_URL__", cleaned_report_url)
         .replace("__THEME_CARD_BG__", palette["cardBg"])
         .replace("__THEME_BORDER__", palette["border"])
         .replace("__THEME_TOP_ACCENT__", palette["topAccent"])

@@ -61,6 +61,19 @@ class RigAgent:
         else:
             logger.info("Mumble auto-launch disabled in config")
 
+        # Clean stale rig logs, temp replays, and leftover server dirs in the background
+        def _startup_cleanup() -> None:
+            try:
+                from pathlib import Path
+                from shared.cleanup import cleanup_rig_storage
+
+                repo_root = Path(__file__).resolve().parent.parent.parent
+                cleanup_rig_storage(repo_root)
+            except Exception as exc:
+                logger.debug("Rig startup cleanup skipped: %s", exc)
+
+        threading.Thread(target=_startup_cleanup, name="rig-cleanup", daemon=True).start()
+
         logger.info("Rig agent '%s' initialised", config.rig_id)
 
     # ------------------------------------------------------------------
@@ -492,6 +505,16 @@ class RigAgent:
                         _sp.run(["pkill", "-f", exe], capture_output=True)
                     except Exception:
                         pass
+
+        # Clean temporary AC logs / out / replay temp files after session ends
+        try:
+            from pathlib import Path
+            from shared.cleanup import cleanup_rig_storage
+
+            repo_root = Path(__file__).resolve().parent.parent.parent
+            cleanup_rig_storage(repo_root)
+        except Exception as exc:
+            logger.debug("Post-race rig cleanup skipped: %s", exc)
 
         logger.info("Race killed — rig idle")
 

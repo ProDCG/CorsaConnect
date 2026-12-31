@@ -422,6 +422,7 @@ class ACServerManager:
         disable_rain_physics: bool = False,
         overtake_script_url: str | None = None,
         hide_label_car_ids: list[int] | None = None,
+        director_script_url: str | None = None,
     ) -> str:
         """Render cfg/csp_extra_options.ini with optional rules, special cars, and CSP online scripts."""
         blocks: list[str] = []
@@ -436,8 +437,12 @@ class ACServerManager:
             clean_ids = sorted({int(i) for i in hide_label_car_ids if int(i) >= 0})
             if clean_ids:
                 blocks.append("[SPECIAL_CARS]\nHIDE_LABELS = " + ", ".join(str(i) for i in clean_ids))
+        script_num = 1
         if overtake_script_url:
-            blocks.append(f"[SCRIPT_1]\nSCRIPT = '{overtake_script_url}'\nREQUIRED = 0")
+            blocks.append(f"[SCRIPT_{script_num}]\nSCRIPT = '{overtake_script_url}'\nREQUIRED = 0")
+            script_num += 1
+        if director_script_url:
+            blocks.append(f"[SCRIPT_{script_num}]\nSCRIPT = '{director_script_url}'\nREQUIRED = 0")
         return ("\n\n".join(blocks) + "\n") if blocks else ""
 
     def start_server(
@@ -470,6 +475,7 @@ class ACServerManager:
         rain_grip_reduction: float | None = None,
         dynamic_weather: bool | None = None,
         weather_transition_sec: int | None = None,
+        freeplay: bool | None = None,
     ) -> dict[str, object]:
         """Start a dedicated server (AssettoServer or acServer) for a group."""
         # Kill existing server for this group if running
@@ -777,6 +783,11 @@ class ACServerManager:
             len(active_cars_list), len(all_cars_list), active_cars_list,
         )
 
+        eff_freeplay = bool(
+            freeplay
+            if freeplay is not None
+            else (getattr(group, "freeplay", False) if group else False)
+        )
         self._write_server_cfg(
             config_dir, group_name, track, active_cars_list, udp_port, tcp_port, http_port,
             race_laps, practice_time, qualy_time, total_slots, weather,
@@ -792,6 +803,7 @@ class ACServerManager:
             ai_mode=eff_ai_mode,
             is_assettoserver=is_assettoserver,
             ai_count=eff_ai_count,
+            freeplay=eff_freeplay,
         )
 
         extra_cfg_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
@@ -829,16 +841,20 @@ class ACServerManager:
             allow_ww = bool(raw_ww) if isinstance(raw_ww, (bool, int)) else False
             disable_rain = is_assettoserver and eff_weather_fx and eff_rain_grip <= 0
             overtake_url = None
-            if is_assettoserver and eff_overtake:
+            director_url = None
+            if is_assettoserver:
                 from shared.utils import get_local_ip
 
-                raw_pen = getattr(group, "penalties_enabled", False) if group else False
-                eff_penalties = bool(raw_pen) if isinstance(raw_pen, (bool, int)) else False
-                overtake_session_id = secrets.token_hex(4)
-                overtake_url = (
-                    f"http://{get_local_ip()}:{UI_PORT}/api/server/scripts/"
-                    f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}_p{1 if eff_penalties else 0}_s{overtake_session_id}.lua"
-                )
+                host_ip = get_local_ip()
+                director_url = f"http://{host_ip}:{UI_PORT}/api/server/scripts/director_auto_mix.lua"
+                if eff_overtake:
+                    raw_pen = getattr(group, "penalties_enabled", False) if group else False
+                    eff_penalties = bool(raw_pen) if isinstance(raw_pen, (bool, int)) else False
+                    overtake_session_id = secrets.token_hex(4)
+                    overtake_url = (
+                        f"http://{host_ip}:{UI_PORT}/api/server/scripts/"
+                        f"overtake_{eff_hud_style}_lb{1 if eff_overtake_lb else 0}_p{1 if eff_penalties else 0}_s{overtake_session_id}.lua"
+                    )
             csp_ext_content = self._render_csp_extra_options(
                 allow_wrong_way=allow_ww,
                 disable_rain_physics=disable_rain,
@@ -846,6 +862,7 @@ class ACServerManager:
                 hide_label_car_ids=(
                     ai_car_ids if (is_assettoserver and eff_ai_mode == "traffic" and ai_car_ids) else None
                 ),
+                director_script_url=director_url,
             )
             if csp_ext_content:
                 with open(csp_ext_path, "w", encoding="utf-8") as f:
@@ -926,6 +943,8 @@ class ACServerManager:
             listen_port=udp_plugin_listen_port,
             state=self.state,
             ai_car_ids=set(ai_car_ids),
+            overtake_enabled=eff_overtake,
+            session_id=str(self.state.get_latest_session_id() or group_id),
         )
         if not udp_bridge.start():
             logger.warning("Could not start UDP plugin bridge for '%s' on port %d", group_name, udp_plugin_listen_port)
@@ -1350,6 +1369,7 @@ class ACServerManager:
                 ai_mode=ai_mode,
                 is_assettoserver=is_assettoserver,
                 ai_count=eff_ai_count,
+                freeplay=bool(getattr(group, "freeplay", False)),
             ) or ""
 
         raw_overtake = getattr(group, "overtake_enabled", False)
@@ -1607,6 +1627,18 @@ class ACServerManager:
                 "Synced %d/%d car(s) to server content (%d server-only files updated)",
                 synced_cars, len(cars), updated_files,
             )
+        # Prune stale car folders no longer in this server's active car list
+        cars_root_dst = os.path.join(server_content, "cars")
+        active_car_set = set(cars)
+        if os.path.isdir(cars_root_dst) and active_car_set:
+            try:
+                for existing_car in list(os.listdir(cars_root_dst)):
+                    if existing_car not in active_car_set:
+                        stale_car_dir = os.path.join(cars_root_dst, existing_car)
+                        if os.path.isdir(stale_car_dir):
+                            shutil.rmtree(stale_car_dir, ignore_errors=True)
+            except OSError:
+                pass
 
         # --- Sync track (self-healing walk, skipping client-only dirs, hardlinking .kn5) ---
         track_parts = track.split("/", 1)
@@ -1747,6 +1779,25 @@ class ACServerManager:
                 self._prune_stale_ai_files(os.path.join(src, "ai"), os.path.join(dst, "ai"), ac_server_dir)
         else:
             logger.warning("Track '%s' not found in main AC content: %s", track_base, src)
+
+        # Prune stale track folders so each server keeps only the active track on disk
+        for tracks_parent in (
+            os.path.join(server_content, "tracks"),
+            os.path.join(server_content, "tracks", "csp"),
+        ):
+            if not os.path.isdir(tracks_parent):
+                continue
+            try:
+                for existing_track in list(os.listdir(tracks_parent)):
+                    if existing_track == track_base:
+                        continue
+                    if os.path.basename(tracks_parent) == "tracks" and existing_track == "csp":
+                        continue
+                    stale_track_dir = os.path.join(tracks_parent, existing_track)
+                    if os.path.isdir(stale_track_dir):
+                        shutil.rmtree(stale_track_dir, ignore_errors=True)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Config generation
@@ -1912,6 +1963,7 @@ class ACServerManager:
         ai_mode: str = "race",
         is_assettoserver: bool = False,
         ai_count: int = 0,
+        freeplay: bool = False,
     ) -> str | None:
         """Write server_cfg.ini for an AC dedicated server."""
         if not cars:
@@ -1926,12 +1978,21 @@ class ACServerManager:
 
         config_track = DEFAULT_TRACK_LAYOUTS.get(track, "") if track_layout is None else track_layout
 
-        # AssettoServer traffic/AI requires Practice open; zero practice_time uses positive fallback + INFINITE=1
+        # AssettoServer traffic/AI requires Practice open; Freeplay / all-off defaults to 120 min (2h)
         ai_mode_norm = (ai_mode or "race").lower()
         is_traffic = ai_mode_norm == "traffic"
         needs_ai_practice = is_traffic or (is_assettoserver and ai_mode_norm == "race" and ai_count > 0)
-        effective_practice = practice_enabled or needs_ai_practice
-        effective_race = race_enabled and not (is_assettoserver and is_traffic)
+        no_session_selected = not practice_enabled and not qualy_enabled and not race_enabled
+        if freeplay or no_session_selected:
+            effective_practice = True
+            effective_qualy = False
+            effective_race = False
+            force_two_hour_practice = True
+        else:
+            effective_practice = practice_enabled or needs_ai_practice
+            effective_qualy = qualy_enabled
+            effective_race = race_enabled and not (is_assettoserver and is_traffic)
+            force_two_hour_practice = False
         plugin_local_port_str = str(udp_plugin_local_port) if udp_plugin_local_port else ""
 
         cfg = (
@@ -1972,7 +2033,7 @@ class ACServerManager:
             f"TYRE_BLANKETS_ALLOWED=0\n"
             f"FORCE_VIRTUAL_MIRROR=1\n"
             f"REGISTER_TO_LOBBY=0\n"
-            f"CAN_JOIN={1 if (effective_practice or qualy_enabled) else 0}\n"
+            f"CAN_JOIN={1 if (effective_practice or effective_qualy) else 0}\n"
             f"MAX_CLIENTS={max_clients}\n"
             f"NUM_THREADS=2\n"
             f"UDP_PLUGIN_LOCAL_PORT={plugin_local_port_str}\n"
@@ -2001,8 +2062,12 @@ class ACServerManager:
 
         # Practice session — use __CM_PRACTICE_OFF to disable
         if effective_practice:
-            eff_practice_time = practice_time if practice_time > 0 else 90
-            infinite_line = "INFINITE=1\n" if (needs_ai_practice and practice_time <= 0) else ""
+            if force_two_hour_practice:
+                eff_practice_time = 120
+                infinite_line = "INFINITE=1\n" if is_assettoserver else ""
+            else:
+                eff_practice_time = practice_time if practice_time > 0 else 90
+                infinite_line = "INFINITE=1\n" if (needs_ai_practice and practice_time <= 0) else ""
             cfg += (
                 f"[PRACTICE]\n"
                 f"NAME=Practice\n"
@@ -2021,7 +2086,7 @@ class ACServerManager:
             )
 
         # Qualifying — use __CM_QUALIFY_OFF prefix to disable (CM convention)
-        if qualy_enabled:
+        if effective_qualy:
             cfg += (
                 f"[QUALIFY]\n"
                 f"NAME=Qualify\n"

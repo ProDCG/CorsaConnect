@@ -290,6 +290,96 @@ def create_router(state: AppState) -> APIRouter:
                 
         return Response(status_code=404, content="Map not found")
 
+    @router.get("/tracks/{track_id}/map-info")
+    @router.get("/tracks/{track_id}/{layout_id}/map-info")
+    async def get_track_map_info(track_id: str, layout_id: str | None = None) -> dict[str, object]:
+        """Return parsed data/map.ini projection parameters and map.png availability."""
+        import configparser
+        import os
+        from shared.constants import DEFAULT_AC_FOLDER
+
+        content_folder = state.settings.content_folder or DEFAULT_AC_FOLDER
+        candidates = [
+            os.path.join(content_folder, "Client", "content", "tracks", track_id),
+            os.path.join(content_folder, "content", "tracks", track_id),
+            os.path.join(content_folder, "tracks", track_id),
+        ]
+        track_dir = next((p for p in candidates if os.path.isdir(p)), None)
+        if not track_dir:
+            return {
+                "track_id": track_id,
+                "layout_id": layout_id,
+                "has_map": False,
+                "has_map_ini": False,
+                "width": None,
+                "height": None,
+                "x_offset": 0.0,
+                "z_offset": 0.0,
+                "scale_factor": 1.0,
+                "margin": 0.0,
+            }
+
+        map_candidates: list[str] = []
+        ini_candidates: list[str] = []
+        if layout_id:
+            map_candidates.extend([
+                os.path.join(track_dir, "ui", layout_id, "map.png"),
+                os.path.join(track_dir, layout_id, "map.png"),
+            ])
+            ini_candidates.extend([
+                os.path.join(track_dir, layout_id, "data", "map.ini"),
+            ])
+        map_candidates.extend([
+            os.path.join(track_dir, "map.png"),
+            os.path.join(track_dir, "ui", "map.png"),
+        ])
+        ini_candidates.append(os.path.join(track_dir, "data", "map.ini"))
+
+        has_map = any(os.path.isfile(p) for p in map_candidates)
+        if not has_map:
+            for root, dirs, files in os.walk(track_dir):
+                if "map.png" in files:
+                    has_map = True
+                    break
+                if root.count(os.sep) - track_dir.count(os.sep) >= 2:
+                    del dirs[:]
+
+        ini_path = next((p for p in ini_candidates if os.path.isfile(p)), None)
+        if not ini_path:
+            for root, dirs, files in os.walk(track_dir):
+                if "map.ini" in files:
+                    ini_path = os.path.join(root, "map.ini")
+                    break
+                if root.count(os.sep) - track_dir.count(os.sep) >= 2:
+                    del dirs[:]
+
+        params: dict[str, float] = {}
+        if ini_path:
+            try:
+                parser = configparser.ConfigParser(strict=False)
+                with open(ini_path, encoding="utf-8", errors="replace") as f:
+                    parser.read_string(f.read())
+                if parser.has_section("PARAMETERS"):
+                    for k in ("WIDTH", "HEIGHT", "X_OFFSET", "Z_OFFSET", "SCALE_FACTOR", "MARGIN"):
+                        if parser.has_option("PARAMETERS", k):
+                            params[k] = float(parser.get("PARAMETERS", k).strip())
+            except Exception:
+                params = {}
+
+        has_ini = bool(params.get("WIDTH") and params.get("HEIGHT") and params.get("SCALE_FACTOR"))
+        return {
+            "track_id": track_id,
+            "layout_id": layout_id,
+            "has_map": has_map,
+            "has_map_ini": has_ini,
+            "width": params.get("WIDTH"),
+            "height": params.get("HEIGHT"),
+            "x_offset": params.get("X_OFFSET", 0.0),
+            "z_offset": params.get("Z_OFFSET", 0.0),
+            "scale_factor": params.get("SCALE_FACTOR", 1.0),
+            "margin": params.get("MARGIN", 0.0),
+        }
+
     @router.get("/cars/{car_id}/preview")
     async def get_car_preview(car_id: str) -> object:
         """Return preview.jpg for a given car from skins/X/preview.jpg."""

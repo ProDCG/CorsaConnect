@@ -631,7 +631,7 @@ export const SettingsModule: React.FC = () => {
                     <div className="flex items-center justify-between gap-2">
                         <h3 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
                             <Server className="w-4 h-4 text-sky-400" />
-                            AssettoServer Engine &amp; UDP Bridge
+                            Dedicated Server Engine
                         </h3>
                         <span
                             className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border ${
@@ -647,7 +647,7 @@ export const SettingsModule: React.FC = () => {
                     </div>
 
                     <p className="text-xs text-white/50">
-                        AssettoServer powers AI Traffic, Race Bots without Kunos limits, CSP WeatherFX/Rain, and the bidirectional ACSP UDP telemetry plugin.
+                        Powers AI Traffic, Race Bots, live weather, rain effects, and real-time track stats.
                     </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

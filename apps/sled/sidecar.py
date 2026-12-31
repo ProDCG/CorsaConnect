@@ -170,6 +170,11 @@ def run_sidecar(udp_port: int = 9996) -> None:
                 and (getattr(g, "penalty", 0) <= 0)
             )
 
+            # Extract player world coordinates [x, y, z] for live lobby track map
+            c0 = g.carCoordinates[0]
+            wx, wy, wz = float(c0[0]), float(c0[1]), float(c0[2])
+            world_pos = [round(wx, 2), round(wy, 2), round(wz, 2)] if (wx != 0.0 or wy != 0.0 or wz != 0.0) else None
+
             # Build payload
             payload = {
                 "packet_id": p.packetId,
@@ -183,6 +188,7 @@ def run_sidecar(udp_port: int = 9996) -> None:
                 "completed_laps": g.completedLaps,
                 "position": g.position,
                 "normalized_pos": round(g.normalizedCarPosition, 4),
+                "world_pos": world_pos,
                 "current_lap_time": g.iCurrentTime if g.iCurrentTime > 0 else (str(g.currentTime).strip() or "00:00:00"),
                 "last_lap_time": g.iLastTime if g.iLastTime > 0 else (str(g.lastTime).strip() or "00:00:00"),
                 "best_lap_time": g.iBestTime if g.iBestTime > 0 else (str(g.bestTime).strip() or "00:00:00"),

@@ -62,8 +62,15 @@ def create_router(state: AppState, mumble_service: MumbleService | None = None) 
 
     @router.delete("/{group_id}")
     async def delete_group(group_id: str) -> dict[str, str]:
-        """Delete a group and unassign its rigs."""
+        """Delete a group, unassign its rigs, and remove its server working directory."""
         if state.delete_group(group_id):
+            import shutil
+            from pathlib import Path
+
+            repo_root = Path(__file__).resolve().parent.parent.parent.parent
+            srv_dir = repo_root / "data" / "servers" / group_id
+            if srv_dir.is_dir():
+                shutil.rmtree(srv_dir, ignore_errors=True)
             return {"status": "success"}
         return {"status": "error", "message": "Group not found"}
 

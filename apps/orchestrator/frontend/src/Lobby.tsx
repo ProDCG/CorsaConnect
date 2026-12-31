@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react'
-import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, RefreshCw, CheckCircle2 } from 'lucide-react'
+import { useState, useEffect, useMemo } from 'react'
+import { Flag, Zap, Activity, Trophy, Crown, Timer, Play, Pause, MapPin } from 'lucide-react'
 
 interface DriverSessionStats {
     position: number
+    color_index?: number
     driver_name?: string | null
     rig_id: string
     car?: string | null
@@ -13,15 +14,46 @@ interface DriverSessionStats {
     total_laps: number
     last_lap_time_ms?: number | null
     timestamp?: number | null
+    world_pos?: [number, number, number] | null
+    speed_kph?: number | null
+    normalized_pos?: number | null
+    overtake_score?: number
+    overtake_best?: number
+    overtake_combo?: number
+    overtakes?: number
+    near_misses?: number
 }
 
 interface RaceSession {
     session_id: string
     track?: string | null
+    track_layout?: string | null
     group_name?: string | null
     started_at?: number | null
-    status: string // "racing" | "finished"
+    status: string
+    overtake_enabled?: boolean
+    ai_mode?: string
     drivers: DriverSessionStats[]
+}
+
+interface OvertakeEntry {
+    id?: number
+    rig_id: string
+    driver_name?: string | null
+    car?: string | null
+    track?: string | null
+    score: number
+    best_combo?: number
+    overtakes?: number
+    near_misses?: number
+    timestamp: number
+}
+
+interface HallOfFameEntry {
+    driver: string
+    wins?: number
+    fastest_laps: number
+    sessions_raced?: number
 }
 
 interface LobbyData {
@@ -43,21 +75,14 @@ interface LobbyData {
         lap: number
         lap_time_ms?: number | null
     }>
-    hall_of_fame: Array<{
-        driver: string
-        fastest_laps: number
-    }>
+    hall_of_fame: HallOfFameEntry[]
+    overtake_all_time?: OvertakeEntry[]
+    overtake_today?: OvertakeEntry[]
     active_rigs: Array<{
         rig_id: string
         driver_name?: string | null
         status: string
         selected_car: string | null
-        telemetry: {
-            velocity?: [number, number, number]
-            gear?: number
-            completed_laps?: number
-            normalized_pos?: number
-        } | null
     }>
     total_rigs: number
     server_status: string
@@ -65,8 +90,37 @@ interface LobbyData {
     current_session?: RaceSession | null
 }
 
-const formatCarName = (id: string) => id ? id.split('_').slice(1).join(' ').toUpperCase() : '—'
-const formatTrack = (id: string) => id ? id.charAt(0).toUpperCase() + id.slice(1).replace(/_/g, ' ') : '—'
+interface TrackMapInfo {
+    track_id: string
+    layout_id?: string | null
+    has_map: boolean
+    has_map_ini: boolean
+    width: number | null
+    height: number | null
+    x_offset: number
+    z_offset: number
+    scale_factor: number
+    margin: number
+}
+
+const DRIVER_COLORS = [
+    '#ff4d2e', // Ridge orange-red
+    '#22d3ee', // Cyan
+    '#a855f7', // Purple
+    '#facc15', // Amber yellow
+    '#34d399', // Emerald
+    '#f472b6', // Pink
+    '#60a5fa', // Sky blue
+    '#fb923c', // Orange
+]
+
+const getDriverColor = (index: number) => DRIVER_COLORS[Math.abs(index) % DRIVER_COLORS.length]
+
+const formatCarName = (id: string) =>
+    id ? id.replace(/^(ks_|ac_|acu_|rss_)/i, '').replace(/_/g, ' ').toUpperCase() : '—'
+
+const formatTrack = (id: string) =>
+    id ? id.replace(/^(ks_|ac_)/i, '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : '—'
 
 const formatTime = (totalMs?: number | null) => {
     if (!totalMs || totalMs <= 0) return '—'
@@ -78,29 +132,38 @@ const formatTime = (totalMs?: number | null) => {
 
 const formatGap = (gapMs: number) => {
     if (gapMs === 0) return 'LEADER'
-    const secs = (gapMs / 1000).toFixed(3)
-    return `+${secs}s`
+    return `+${(gapMs / 1000).toFixed(3)}s`
+}
+
+const formatPoints = (pts?: number | null) => {
+    const val = Math.max(0, Math.floor(pts || 0))
+    return val.toLocaleString('en-US')
 }
 
 export default function Lobby() {
     const [data, setData] = useState<LobbyData | null>(null)
-    const [activeScreen, setActiveScreen] = useState<'sessions' | 'facility'>('sessions')
+    const [activeScreen, setActiveScreen] = useState<'sessions' | 'nohesi' | 'records'>('sessions')
+    const [focusedSessionIdx, setFocusedSessionIdx] = useState(0)
     const [autoRotate, setAutoRotate] = useState<boolean>(true)
-    const [countdown, setCountdown] = useState<number>(15)
+    const [countdown, setCountdown] = useState<number>(18)
+    const [mapInfo, setMapInfo] = useState<TrackMapInfo | null>(null)
 
-    const ROTATION_INTERVAL = 15 // seconds
+    const ROTATION_INTERVAL = 18
+    const hasLiveRacing = useMemo(
+        () => Boolean(data?.sessions?.some(s => s.status === 'racing')),
+        [data?.sessions]
+    )
 
     useEffect(() => {
         let es: EventSource | null = null
+        let active = true
 
         const fetchLobby = async () => {
             try {
                 const res = await fetch('/api/lobby')
-                if (!res.ok) {
-                    return
-                }
+                if (!res.ok || !active) return
                 const json = await res.json()
-                setData(json)
+                if (active) setData(json)
             } catch (err) {
                 console.error('Lobby fetch failed:', err)
             }
@@ -108,42 +171,70 @@ export default function Lobby() {
 
         fetchLobby()
 
-        // Connect to SSE stream for instantaneous push notifications
         try {
             es = new EventSource('/stream/live')
             es.addEventListener('state_update', () => {
                 fetchLobby()
             })
-        } catch (e) {
-            // SSE connection fallback
+        } catch {
+            // Fallback polling handles updates
         }
 
-        // Relaxed 5-second polling loop as safety fallback
-        const interval = setInterval(fetchLobby, 5000)
+        const interval = setInterval(fetchLobby, hasLiveRacing ? 1000 : 4000)
         return () => {
+            active = false
             clearInterval(interval)
             es?.close()
         }
-    }, [])
+    }, [hasLiveRacing])
 
-    // Auto-rotation timer
+    const sessions = data?.sessions || []
+    const safeSessionIdx = sessions.length > 0 ? Math.min(focusedSessionIdx, sessions.length - 1) : 0
+    const activeSession = sessions[safeSessionIdx] || null
+
+    // Fetch track map projection metadata whenever active track changes
+    useEffect(() => {
+        if (!activeSession?.track) {
+            setMapInfo(null)
+            return
+        }
+        const trackId = activeSession.track
+        const layoutId = activeSession.track_layout || ''
+        const url = layoutId
+            ? `/api/tracks/${encodeURIComponent(trackId)}/${encodeURIComponent(layoutId)}/map-info`
+            : `/api/tracks/${encodeURIComponent(trackId)}/map-info`
+
+        let cancelled = false
+        fetch(url)
+            .then(r => (r.ok ? r.json() : null))
+            .then(info => {
+                if (!cancelled) setMapInfo(info)
+            })
+            .catch(() => {
+                if (!cancelled) setMapInfo(null)
+            })
+        return () => {
+            cancelled = true
+        }
+    }, [activeSession?.track, activeSession?.track_layout])
+
+    // Auto-rotation across Live Session -> No Hesi -> Records
     useEffect(() => {
         if (!autoRotate) return
-
         const timer = setInterval(() => {
-            setCountdown((prev) => {
+            setCountdown(prev => {
                 if (prev <= 1) {
-                    setActiveScreen((curr) => (curr === 'sessions' ? 'facility' : 'sessions'))
+                    setActiveScreen(curr =>
+                        curr === 'sessions' ? 'nohesi' : curr === 'nohesi' ? 'records' : 'sessions'
+                    )
                     return ROTATION_INTERVAL
                 }
                 return prev - 1
             })
         }, 1000)
-
         return () => clearInterval(timer)
     }, [autoRotate])
 
-    // Keyboard shortcuts for screen toggling and pause/play
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
@@ -151,11 +242,14 @@ export default function Lobby() {
                 setActiveScreen('sessions')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === '2') {
-                setActiveScreen('facility')
+                setActiveScreen('nohesi')
+                setCountdown(ROTATION_INTERVAL)
+            } else if (e.key === '3') {
+                setActiveScreen('records')
                 setCountdown(ROTATION_INTERVAL)
             } else if (e.key === ' ') {
                 e.preventDefault()
-                setAutoRotate((prev) => !prev)
+                setAutoRotate(prev => !prev)
             }
         }
         window.addEventListener('keydown', handleKeyDown)
@@ -164,71 +258,400 @@ export default function Lobby() {
 
     if (!data) {
         return (
-            <div className="h-screen w-screen bg-black flex items-center justify-center">
-                <div className="animate-pulse text-white/20 font-black italic uppercase text-4xl tracking-tighter">
+            <div className="h-screen w-screen bg-[#060608] flex items-center justify-center">
+                <div className="animate-pulse text-white/25 font-black italic uppercase text-4xl tracking-tighter">
                     Connecting to Track Systems...
                 </div>
             </div>
         )
     }
 
-    const sessions = data.sessions || []
-    const hasActiveSessions = sessions.length > 0
+    const overtakeToday = data.overtake_today || []
+    const overtakeAllTime = data.overtake_all_time || []
 
-    const renderLeaderboardList = (list: any[], title: string, icon: React.ReactNode, emptyMessage: string) => (
-        <div className="flex-1 overflow-y-auto pr-4">
-            <h2 className="text-xl font-black italic uppercase tracking-tighter mb-6 flex items-center gap-3 text-white/80">
+    const projectDriverDot = (drv: DriverSessionStats) => {
+        if (
+            !drv.world_pos ||
+            !mapInfo?.has_map_ini ||
+            !mapInfo.width ||
+            !mapInfo.height ||
+            !mapInfo.scale_factor
+        ) {
+            return null
+        }
+        const [wx, , wz] = drv.world_pos
+        const px = (wx + mapInfo.x_offset) / mapInfo.scale_factor
+        const py = (wz + mapInfo.z_offset) / mapInfo.scale_factor
+        const leftPct = Math.max(3, Math.min(97, (px / mapInfo.width) * 100))
+        const topPct = Math.max(3, Math.min(97, (py / mapInfo.height) * 100))
+        return { leftPct, topPct }
+    }
+
+    const renderMapPanel = (session: RaceSession) => {
+        const trackId = session.track || ''
+        const layoutId = session.track_layout || ''
+        const mapImgUrl = layoutId
+            ? `/api/tracks/${encodeURIComponent(trackId)}/${encodeURIComponent(layoutId)}/map`
+            : `/api/tracks/${encodeURIComponent(trackId)}/map`
+        const hasProjectedDots = session.drivers.some(d => projectDriverDot(d) !== null)
+
+        return (
+            <div className="bg-[#0b0b10] border border-white/10 rounded-3xl p-6 flex flex-col justify-between h-full shadow-2xl">
+                <div className="flex items-center justify-between gap-3 mb-4">
+                    <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-ridge-brand/15 border border-ridge-brand/30 flex items-center justify-center shrink-0">
+                            <MapPin size={18} className="text-ridge-brand" />
+                        </div>
+                        <div className="min-w-0">
+                            <h3 className="text-lg font-black italic uppercase tracking-tight truncate">
+                                {formatTrack(trackId)}
+                            </h3>
+                            <p className="text-[10px] font-bold uppercase tracking-widest text-white/40">
+                                {session.overtake_enabled ? 'Live Highway Map' : 'Live Circuit Map'}
+                            </p>
+                        </div>
+                    </div>
+                    <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-white/5 border border-white/10 text-white/60">
+                        {session.drivers.length} {session.drivers.length === 1 ? 'Driver' : 'Drivers'}
+                    </span>
+                </div>
+
+                {/* Map Canvas */}
+                <div className="flex-1 flex items-center justify-center min-h-[260px] rounded-2xl bg-[#07070b] border border-white/5 overflow-hidden p-4 relative">
+                    {mapInfo?.has_map ? (
+                        <div className="relative max-w-full max-h-full flex items-center justify-center">
+                            <div className="relative inline-block leading-none">
+                                <img
+                                    src={mapImgUrl}
+                                    alt={formatTrack(trackId)}
+                                    className="block max-h-[58vh] max-w-full w-auto h-auto opacity-90 drop-shadow-[0_0_24px_rgba(255,255,255,0.08)]"
+                                />
+                                {hasProjectedDots &&
+                                    session.drivers.map((drv, idx) => {
+                                        const pt = projectDriverDot(drv)
+                                        if (!pt) return null
+                                        const col = getDriverColor(drv.color_index ?? idx)
+                                        const shortLabel = (drv.driver_name || drv.rig_id).slice(0, 8)
+                                        return (
+                                            <div
+                                                key={drv.rig_id}
+                                                className="absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-700 ease-linear pointer-events-none"
+                                                style={{ left: `${pt.leftPct}%`, top: `${pt.topPct}%` }}
+                                            >
+                                                <div
+                                                    className="w-4 h-4 rounded-full border-2 border-[#050507] shadow-lg"
+                                                    style={{
+                                                        backgroundColor: col,
+                                                        boxShadow: `0 0 14px ${col}`,
+                                                    }}
+                                                />
+                                                <span
+                                                    className="absolute left-1/2 -translate-x-1/2 -top-5 px-1.5 py-0.5 rounded bg-black/85 border border-white/15 text-[9px] font-black uppercase tracking-wider whitespace-nowrap"
+                                                    style={{ color: col }}
+                                                >
+                                                    {shortLabel}
+                                                </span>
+                                            </div>
+                                        )
+                                    })}
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="text-center text-white/25 space-y-2">
+                            <MapPin size={34} className="mx-auto opacity-30" />
+                            <p className="text-xs font-black uppercase tracking-widest">
+                                Live Track Progress
+                            </p>
+                        </div>
+                    )}
+                </div>
+
+                {/* Progress Strip (fallback / companion when dots aren't projected) */}
+                {!hasProjectedDots && session.drivers.length > 0 && (
+                    <div className="mt-4 space-y-2">
+                        <div className="relative h-3 rounded-full bg-white/10 border border-white/10 overflow-visible">
+                            {session.drivers.map((drv, idx) => {
+                                const pct = Math.max(2, Math.min(98, (drv.normalized_pos ?? 0) * 100))
+                                const col = getDriverColor(drv.color_index ?? idx)
+                                return (
+                                    <div
+                                        key={drv.rig_id}
+                                        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full border-2 border-[#060608] transition-all duration-700 ease-linear"
+                                        style={{ left: `${pct}%`, backgroundColor: col, boxShadow: `0 0 10px ${col}` }}
+                                        title={drv.driver_name || drv.rig_id}
+                                    />
+                                )
+                            })}
+                        </div>
+                        <div className="flex justify-between text-[9px] font-black uppercase tracking-widest text-white/30">
+                            <span>Start</span>
+                            <span>Lap Progress</span>
+                            <span>Finish</span>
+                        </div>
+                    </div>
+                )}
+            </div>
+        )
+    }
+
+    const renderDriverRows = (session: RaceSession) => {
+        const isNoHesi = Boolean(session.overtake_enabled)
+        return (
+            <div className="bg-[#0b0b10] border border-white/10 rounded-3xl p-6 flex flex-col h-full shadow-2xl overflow-hidden">
+                <div className="flex items-center justify-between gap-2 pb-4 mb-4 border-b border-white/5">
+                    <div className="flex items-center gap-3 min-w-0">
+                        <span
+                            className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest border shrink-0 ${
+                                session.status === 'racing'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35 animate-pulse'
+                                    : 'bg-white/5 text-white/45 border-white/10'
+                            }`}
+                        >
+                            {session.status === 'racing' ? '● Live' : 'Finished'}
+                        </span>
+                        <h2 className="text-xl font-black italic uppercase tracking-tight truncate">
+                            {session.group_name || 'Active Session'}
+                        </h2>
+                    </div>
+                    {isNoHesi && (
+                        <span className="px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest bg-purple-500/20 text-purple-300 border border-purple-500/40 shrink-0">
+                            No Hesi
+                        </span>
+                    )}
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+                    {session.drivers.length > 0 ? (
+                        session.drivers.map((d, idx) => {
+                            const dotColor = getDriverColor(d.color_index ?? idx)
+                            const hasLap = Boolean(d.best_lap_time_ms && d.best_lap_time_ms > 0)
+                            return (
+                                <div
+                                    key={d.rig_id}
+                                    className={`flex items-center gap-3.5 px-4 py-3 rounded-2xl border transition-all ${
+                                        idx === 0
+                                            ? 'bg-white/[0.06] border-white/20 shadow-lg'
+                                            : 'bg-white/[0.02] border-white/5'
+                                    }`}
+                                >
+                                    <div className="flex items-center gap-2 shrink-0 w-12">
+                                        <span
+                                            className="w-3 h-3 rounded-full shrink-0"
+                                            style={{ backgroundColor: dotColor, boxShadow: `0 0 10px ${dotColor}` }}
+                                        />
+                                        <span
+                                            className={`text-sm font-black italic tabular-nums ${
+                                                idx === 0 ? 'text-white' : 'text-white/50'
+                                            }`}
+                                        >
+                                            {idx === 0 && (isNoHesi || hasLap) ? (
+                                                <Crown size={15} className="text-amber-400" />
+                                            ) : (
+                                                `P${idx + 1}`
+                                            )}
+                                        </span>
+                                    </div>
+
+                                    <div className="flex-1 min-w-0">
+                                        <p className="text-base font-black italic uppercase tracking-tight truncate leading-tight">
+                                            {d.driver_name || d.rig_id}
+                                        </p>
+                                        <div className="flex items-center gap-2 text-[9px] font-bold uppercase tracking-wider text-white/40 truncate">
+                                            <span className="font-mono text-white/35">{d.rig_id}</span>
+                                            {d.car && <span className="truncate">{formatCarName(d.car)}</span>}
+                                        </div>
+                                    </div>
+
+                                    {isNoHesi ? (
+                                        <div className="flex items-center gap-4 shrink-0 text-right">
+                                            <div>
+                                                <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                                    Live
+                                                </p>
+                                                <p className="text-sm font-black italic tabular-nums text-white">
+                                                    {formatPoints(d.overtake_score)}
+                                                </p>
+                                            </div>
+                                            <div className="min-w-[78px]">
+                                                <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                                    Best
+                                                </p>
+                                                <p className="text-lg font-black italic tabular-nums text-purple-300">
+                                                    {formatPoints(d.overtake_best)}
+                                                </p>
+                                            </div>
+                                            <div className="px-2 py-1 rounded-lg bg-purple-500/20 border border-purple-500/35 text-[10px] font-black text-purple-200 tabular-nums min-w-[44px] text-center">
+                                                {(d.overtake_combo ?? 1).toFixed(1)}X
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="flex items-center gap-4 shrink-0 text-right">
+                                            <div>
+                                                <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                                    Gap
+                                                </p>
+                                                <p
+                                                    className={`text-xs font-black italic tabular-nums ${
+                                                        !hasLap
+                                                            ? 'text-white/25'
+                                                            : idx === 0
+                                                            ? 'text-emerald-300'
+                                                            : 'text-amber-300'
+                                                    }`}
+                                                >
+                                                    {hasLap ? formatGap(d.gap_ms) : '—'}
+                                                </p>
+                                            </div>
+                                            <div className="min-w-[94px]">
+                                                <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                                    Best Lap
+                                                </p>
+                                                <p className="text-lg font-black italic tabular-nums text-white">
+                                                    {formatTime(d.best_lap_time_ms)}
+                                                </p>
+                                            </div>
+                                            <div className="text-[10px] font-mono text-white/40 min-w-[34px]">
+                                                L{d.total_laps}
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            )
+                        })
+                    ) : (
+                        <div className="py-16 text-center text-white/25">
+                            <Timer size={30} className="mx-auto mb-2 opacity-40" />
+                            <p className="text-xs font-black uppercase tracking-widest">Waiting for drivers...</p>
+                        </div>
+                    )}
+                </div>
+            </div>
+        )
+    }
+
+    const renderLapList = (
+        list: LobbyData['top_10_today'],
+        title: string,
+        icon: React.ReactNode,
+        emptyMsg: string
+    ) => (
+        <div className="bg-[#0b0b10] border border-white/10 rounded-3xl p-6 flex flex-col overflow-hidden shadow-2xl">
+            <h2 className="text-lg font-black italic uppercase tracking-tight mb-4 flex items-center gap-2.5 text-white/90 shrink-0">
                 {icon} {title}
             </h2>
-            <div className="space-y-3">
+            <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
                 {list.length > 0 ? (
                     list.map((entry, idx) => (
                         <div
-                            key={idx}
-                            className={`flex items-center gap-4 p-4 rounded-2xl transition-all ${
+                            key={`${entry.rig_id}-${entry.timestamp}-${idx}`}
+                            className={`flex items-center gap-3.5 px-4 py-3 rounded-2xl border ${
                                 idx === 0
-                                    ? 'bg-ridge-brand/10 border-2 border-ridge-brand/50 shadow-lg shadow-ridge-brand/10'
+                                    ? 'bg-ridge-brand/12 border-ridge-brand/50'
                                     : idx < 3
-                                        ? 'bg-white/5 border border-white/10'
-                                        : 'bg-white/[0.02] border border-white/5'
+                                    ? 'bg-white/[0.04] border-white/10'
+                                    : 'bg-white/[0.02] border-white/5'
                             }`}
                         >
-                            <div className={`text-2xl font-black italic w-8 text-center ${
-                                idx === 0 ? 'text-ridge-brand' : idx < 3 ? 'text-white/60' : 'text-white/25'
-                            }`}>
+                            <span
+                                className={`text-lg font-black italic w-7 text-center shrink-0 ${
+                                    idx === 0 ? 'text-ridge-brand' : idx < 3 ? 'text-white/70' : 'text-white/25'
+                                }`}
+                            >
                                 {idx + 1}
-                            </div>
-                            <div className="flex-1">
-                                <p className="text-xl font-black italic uppercase tracking-tighter leading-none">
+                            </span>
+                            <div className="flex-1 min-w-0">
+                                <p className="text-base font-black italic uppercase tracking-tight truncate">
                                     {entry.driver_name || entry.rig_id}
                                 </p>
-                                <div className="flex items-center gap-2 mt-1">
-                                    {entry.driver_name && (
-                                        <span className="text-[9px] font-mono text-white/30">{entry.rig_id}</span>
-                                    )}
-                                    <span className="text-[9px] font-bold uppercase text-white/40 tracking-widest">
-                                        {formatCarName(entry.car || '')}
-                                    </span>
-                                    {entry.track && (
-                                        <span className="text-[9px] font-bold uppercase text-white/25 tracking-widest">
-                                            {formatTrack(entry.track)}
-                                        </span>
-                                    )}
-                                </div>
-                            </div>
-                            <div className="text-right">
-                                <p className="text-xl font-black italic tabular-nums text-white">
-                                    {entry.lap_time_ms ? formatTime(entry.lap_time_ms) : '—'}
+                                <p className="text-[9px] font-bold uppercase tracking-wider text-white/40 truncate">
+                                    {formatCarName(entry.car || '')}
+                                    {entry.track ? `  •  ${formatTrack(entry.track)}` : ''}
                                 </p>
+                            </div>
+                            <span className="text-lg font-black italic tabular-nums text-white shrink-0">
+                                {formatTime(entry.lap_time_ms)}
+                            </span>
+                        </div>
+                    ))
+                ) : (
+                    <div className="py-16 text-center text-white/20">
+                        <Flag size={28} className="mx-auto mb-3 opacity-40" />
+                        <p className="text-xs font-black uppercase tracking-widest">{emptyMsg}</p>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+
+    const renderOvertakeList = (
+        list: OvertakeEntry[],
+        title: string,
+        accentClass: string,
+        emptyMsg: string
+    ) => (
+        <div className="bg-[#0b0b10] border border-white/10 rounded-3xl p-6 flex flex-col overflow-hidden shadow-2xl">
+            <h2 className="text-xl font-black italic uppercase tracking-tight mb-5 flex items-center gap-2.5 text-white/95 shrink-0">
+                <Zap size={20} className={accentClass} /> {title}
+            </h2>
+            <div className="flex-1 overflow-y-auto space-y-3 pr-1">
+                {list.length > 0 ? (
+                    list.map((entry, idx) => (
+                        <div
+                            key={entry.id || `${entry.rig_id}-${idx}`}
+                            className={`flex items-center gap-4 px-5 py-3.5 rounded-2xl border ${
+                                idx === 0
+                                    ? 'bg-purple-500/15 border-purple-400/50 shadow-lg shadow-purple-500/10'
+                                    : idx < 3
+                                    ? 'bg-white/[0.04] border-white/12'
+                                    : 'bg-white/[0.02] border-white/5'
+                            }`}
+                        >
+                            <span
+                                className={`text-xl font-black italic w-8 text-center shrink-0 ${
+                                    idx === 0 ? 'text-purple-300' : idx < 3 ? 'text-white/70' : 'text-white/25'
+                                }`}
+                            >
+                                {idx === 0 ? <Crown size={20} className="inline text-amber-400" /> : idx + 1}
+                            </span>
+                            <div className="flex-1 min-w-0">
+                                <p className="text-lg font-black italic uppercase tracking-tight truncate">
+                                    {entry.driver_name || entry.rig_id}
+                                </p>
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-white/40 truncate">
+                                    {formatCarName(entry.car || '')}
+                                    {entry.track ? `  •  ${formatTrack(entry.track)}` : ''}
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-4 shrink-0 text-right">
+                                <div className="hidden sm:block">
+                                    <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                        Combo
+                                    </p>
+                                    <p className="text-xs font-black text-purple-300 tabular-nums">
+                                        {(entry.best_combo ?? 1).toFixed(1)}X
+                                    </p>
+                                </div>
+                                <div className="hidden sm:block">
+                                    <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                        Passes
+                                    </p>
+                                    <p className="text-xs font-black text-white/70 tabular-nums">
+                                        {entry.overtakes ?? 0}
+                                    </p>
+                                </div>
+                                <div className="min-w-[115px] rounded-xl bg-white text-[#07070b] px-3 py-1.5 text-center">
+                                    <p className="text-lg font-black tabular-nums leading-none">
+                                        {formatPoints(entry.score)}
+                                    </p>
+                                    <p className="text-[8px] font-black uppercase tracking-widest opacity-60">PTS</p>
+                                </div>
                             </div>
                         </div>
                     ))
                 ) : (
-                    <div className="py-16 text-center">
-                        <Flag size={32} className="mx-auto mb-4 text-white/5" />
-                        <p className="text-lg font-black italic uppercase opacity-10 tracking-tighter">
-                            {emptyMessage}
-                        </p>
+                    <div className="py-16 text-center text-white/20">
+                        <Zap size={30} className="mx-auto mb-3 opacity-35" />
+                        <p className="text-xs font-black uppercase tracking-widest">{emptyMsg}</p>
                     </div>
                 )}
             </div>
@@ -236,307 +659,229 @@ export default function Lobby() {
     )
 
     return (
-        <div className="h-screen w-screen bg-[#050505] text-white overflow-hidden font-sans flex flex-col justify-between">
-            {/* Top Auto-Rotation Progress Bar */}
-            <div className="w-full h-1 bg-white/5">
+        <div className="h-screen w-screen bg-[#050507] text-white overflow-hidden font-sans flex flex-col">
+            {/* Slim Auto-Rotate Bar */}
+            <div className="w-full h-1 bg-white/5 shrink-0">
                 <div
                     className="h-full bg-ridge-brand transition-all duration-1000 ease-linear"
-                    style={{ width: autoRotate ? `${((ROTATION_INTERVAL - countdown) / ROTATION_INTERVAL) * 100}%` : '100%' }}
+                    style={{
+                        width: autoRotate
+                            ? `${((ROTATION_INTERVAL - countdown) / ROTATION_INTERVAL) * 100}%`
+                            : '100%',
+                    }}
                 />
             </div>
 
-            {/* Header */}
-            <div className="flex justify-between items-center px-10 py-4 border-b border-white/5 shrink-0 bg-black/40 backdrop-blur-md">
-                <div className="flex items-center gap-4">
-                    <div>
-                        <h1 className="text-3xl font-black italic uppercase tracking-tighter leading-none">
-                            <span className="text-ridge-brand">Ridge</span> Racing
-                        </h1>
-                        <p className="text-[9px] font-black uppercase tracking-[0.4em] text-white/40 mt-1">
-                            Facility TV Display
-                        </p>
-                    </div>
+            {/* Clean Broadcast Header */}
+            <div className="flex justify-between items-center px-8 py-3.5 border-b border-white/5 shrink-0 bg-black/50">
+                <div>
+                    <h1 className="text-2xl font-black italic uppercase tracking-tighter leading-none">
+                        <span className="text-ridge-brand">Ridge</span> Racing
+                    </h1>
+                    <p className="text-[9px] font-black uppercase tracking-[0.35em] text-white/35 mt-1">
+                        Live Track Board
+                    </p>
                 </div>
 
-                {/* Mode Toggle Pills - Prominent Screen Selector */}
-                <div className="flex items-center bg-black/80 p-1 rounded-2xl border-2 border-white/20 shadow-2xl">
+                {/* 3-View Switcher */}
+                <div className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-2xl border border-white/10">
                     <button
                         onClick={() => {
                             setActiveScreen('sessions')
                             setCountdown(ROTATION_INTERVAL)
                         }}
-                        className={`flex items-center gap-2.5 px-5 py-2 rounded-xl text-xs font-black italic uppercase tracking-wider transition-all cursor-pointer ${
+                        className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all ${
                             activeScreen === 'sessions'
-                                ? 'bg-ridge-brand text-black shadow-lg shadow-ridge-brand/30 ring-1 ring-ridge-brand'
-                                : 'text-white/60 hover:text-white hover:bg-white/5'
+                                ? 'bg-ridge-brand text-white shadow-lg shadow-ridge-brand/25'
+                                : 'text-white/55 hover:text-white hover:bg-white/5'
                         }`}
                     >
-                        <Flag size={15} className={activeScreen === 'sessions' ? 'text-black' : 'text-ridge-brand'} />
-                        <span>Live Standings</span>
-                        {sessions.length > 0 && (
-                            <span className={`px-1.5 py-0.2 text-[9px] font-black rounded-md ${
-                                activeScreen === 'sessions' ? 'bg-black text-ridge-brand' : 'bg-ridge-brand/20 text-ridge-brand'
-                            }`}>
-                                {sessions.length}
-                            </span>
-                        )}
+                        <Flag size={14} /> Live Session
                     </button>
                     <button
                         onClick={() => {
-                            setActiveScreen('facility')
+                            setActiveScreen('nohesi')
                             setCountdown(ROTATION_INTERVAL)
                         }}
-                        className={`flex items-center gap-2.5 px-5 py-2 rounded-xl text-xs font-black italic uppercase tracking-wider transition-all cursor-pointer ${
-                            activeScreen === 'facility'
-                                ? 'bg-ridge-brand text-black shadow-lg shadow-ridge-brand/30 ring-1 ring-ridge-brand'
-                                : 'text-white/60 hover:text-white hover:bg-white/5'
+                        className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all ${
+                            activeScreen === 'nohesi'
+                                ? 'bg-purple-600 text-white shadow-lg shadow-purple-500/25'
+                                : 'text-white/55 hover:text-white hover:bg-white/5'
                         }`}
                     >
-                        <Trophy size={15} className={activeScreen === 'facility' ? 'text-black' : 'text-amber-400'} />
-                        <span>Facility Records</span>
+                        <Zap size={14} /> No Hesi
+                    </button>
+                    <button
+                        onClick={() => {
+                            setActiveScreen('records')
+                            setCountdown(ROTATION_INTERVAL)
+                        }}
+                        className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all ${
+                            activeScreen === 'records'
+                                ? 'bg-amber-500 text-black shadow-lg shadow-amber-500/25'
+                                : 'text-white/55 hover:text-white hover:bg-white/5'
+                        }`}
+                    >
+                        <Trophy size={14} /> Records
                     </button>
                 </div>
 
-                <div className="flex items-center gap-4">
-                    {/* Auto-Rotation Control Button */}
+                <div className="flex items-center gap-3">
                     <button
-                        onClick={() => setAutoRotate(!autoRotate)}
-                        className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all cursor-pointer ${
+                        onClick={() => setAutoRotate(prev => !prev)}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all ${
                             autoRotate
-                                ? 'bg-white/5 border-white/15 text-white/70 hover:bg-white/10'
-                                : 'bg-amber-500/15 border-amber-500/40 text-amber-400 hover:bg-amber-500/25'
+                                ? 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10'
+                                : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                         }`}
-                        title={autoRotate ? 'Pause 15s screen rotation (Space)' : 'Resume 15s screen rotation (Space)'}
+                        title="Pause or resume rotation (Space)"
                     >
                         {autoRotate ? <Pause size={12} /> : <Play size={12} />}
-                        <span>{autoRotate ? `Flip in ${countdown}s` : 'Paused'}</span>
+                        <span>{autoRotate ? `${countdown}s` : 'Paused'}</span>
                     </button>
-
-                    <div className="flex items-center gap-2 bg-black/60 px-3.5 py-1.5 rounded-xl border border-white/10">
-                        <div className={`w-2.5 h-2.5 rounded-full ${data.active_rigs.length > 0 ? 'bg-green-500 animate-pulse' : 'bg-white/20'}`} />
-                        <span className="text-[11px] font-black uppercase tracking-widest text-white/70">
-                            {data.active_rigs.length} Racing / {data.total_rigs} Online
+                    <div className="flex items-center gap-2 bg-white/[0.04] px-3 py-1.5 rounded-xl border border-white/10">
+                        <span
+                            className={`w-2 h-2 rounded-full ${
+                                data.active_rigs.length > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-white/25'
+                            }`}
+                        />
+                        <span className="text-[10px] font-black uppercase tracking-widest text-white/70 tabular-nums">
+                            {data.active_rigs.length} / {data.total_rigs} On Track
                         </span>
                     </div>
                 </div>
             </div>
 
-            {/* SCREEN 1: CURRENT / RECENT RACE SESSIONS */}
+            {/* VIEW 1: LIVE TRACK MAP + STANDINGS */}
             {activeScreen === 'sessions' && (
-                <div className="flex-1 p-8 overflow-y-auto animate-fadeIn">
-                    {hasActiveSessions ? (
-                        <div className={`grid gap-8 ${sessions.length > 1 ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}>
-                            {sessions.map((sess) => {
-                                const isRacing = sess.status === 'racing'
-                                return (
-                                    <div
-                                        key={sess.session_id}
-                                        className="bg-white/[0.02] border border-white/10 rounded-3xl p-7 flex flex-col justify-between shadow-2xl relative overflow-hidden"
-                                    >
-                                        {/* Session Top Bar */}
-                                        <div className="flex justify-between items-start mb-6 border-b border-white/5 pb-4">
-                                            <div>
-                                                <div className="flex items-center gap-3">
-                                                    <span className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest border ${
-                                                        isRacing 
-                                                            ? 'bg-green-500/15 text-green-400 border-green-500/30 animate-pulse'
-                                                            : 'bg-white/5 text-white/40 border-white/10'
-                                                    }`}>
-                                                        {isRacing ? '● LIVE SESSION' : '🏁 SESSION COMPLETED'}
-                                                    </span>
-                                                    <h2 className="text-2xl font-black italic uppercase tracking-tighter text-white">
-                                                        {sess.group_name || 'Race Session'}
-                                                    </h2>
-                                                </div>
-                                                <p className="text-xs font-bold uppercase tracking-widest text-white/40 mt-1">
-                                                    Track: <span className="text-ridge-brand font-black">{formatTrack(sess.track || '')}</span>
-                                                </p>
-                                            </div>
+                <div className="flex-1 p-6 flex flex-col gap-4 overflow-hidden">
+                    {sessions.length > 1 && (
+                        <div className="flex items-center gap-2 shrink-0">
+                            {sessions.map((s, idx) => (
+                                <button
+                                    key={s.session_id}
+                                    onClick={() => setFocusedSessionIdx(idx)}
+                                    className={`px-3.5 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
+                                        idx === safeSessionIdx
+                                            ? 'bg-white/10 border-white/25 text-white'
+                                            : 'bg-white/[0.02] border-white/5 text-white/45 hover:text-white'
+                                    }`}
+                                >
+                                    {s.group_name || `Session ${idx + 1}`}
+                                </button>
+                            ))}
+                        </div>
+                    )}
 
-                                            <div className="text-right">
-                                                <span className="text-xs font-mono text-white/30">{sess.drivers.length} Drivers</span>
-                                            </div>
-                                        </div>
-
-                                        {/* Drivers Standings Table */}
-                                        <div className="space-y-3 flex-1">
-                                            {sess.drivers.length > 0 ? (
-                                                sess.drivers.map((d, idx) => {
-                                                    const hasLap = Boolean(d.best_lap_time_ms && d.best_lap_time_ms > 0)
-                                                    return (
-                                                        <div
-                                                            key={d.rig_id}
-                                                            className={`flex items-center justify-between p-4 rounded-2xl transition-all ${
-                                                                hasLap && idx === 0
-                                                                    ? 'bg-ridge-brand/10 border-2 border-ridge-brand/60 shadow-lg shadow-ridge-brand/10'
-                                                                    : hasLap && idx === 1
-                                                                        ? 'bg-white/[0.04] border border-white/15'
-                                                                        : hasLap && idx === 2
-                                                                            ? 'bg-white/[0.03] border border-white/10'
-                                                                            : 'bg-white/[0.015] border border-white/5 opacity-80'
-                                                            }`}
-                                                        >
-                                                            <div className="flex items-center gap-4">
-                                                                <div className={`text-2xl font-black italic w-8 text-center ${
-                                                                    hasLap && idx === 0 ? 'text-ridge-brand' : hasLap && idx < 3 ? 'text-white/60' : 'text-white/20'
-                                                                }`}>
-                                                                    {hasLap ? (
-                                                                        idx === 0 ? <Crown className="inline text-ridge-brand mb-1" size={20} /> : `P${d.position}`
-                                                                    ) : (
-                                                                        '—'
-                                                                    )}
-                                                                </div>
-                                                                <div>
-                                                                    <p className="text-xl font-black italic uppercase tracking-tight">
-                                                                        {d.driver_name || d.rig_id}
-                                                                    </p>
-                                                                    <div className="flex items-center gap-2 mt-0.5">
-                                                                        <span className="text-[9px] font-mono text-white/40">{d.rig_id}</span>
-                                                                        {d.car && (
-                                                                            <span className="text-[9px] font-bold uppercase text-white/40 tracking-wider">
-                                                                                {formatCarName(d.car)}
-                                                                            </span>
-                                                                        )}
-                                                                        <span className="text-[9px] font-mono text-white/30">
-                                                                            • {d.total_laps} {d.total_laps === 1 ? 'Lap' : 'Laps'}
-                                                                        </span>
-                                                                    </div>
-                                                                </div>
-                                                            </div>
-
-                                                            {/* Lap Times & Gap */}
-                                                            <div className="text-right flex items-center gap-6">
-                                                                <div className="min-w-[70px]">
-                                                                    <p className="text-xs font-black uppercase text-white/30 tracking-widest">Gap</p>
-                                                                    <p className={`text-sm font-black italic tabular-nums ${
-                                                                        !hasLap
-                                                                            ? 'text-white/20'
-                                                                            : idx === 0
-                                                                                ? 'text-ridge-brand'
-                                                                                : 'text-amber-400/90'
-                                                                    }`}>
-                                                                        {hasLap ? formatGap(d.gap_ms) : '—'}
-                                                                    </p>
-                                                                </div>
-
-                                                                <div className="min-w-[110px]">
-                                                                    <p className="text-xs font-black uppercase text-white/30 tracking-widest">Best Lap</p>
-                                                                    <p className="text-2xl font-black italic tabular-nums text-white">
-                                                                        {formatTime(d.best_lap_time_ms)}
-                                                                    </p>
-                                                                </div>
-                                                            </div>
-                                                        </div>
-                                                    )
-                                                })
-                                            ) : (
-                                                <div className="py-12 text-center text-white/20">
-                                                    <Timer size={32} className="mx-auto mb-2 opacity-40" />
-                                                    <p className="text-sm font-black italic uppercase tracking-wider">Awaiting Lap Times</p>
-                                                </div>
-                                            )}
-                                        </div>
-                                    </div>
-                                )
-                            })}
+                    {activeSession ? (
+                        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-0">
+                            <div className="lg:col-span-7 min-h-0">{renderMapPanel(activeSession)}</div>
+                            <div className="lg:col-span-5 min-h-0">{renderDriverRows(activeSession)}</div>
                         </div>
                     ) : (
-                        <div className="h-full flex flex-col items-center justify-center text-center py-20">
-                            <Flag size={48} className="text-white/10 mb-4" />
-                            <h3 className="text-2xl font-black italic uppercase tracking-tight text-white/40">
-                                No Active Race Sessions
+                        <div className="flex-1 flex flex-col items-center justify-center text-center">
+                            <Flag size={44} className="text-white/10 mb-4" />
+                            <h3 className="text-2xl font-black italic uppercase tracking-tight text-white/45">
+                                Waiting for Next Session
                             </h3>
-                            <p className="text-xs font-bold uppercase tracking-widest text-white/20 mt-2">
-                                Start a race from the orchestrator dashboard to view live session standings.
+                            <p className="text-xs font-bold uppercase tracking-widest text-white/25 mt-2">
+                                Start a group to see live positions and standings here.
                             </p>
                         </div>
                     )}
                 </div>
             )}
 
-            {/* SCREEN 2: FACILITY RECORDS & HALL OF FAME */}
-            {activeScreen === 'facility' && (
-                <div className="flex-1 flex h-[calc(100vh-96px)] animate-fadeIn">
-                    {/* Leaderboards */}
-                    <div className="flex-1 p-8 flex gap-8">
-                        {renderLeaderboardList(data.top_10_today || [], "Today's Fastest", <Activity className="text-amber-400" size={24}/>, "No Laps Today")}
-                        <div className="w-px bg-white/5 h-full"></div>
-                        {renderLeaderboardList(data.top_10_all_time || [], "All-Time Records", <Trophy className="text-ridge-brand" size={24}/>, "No Records Yet")}
+            {/* VIEW 2: NO HESI POINTS LEADERBOARD */}
+            {activeScreen === 'nohesi' && (
+                <div className="flex-1 p-6 grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-0 overflow-hidden">
+                    {renderOvertakeList(
+                        overtakeToday,
+                        "Today's Top Points",
+                        'text-amber-400',
+                        'No Points Scored Today'
+                    )}
+                    {renderOvertakeList(
+                        overtakeAllTime,
+                        'All-Time No Hesi',
+                        'text-purple-400',
+                        'No High Scores Yet'
+                    )}
+                </div>
+            )}
+
+            {/* VIEW 3: FACILITY RECORDS & TOP RACERS BY WINS */}
+            {activeScreen === 'records' && (
+                <div className="flex-1 p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 min-h-0 overflow-hidden">
+                    <div className="lg:col-span-4 min-h-0 flex flex-col">
+                        {renderLapList(
+                            data.top_10_today || [],
+                            "Today's Fastest",
+                            <Activity className="text-amber-400" size={20} />,
+                            'No Laps Today'
+                        )}
                     </div>
-
-                    {/* Sidebar */}
-                    <div className="w-80 border-l border-white/5 p-8 flex flex-col overflow-y-auto">
-                        {/* Live Ticker */}
-                        <div className="mb-10">
-                            <h2 className="text-sm font-black italic uppercase tracking-tighter mb-4 flex items-center gap-2">
-                                <Activity size={16} className="text-green-500" /> Live Now
-                            </h2>
-                            <div className="space-y-3">
-                                {data.active_rigs.map(rig => (
-                                    <div key={rig.rig_id} className="bg-white/5 rounded-xl p-4 border border-white/5">
-                                        <div className="flex justify-between items-center mb-2">
-                                            <div>
-                                                <span className="font-black italic uppercase text-sm">{rig.driver_name || rig.rig_id}</span>
-                                            </div>
-                                            <div className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-                                        </div>
-                                        {rig.selected_car && (
-                                            <p className="text-[9px] font-bold uppercase text-white/30 tracking-widest mb-2">
-                                                {formatCarName(rig.selected_car)}
-                                            </p>
-                                        )}
-                                        {rig.telemetry && (
-                                            <div className="grid grid-cols-2 gap-2">
-                                                <div className="bg-black/30 p-2 rounded-lg">
-                                                    <p className="text-[7px] font-black uppercase text-white/40">Speed</p>
-                                                    <p className="text-sm font-black italic tabular-nums">
-                                                        {Math.round(rig.telemetry.velocity?.[0] || 0)}
-                                                        <span className="text-[7px] text-ridge-brand ml-1">KM/H</span>
+                    <div className="lg:col-span-4 min-h-0 flex flex-col">
+                        {renderLapList(
+                            data.top_10_all_time || [],
+                            'All-Time Records',
+                            <Trophy className="text-ridge-brand" size={20} />,
+                            'No Records Yet'
+                        )}
+                    </div>
+                    <div className="lg:col-span-4 bg-[#0b0b10] border border-white/10 rounded-3xl p-6 flex flex-col overflow-hidden shadow-2xl">
+                        <h2 className="text-lg font-black italic uppercase tracking-tight mb-4 flex items-center gap-2.5 text-white/95 shrink-0">
+                            <Crown size={20} className="text-amber-400" /> Top Racers (Wins)
+                        </h2>
+                        <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+                            {(data.hall_of_fame || []).length > 0 ? (
+                                data.hall_of_fame.slice(0, 10).map((hof, idx) => {
+                                    const winCount = hof.wins ?? hof.fastest_laps ?? 0
+                                    return (
+                                        <div
+                                            key={`${hof.driver}-${idx}`}
+                                            className={`flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border ${
+                                                idx === 0
+                                                    ? 'bg-amber-500/12 border-amber-400/45'
+                                                    : 'bg-white/[0.02] border-white/5'
+                                            }`}
+                                        >
+                                            <div className="flex items-center gap-3 min-w-0">
+                                                <span
+                                                    className={`text-lg font-black italic w-7 text-center shrink-0 ${
+                                                        idx === 0 ? 'text-amber-400' : 'text-white/35'
+                                                    }`}
+                                                >
+                                                    #{idx + 1}
+                                                </span>
+                                                <div className="min-w-0">
+                                                    <p className="text-base font-black italic uppercase tracking-tight truncate">
+                                                        {hof.driver}
                                                     </p>
-                                                </div>
-                                                <div className="bg-black/30 p-2 rounded-lg">
-                                                    <p className="text-[7px] font-black uppercase text-white/40">Gear</p>
-                                                    <p className="text-sm font-black italic">
-                                                        {rig.telemetry.gear === -1 ? 'R' : rig.telemetry.gear === 0 ? 'N' : rig.telemetry.gear}
-                                                    </p>
+                                                    {typeof hof.sessions_raced === 'number' && (
+                                                        <p className="text-[9px] font-bold uppercase tracking-wider text-white/35">
+                                                            {hof.sessions_raced} {hof.sessions_raced === 1 ? 'Session' : 'Sessions'}
+                                                        </p>
+                                                    )}
                                                 </div>
                                             </div>
-                                        )}
-                                    </div>
-                                ))}
-                                {data.active_rigs.length === 0 && (
-                                    <div className="py-6 text-center opacity-20">
-                                        <Zap size={24} className="mx-auto mb-2" />
-                                        <p className="text-[10px] uppercase font-black tracking-widest">No Active Races</p>
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-
-                        {/* Hall of Fame */}
-                        <div>
-                            <h2 className="text-sm font-black italic uppercase tracking-tighter mb-4 flex items-center gap-2">
-                                <Crown size={16} className="text-yellow-500" /> Hall of Fame
-                            </h2>
-                            <div className="space-y-2">
-                                {(data.hall_of_fame || []).slice(0, 8).map((hof, idx) => (
-                                    <div key={idx} className="flex justify-between items-center bg-white/[0.02] p-3 rounded-xl border border-white/5">
-                                        <div className="flex items-center gap-3">
-                                            <span className={`text-xs font-black italic ${idx === 0 ? 'text-yellow-500' : 'text-white/30'}`}>#{idx + 1}</span>
-                                            <span className="text-sm font-black italic uppercase tracking-tighter text-white/80">{hof.driver}</span>
+                                            <div className="text-right shrink-0">
+                                                <p className="text-xl font-black italic tabular-nums text-amber-300 leading-none">
+                                                    {winCount}
+                                                </p>
+                                                <p className="text-[8px] font-black uppercase tracking-widest text-white/35">
+                                                    {winCount === 1 ? 'Win' : 'Wins'}
+                                                </p>
+                                            </div>
                                         </div>
-                                        <div className="text-right">
-                                            <span className="text-xs font-black tabular-nums text-white/50">{hof.fastest_laps}</span>
-                                            <span className="text-[8px] font-bold uppercase text-white/30 ml-1">Wins</span>
-                                        </div>
-                                    </div>
-                                ))}
-                                {(data.hall_of_fame || []).length === 0 && (
-                                    <div className="py-6 text-center opacity-20">
-                                        <p className="text-[10px] uppercase font-black tracking-widest">No Legends Yet</p>
-                                    </div>
-                                )}
-                            </div>
+                                    )
+                                })
+                            ) : (
+                                <div className="py-16 text-center text-white/20">
+                                    <Crown size={28} className="mx-auto mb-3 opacity-35" />
+                                    <p className="text-xs font-black uppercase tracking-widest">No Winners Yet</p>
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

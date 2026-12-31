@@ -37,18 +37,13 @@ SPECTATOR_MONITOR_INDEX = 1
 # Numpad → AC keypress mapping
 # Keys are sent to the AC window even when it is not the foreground window.
 _NUMPAD_MAP: dict[str, str | list[str]] = {
-    "num 4":    "left",          # Previous driver
-    "num 6":    "right",         # Next driver
-    "num enter":"f1",            # Cycle camera mode
-    "num 8":    "f1",            # Cockpit cam
-    "num 2":    "f2",            # Chase cam
-    "num 5":    "f3",            # TV / track cam
-    # num 1-9 → Ctrl+1 through Ctrl+9 for direct slot jump
-    "num 1": ["ctrl", "1"],
-    "num 2": ["ctrl", "2"],
-    "num 3": ["ctrl", "3"],
-    "num 7": ["ctrl", "7"],
-    "num 9": ["ctrl", "9"],
+    "num 4":     ["ctrl", "num 1"],  # Previous driver
+    "num 6":     ["ctrl", "num 3"],  # Next driver
+    "num enter": "f1",               # Cycle camera mode
+    "num 8":     "f1",               # Cockpit / onboard cam
+    "num 2":     "f2",               # Chase cam
+    "num 5":     "f3",               # TV / track cam
+    "num 7":     "f6",               # Alternate onboard cam
 }
 
 
@@ -93,10 +88,12 @@ def _generate_spectator_race_ini(
         feats = [str(f).strip() for f in (csp_features or []) if str(f).strip()] or list(_DEFAULT_CSP_FEATURES)
         features_line = f"__FEATURES={','.join(feats)}\n"
 
+    selected_car = (car or "").strip() or _SPECTATOR_CAR_FALLBACK
+
     content = (
         "[RACE]\n"
         "VERSION=1.1\n"
-        "MODEL=abarth500\n"
+        f"MODEL={selected_car}\n"
         f"TRACK={track}\n"
         f"CONFIG_TRACK={config_track}\n"
         "CARS=1\n"
@@ -127,7 +124,7 @@ def _generate_spectator_race_ini(
         f"SERVER_IP={server_ip}\n"
         f"SERVER_PORT={server_port}\n"
         f"SERVER_HTTP_PORT={server_http_port}\n"
-        "REQUESTED_CAR=abarth500\n"
+        f"REQUESTED_CAR={selected_car}\n"
         "NAME=Spectator\n"
         "TEAM=Spectator\n"
         "GUID=\n"
@@ -234,6 +231,7 @@ def _write_low_quality_video_ini(ac_folder: str) -> str | None:
             "FULLSCREEN":           "0",   # Must be windowed for monitor 2 move
             "BORDERLESS":           "1",
             "DISABLE_LEGACY_HDR":   "1",   # Required for Pure's HDR pipeline
+            "FPS_CAP_MS":           "16",  # Cap Monitor 2 spectator around ~60 FPS
         }
 
         new_lines: list[str] = []
@@ -442,6 +440,10 @@ class SpectatorService:
         self._active_group_id: str | None = None
         self._lock = threading.Lock()
         self._numpad_thread: threading.Thread | None = None
+        self._director_mode: str = "auto"
+        self._camera_mode: str = "mix"
+        self._director_stop = threading.Event()
+        self._director_thread: threading.Thread | None = None
 
     @property
     def is_active(self) -> bool:
@@ -452,6 +454,24 @@ class SpectatorService:
     def active_group_id(self) -> str | None:
         with self._lock:
             return self._active_group_id
+
+    def set_director_mode(self, director_mode: str = "auto", camera_mode: str = "mix") -> dict[str, object]:
+        mode = (director_mode or "auto").strip().lower()
+        cam = (camera_mode or "mix").strip().lower()
+        if mode not in ("auto", "leader", "action", "manual"):
+            mode = "auto"
+        if cam not in ("mix", "tv", "chase", "onboard"):
+            cam = "mix"
+        with self._lock:
+            self._director_mode = mode
+            self._camera_mode = cam
+        if cam == "tv":
+            _send_key_to_ac("f3")
+        elif cam == "chase":
+            _send_key_to_ac("f2")
+        elif cam == "onboard":
+            _send_key_to_ac("f6")
+        return {"status": "success", "director_mode": mode, "camera_mode": cam}
 
     def launch(
         self,
@@ -468,9 +488,21 @@ class SpectatorService:
         server_name: str = "",
         use_csp_extended: bool = False,
         csp_features: list[str] | None = None,
+        director_mode: str = "auto",
+        camera_mode: str = "mix",
     ) -> dict[str, object]:
         """Launch a spectator AC instance for the given group's server."""
+        d_mode = (director_mode or "auto").strip().lower()
+        c_mode = (camera_mode or "mix").strip().lower()
+        if d_mode not in ("auto", "leader", "action", "manual"):
+            d_mode = "auto"
+        if c_mode not in ("mix", "tv", "chase", "onboard"):
+            c_mode = "mix"
+
         with self._lock:
+            self._director_mode = d_mode
+            self._camera_mode = c_mode
+            self._director_stop.set()
             # Kill any existing spectator
             if self._process and self._process.poll() is None:
                 logger.info("Killing existing spectator process before re-launch")
@@ -521,6 +553,8 @@ class SpectatorService:
                 return {"status": "error", "message": str(e)}
 
         # Move window to secondary monitor after a short delay (AC needs time to open)
+        self._director_stop.clear()
+
         def _move_after_delay() -> None:
             time.sleep(8)
             _move_window_to_monitor("Assetto Corsa", monitor_index)
@@ -528,16 +562,47 @@ class SpectatorService:
             time.sleep(2)
             _send_key_to_ac("f3")
 
+        def _fallback_director_loop() -> None:
+            # Fallback camera/driver rotation when CSP focusCar script is unavailable
+            cam_keys = ["f3", "f2", "f6"]
+            cam_idx = 0
+            tick = 0
+            while not self._director_stop.wait(timeout=15.0):
+                if not self.is_active:
+                    break
+                with self._lock:
+                    cur_mode = self._director_mode
+                    cur_cam = self._camera_mode
+                if cur_mode == "manual":
+                    continue
+                _send_key_to_ac(["ctrl", "num 3"])
+                tick += 1
+                if cur_cam == "mix" and tick % 2 == 0:
+                    cam_idx = (cam_idx + 1) % len(cam_keys)
+                    _send_key_to_ac(cam_keys[cam_idx])
+
         threading.Thread(target=_move_after_delay, daemon=True).start()
+        self._director_thread = threading.Thread(
+            target=_fallback_director_loop,
+            name="spectator-director",
+            daemon=True,
+        )
+        self._director_thread.start()
 
         # Start numpad listener (idempotent — only starts once)
         if self._numpad_thread is None or not self._numpad_thread.is_alive():
             self._numpad_thread = _start_numpad_listener()
 
-        return {"status": "success", "pid": self._process.pid if self._process else None}
+        return {
+            "status": "success",
+            "pid": self._process.pid if self._process else None,
+            "director_mode": d_mode,
+            "camera_mode": c_mode,
+        }
 
     def kill(self) -> dict[str, str]:
         """Terminate the spectator AC instance and restore video.ini."""
+        self._director_stop.set()
         with self._lock:
             if not self._process or self._process.poll() is not None:
                 self._active_group_id = None
@@ -572,4 +637,6 @@ class SpectatorService:
             "active": self.is_active,
             "group_id": self.active_group_id,
             "pid": self._process.pid if self._process and self._process.poll() is None else None,
+            "director_mode": self._director_mode,
+            "camera_mode": self._camera_mode,
         }

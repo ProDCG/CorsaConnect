@@ -50,6 +50,8 @@ class AppState:
         self._notified_podium_sessions: set[str] = set()
         self._finalized_sessions: set[str] = set()
         self._notified_start_sessions: set[str] = set()
+        self.live_overtake_scores: dict[str, dict[str, object]] = {}
+        self.ac_server_manager: object | None = None
 
         # Persistence
         repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -478,6 +480,71 @@ class AppState:
 
     def add_leaderboard_entry(self, entry: LeaderboardEntry) -> None:
         self._leaderboard_db.insert(entry)
+
+    # ------------------------------------------------------------------
+    # Live No Hesi / Overtake Scores
+    # ------------------------------------------------------------------
+
+    def update_live_overtake(
+        self,
+        rig_id: str,
+        *,
+        driver_name: str | None = None,
+        group_id: str | None = None,
+        session_id: str | None = None,
+        score: int = 0,
+        best_score: int = 0,
+        combo: float = 1.0,
+        overtakes: int = 0,
+        near_misses: int = 0,
+        track: str | None = None,
+        car: str | None = None,
+        source: str = "udp",
+    ) -> dict[str, object]:
+        now = time.time()
+        with self._lock:
+            existing = self.live_overtake_scores.get(rig_id, {})
+            same_session = (
+                not session_id
+                or not existing.get("session_id")
+                or existing.get("session_id") == session_id
+            )
+            prev_best = int(existing.get("best_score", 0) or 0) if same_session else 0
+            eff_best = max(prev_best, max(0, int(score or 0)), max(0, int(best_score or 0)))
+            entry: dict[str, object] = {
+                "rig_id": rig_id,
+                "driver_name": driver_name or existing.get("driver_name"),
+                "group_id": group_id or existing.get("group_id"),
+                "session_id": session_id or existing.get("session_id") or "",
+                "score": max(0, int(score or 0)),
+                "best_score": eff_best,
+                "combo": max(1.0, float(combo or 1.0)),
+                "overtakes": max(0, int(overtakes or 0)),
+                "near_misses": max(0, int(near_misses or 0)),
+                "track": track or existing.get("track"),
+                "car": car or existing.get("car"),
+                "updated_at": now,
+                "source": source,
+            }
+            self.live_overtake_scores[rig_id] = entry
+            return dict(entry)
+
+    def get_live_overtake(self, rig_id: str) -> dict[str, object] | None:
+        with self._lock:
+            entry = self.live_overtake_scores.get(rig_id)
+            return dict(entry) if entry else None
+
+    def get_all_live_overtakes(self) -> dict[str, dict[str, object]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self.live_overtake_scores.items()}
+
+    def clear_live_overtakes(self, group_id: str | None = None) -> None:
+        with self._lock:
+            if group_id is None:
+                self.live_overtake_scores.clear()
+            else:
+                for rid in [k for k, v in self.live_overtake_scores.items() if v.get("group_id") == group_id]:
+                    self.live_overtake_scores.pop(rid, None)
 
     def upsert_session_best(self, entry: LeaderboardEntry) -> None:
         """Insert or update the session-best table (keeps only fastest lap per driver per session)."""
