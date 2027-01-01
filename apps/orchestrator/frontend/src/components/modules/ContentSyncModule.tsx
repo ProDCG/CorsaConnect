@@ -65,6 +65,10 @@ export const ContentSyncModule: React.FC = () => {
     }, [])
 
     const onlineRigs = rigs.filter(r => r.status !== 'offline' && r.ip !== 'web-kiosk')
+    const selectedOnlineRigs = onlineRigs.filter(r => selectedRigIds.includes(r.rig_id))
+    const syncingSelectedCount = selectedOnlineRigs.filter(r => r.status === 'syncing').length
+    const allSelectedSyncing =
+        selectedOnlineRigs.length > 0 && syncingSelectedCount === selectedOnlineRigs.length
 
     useEffect(() => {
         if (selectedRigIds.length === 0 && onlineRigs.length > 0) {
@@ -139,7 +143,8 @@ export const ContentSyncModule: React.FC = () => {
 
             const data = await res.json()
             if (res.ok && data.status === 'success') {
-                const synced = data.synced_rigs || []
+                const synced: string[] = data.synced_rigs || []
+                const skipped: string[] = Array.isArray(data.skipped_syncing) ? data.skipped_syncing : []
                 setSyncedRigsList(synced)
                 const cats = [
                     syncCars && 'Cars',
@@ -147,10 +152,21 @@ export const ContentSyncModule: React.FC = () => {
                     syncCsp && 'CSP',
                     syncWeather && 'WeatherFX',
                 ].filter(Boolean)
-                setSyncStatusMsg({
-                    type: 'success',
-                    text: `Sync started (${cats.join(', ') || 'none'}) on ${synced.length} rig(s).`,
-                })
+                const skippedSuffix =
+                    skipped.length > 0
+                        ? ` (skipped ${skipped.join(', ')} — already syncing)`
+                        : ''
+                if (synced.length === 0 && skipped.length > 0) {
+                    setSyncStatusMsg({
+                        type: 'info',
+                        text: `Selected rig(s) already syncing: ${skipped.join(', ')}.`,
+                    })
+                } else {
+                    setSyncStatusMsg({
+                        type: 'success',
+                        text: `Sync started (${cats.join(', ') || 'none'}) on ${synced.length} rig(s)${skippedSuffix}.`,
+                    })
+                }
             } else {
                 setSyncStatusMsg({
                     type: 'error',
@@ -247,17 +263,19 @@ export const ContentSyncModule: React.FC = () => {
                     </button>
                     <button
                         onClick={handleTriggerSync}
-                        disabled={isSyncing || selectedRigIds.length === 0}
+                        disabled={isSyncing || selectedRigIds.length === 0 || allSelectedSyncing}
                         className={`px-4 py-2 rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 shadow-lg transition-all ${
-                            isSyncing || selectedRigIds.length === 0
+                            isSyncing || selectedRigIds.length === 0 || allSelectedSyncing
                                 ? 'bg-white/10 text-white/30 cursor-not-allowed'
                                 : 'bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white shadow-indigo-500/25'
                         }`}
                     >
-                        {isSyncing ? (
+                        {isSyncing || allSelectedSyncing ? (
                             <>
                                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                Syncing Rigs...
+                                {syncingSelectedCount > 0
+                                    ? `Syncing (${syncingSelectedCount} rig${syncingSelectedCount === 1 ? '' : 's'})...`
+                                    : 'Syncing Rigs...'}
                             </>
                         ) : (
                             <>
@@ -473,25 +491,32 @@ export const ContentSyncModule: React.FC = () => {
                         {onlineRigs.map(rig => {
                             const isSelected = selectedRigIds.includes(rig.rig_id)
                             const wasSynced = syncedRigsList.includes(rig.rig_id)
+                            const isRigSyncing = rig.status === 'syncing'
                             return (
                                 <button
                                     key={rig.rig_id}
                                     onClick={() => toggleRigSelection(rig.rig_id)}
                                     className={`p-3 rounded-xl border text-left transition-all relative ${
-                                        isSelected
+                                        isRigSyncing
+                                            ? 'bg-amber-500/15 border-amber-500/60 shadow-lg shadow-amber-500/10'
+                                            : isSelected
                                             ? 'bg-indigo-500/20 border-indigo-500/60 shadow-lg shadow-indigo-500/10'
                                             : 'bg-white/5 border-white/10 hover:border-white/20 opacity-60'
                                     }`}
                                 >
                                     <div className="flex items-center justify-between mb-1">
                                         <span className="text-xs font-black text-white">{rig.rig_id}</span>
-                                        {wasSynced && (
+                                        {isRigSyncing ? (
+                                            <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" title="Syncing" />
+                                        ) : wasSynced ? (
                                             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" title="Synced" />
-                                        )}
+                                        ) : null}
                                     </div>
                                     <div className="text-[10px] text-white/50 font-mono truncate">{rig.ip}</div>
-                                    <div className="text-[9px] uppercase tracking-wider font-bold text-white/40 mt-1">
-                                        {rig.status}
+                                    <div className={`text-[9px] uppercase tracking-wider font-bold mt-1 ${
+                                        isRigSyncing ? 'text-amber-300' : 'text-white/40'
+                                    }`}>
+                                        {isRigSyncing ? 'syncing...' : rig.status}
                                     </div>
                                 </button>
                             )

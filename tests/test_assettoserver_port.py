@@ -5643,5 +5643,158 @@ class TestRejoinWeatherAndTimeOfDay(unittest.TestCase):
         self.assertIn("Advanced Engine Options", settings_src)
 
 
+class TestReliableRobocopySync(unittest.TestCase):
+    def test_sync_mods_uses_fast_safe_robocopy_flags_and_handles_timeout(self) -> None:
+        import subprocess
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as tmpdir:
+            from apps.sled.config import SledConfig
+            from apps.sled.launcher import sync_mods
+
+            src = Path(tmpdir) / "admin_ac"
+            dst = Path(tmpdir) / "rig_ac"
+            (src / "content" / "cars" / "demo_car").mkdir(parents=True)
+            (src / "content" / "tracks" / "demo_track").mkdir(parents=True)
+            (src / "extension").mkdir(parents=True)
+            (src / "extension" / "config.ini").write_text("", encoding="utf-8")
+            (src / "dwrite.dll").write_bytes(b"dll")
+
+            cfg = SledConfig(admin_shared_folder=str(src), local_ac_folder=str(dst))
+            fake_ok = MagicMock(
+                returncode=1,
+                stdout="   Dirs :  10  0  10  0  0  0\n   Files :  42  3  39  0  0  0\n   Bytes :  1.2 g  100 m  1.1 g  0  0  0\n",
+                stderr="",
+            )
+
+            with patch("apps.sled.launcher.IS_WINDOWS", True), patch(
+                "apps.sled.launcher.subprocess.run", return_value=fake_ok
+            ) as mock_run:
+                ok = sync_mods(
+                    cfg,
+                    sync_cars=True,
+                    sync_tracks=True,
+                    sync_csp=True,
+                    sync_weather=False,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(mock_run.call_count, 4)
+            for call in mock_run.call_args_list:
+                cmd = call.args[0]
+                kwargs = call.kwargs
+                self.assertNotIn("/Z", cmd)
+                self.assertNotIn("/XO", cmd)
+                for flag in ("/FFT", "/DST", "/NP", "/NFL", "/NDL"):
+                    self.assertIn(flag, cmd)
+                self.assertIs(kwargs.get("stdin"), subprocess.DEVNULL)
+                self.assertIs(kwargs.get("stdout"), subprocess.PIPE)
+                self.assertIs(kwargs.get("stderr"), subprocess.PIPE)
+                self.assertIsNotNone(kwargs.get("timeout"))
+                if cmd[3] == "dwrite.dll":
+                    self.assertEqual(kwargs.get("timeout"), 120)
+                else:
+                    for flag in ("/E", "/XJ", "/MT:4"):
+                        self.assertIn(flag, cmd)
+
+            with patch("apps.sled.launcher.IS_WINDOWS", True), patch(
+                "apps.sled.launcher.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="robocopy", timeout=1800),
+            ):
+                ok_timeout = sync_mods(cfg, sync_cars=True, sync_tracks=False, sync_csp=False)
+            self.assertFalse(ok_timeout)
+
+    def test_command_handler_sync_mods_is_nonblocking_deduped_and_recovers_status(self) -> None:
+        import sys
+        import threading
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.sled.command_handler import CommandHandler
+            from apps.sled.config import SledConfig
+
+            agent = MagicMock()
+            agent.status = "racing"
+            cfg = SledConfig(admin_shared_folder=r"\\ADMIN-PC\ac", local_ac_folder=r"C:\AC")
+            handler = CommandHandler(agent, cfg)
+
+            started = threading.Event()
+            release = threading.Event()
+            call_count = 0
+
+            def fake_sync_mods(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                started.set()
+                release.wait(timeout=5)
+                return True
+
+            with patch("apps.sled.launcher.sync_mods", side_effect=fake_sync_mods):
+                handler._dispatch({"action": "SYNC_MODS", "sync_csp": True, "sync_weather": False})
+                self.assertTrue(started.wait(timeout=2))
+                # Handler returned immediately while sync is still running, status is syncing
+                self.assertEqual(agent.status, "syncing")
+                # Duplicate SYNC_MODS while running is ignored
+                handler._dispatch({"action": "SYNC_MODS", "sync_csp": True, "sync_weather": False})
+                release.set()
+                assert handler._sync_thread is not None
+                handler._sync_thread.join(timeout=2)
+
+            self.assertEqual(call_count, 1)
+            agent.kill_race.assert_called_once()
+            self.assertEqual(agent.status, "idle")
+            self.assertFalse(handler._sync_in_progress)
+
+            # Exception inside sync_mods still resets status and in-progress flag
+            with patch("apps.sled.launcher.sync_mods", side_effect=RuntimeError("boom")):
+                handler._dispatch({"action": "SYNC_MODS", "sync_cars": True, "sync_weather": False})
+                assert handler._sync_thread is not None
+                handler._sync_thread.join(timeout=2)
+
+            self.assertEqual(agent.status, "idle")
+            self.assertFalse(handler._sync_in_progress)
+
+    def test_sync_router_skips_already_syncing_rigs(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers.settings import create_router
+
+            fake_state = MagicMock()
+            fake_state.settings.content_folder = r"\\ADMIN-PC\ac"
+            fake_state.settings.sync_source_path = r"\\ADMIN-PC\ac"
+            fake_state.settings.sync_target_path = r"C:\AC"
+            fake_state.get_rigs.return_value = [
+                {"rig_id": "SR1", "ip": "192.168.1.101", "status": "syncing"},
+                {"rig_id": "SR2", "ip": "192.168.1.102", "status": "idle"},
+                {"rig_id": "SR3", "ip": "192.168.1.103", "status": "syncing"},
+            ]
+
+            router = create_router(fake_state)
+            sync_fn = router.routes["/sync"]
+            bg = stubs["fastapi"].BackgroundTasks()  # type: ignore[attr-defined]
+            res = asyncio.run(
+                sync_fn(
+                    bg,
+                    {
+                        "sync_cars": True,
+                        "sync_tracks": True,
+                        "rig_ids": ["SR1", "SR2"],
+                    },
+                )
+            )
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["synced_rigs"], ["SR2"])
+            self.assertEqual(res["skipped_syncing"], ["SR1"])
+            self.assertEqual(len(bg.tasks), 1)
+            self.assertEqual(bg.tasks[0][1][2]["rig_id"], "SR2")
+
+
 if __name__ == "__main__":
     unittest.main()

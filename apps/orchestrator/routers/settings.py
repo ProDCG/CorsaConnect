@@ -147,6 +147,7 @@ def create_router(state: AppState) -> APIRouter:
     ) -> dict[str, object]:
         """Trigger a safe SYNC_MODS command on every connected rig."""
         responses: list[str] = []
+        skipped_syncing: list[str] = []
         sync_source = (
             (str(payload_data.get("sync_source_path")) if payload_data and payload_data.get("sync_source_path") else None)
             or getattr(state.settings, "sync_source_path", None)
@@ -183,6 +184,9 @@ def create_router(state: AppState) -> APIRouter:
             rig_id = str(rig["rig_id"])
             if target_rig_ids is not None and rig_id not in target_rig_ids:
                 continue
+            if str(rig.get("status") or "").lower() == "syncing":
+                skipped_syncing.append(rig_id)
+                continue
             ip = str(rig.get("ip", ""))
             if ip and ip != "web-kiosk":
                 payload: dict[str, object] = {
@@ -203,6 +207,7 @@ def create_router(state: AppState) -> APIRouter:
         return {
             "status": "success",
             "synced_rigs": responses,
+            "skipped_syncing": skipped_syncing,
             "sync_source_path": sync_source,
             "sync_target_path": sync_target,
             "sync_cars": sync_cars,

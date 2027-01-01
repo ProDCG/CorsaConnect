@@ -23,6 +23,9 @@ class CommandHandler:
         self.agent = agent
         self.config = config
         self._thread: threading.Thread | None = None
+        self._sync_lock = threading.Lock()
+        self._sync_in_progress = False
+        self._sync_thread: threading.Thread | None = None
 
     def start(self) -> None:
         """Launch the command listener in a daemon thread."""
@@ -54,6 +57,47 @@ class CommandHandler:
                         self._dispatch(payload)
                     except Exception as e:
                         logger.error("Error parsing command: %s", e)
+
+    def _run_sync_job(self, payload: dict[str, object], was_racing: bool) -> None:
+        """Execute SYNC_MODS in a background thread so TCP commands stay responsive."""
+        try:
+            from apps.sled.launcher import sync_mods
+
+            source_folder = str(payload.get("sync_source_path") or payload.get("content_folder") or self.config.admin_shared_folder)
+            target_folder = str(payload.get("sync_target_path") or self.config.local_ac_folder)
+            sync_cars = bool(payload.get("sync_cars", True))
+            sync_tracks = bool(payload.get("sync_tracks", True))
+            sync_csp = bool(payload.get("sync_csp", False))
+            sync_weather = bool(payload.get("sync_weather", False))
+            if sync_csp and was_racing:
+                logger.info("Closing running Assetto Corsa before CSP sync so dwrite.dll is unlocked")
+                self.agent.kill_race()
+            ok = sync_mods(
+                self.config,
+                source_override=source_folder,
+                target_override=target_folder,
+                sync_cars=sync_cars,
+                sync_tracks=sync_tracks,
+                sync_csp=sync_csp,
+                sync_weather=sync_weather,
+            )
+            sync_visual_preset = bool(payload.get("sync_visual_preset", sync_weather))
+            if sync_visual_preset:
+                from shared.visual_preset import apply_visual_preset
+
+                raw_preset = payload.get("visual_preset")
+                apply_visual_preset(
+                    ac_dir=target_folder,
+                    preset_data=raw_preset if isinstance(raw_preset, dict) else None,
+                )
+            logger.info("Mod sync complete (ok=%s)", ok)
+        except Exception as e:
+            logger.error("Sync failed: %s", e)
+        finally:
+            with self._sync_lock:
+                self._sync_in_progress = False
+                if self.agent.status == "syncing":
+                    self.agent.status = "idle"
 
     def _dispatch(self, payload: dict[str, object]) -> None:
         """Route the command to the appropriate agent method."""
@@ -116,42 +160,21 @@ class CommandHandler:
                     pass
 
         elif action == "SYNC_MODS":
+            with self._sync_lock:
+                if self._sync_in_progress:
+                    logger.info("Sync already in progress — ignoring duplicate SYNC_MODS request")
+                    return
+                self._sync_in_progress = True
+                was_racing = self.agent.status == "racing"
+                self.agent.status = "syncing"
             logger.info("Syncing mods from admin share...")
-            self.agent.status = "syncing"
-            try:
-                from apps.sled.launcher import sync_mods
-                source_folder = str(payload.get("sync_source_path") or payload.get("content_folder") or self.config.admin_shared_folder)
-                target_folder = str(payload.get("sync_target_path") or self.config.local_ac_folder)
-                sync_cars = bool(payload.get("sync_cars", True))
-                sync_tracks = bool(payload.get("sync_tracks", True))
-                sync_csp = bool(payload.get("sync_csp", False))
-                sync_weather = bool(payload.get("sync_weather", False))
-                if sync_csp and self.agent.status == "racing":
-                    logger.info("Closing running Assetto Corsa before CSP sync so dwrite.dll is unlocked")
-                    self.agent.kill_race()
-                sync_mods(
-                    self.config,
-                    source_override=source_folder,
-                    target_override=target_folder,
-                    sync_cars=sync_cars,
-                    sync_tracks=sync_tracks,
-                    sync_csp=sync_csp,
-                    sync_weather=sync_weather,
-                )
-                sync_visual_preset = bool(payload.get("sync_visual_preset", sync_weather))
-                if sync_visual_preset:
-                    from shared.visual_preset import apply_visual_preset
-
-                    raw_preset = payload.get("visual_preset")
-                    apply_visual_preset(
-                        ac_dir=target_folder,
-                        preset_data=raw_preset if isinstance(raw_preset, dict) else None,
-                    )
-                self.agent.status = "idle"
-                logger.info("Mod sync complete")
-            except Exception as e:
-                logger.error("Sync failed: %s", e)
-                self.agent.status = "idle"
+            self._sync_thread = threading.Thread(
+                target=self._run_sync_job,
+                args=(dict(payload), was_racing),
+                name="sled-sync",
+                daemon=True,
+            )
+            self._sync_thread.start()
 
         elif action == "APPLY_VISUAL_PRESET":
             try:
