@@ -8,7 +8,8 @@ import random
 import subprocess
 
 from apps.sled.config import SledConfig
-from shared.constants import DEFAULT_PP_FILTER
+from shared.constants import DEFAULT_PP_FILTER, normalize_weather_id
+from shared.utils import sun_angle_to_seconds
 from shared.visual_preset import apply_visual_preset
 
 logger = logging.getLogger("ridge.launcher")
@@ -218,31 +219,8 @@ _CM_WEATHER_TYPES: dict[str, int] = {
 
 
 def _sun_angle_to_seconds(angle: float) -> int:
-    """Convert a sun angle to exact seconds from midnight 00:00 for CSP's [TIME] section.
-    """
-    time_map = {
-        -16: 25200,  # Dawn (07:00)
-        8: 28800,    # Sunrise (08:00)
-        24: 32400,   # Morning (09:00)
-        40: 37800,   # Late Morning (10:30)
-        56: 43200,   # Midday (12:00)
-        72: 48600,   # Early Afternoon (13:30)
-        88: 54000,   # Afternoon (15:00)
-        104: 59400,  # Late Afternoon (16:30)
-        120: 64800,  # Sunset (18:00)
-        136: 70200,  # Dusk (19:30)
-        163: 79200   # Night (22:00)
-    }
-    
-    # Use exact map if possible
-    if angle in time_map:
-        return time_map[angle]
-        
-    # Linear interpolation (0 = 07:30, 16 degrees = 1 hour)
-    seconds = int(27000 + (angle / 16.0) * 3600)
-    if seconds < 0:
-        seconds += 86400
-    return max(0, min(86399, seconds))
+    """Convert AC / AssettoServer SUN_ANGLE to exact seconds past midnight for CSP [TIME]."""
+    return sun_angle_to_seconds(angle)
 
 
 def _scale_offline_ai_level(ai_difficulty: int) -> int:
@@ -510,9 +488,9 @@ def generate_race_ini(config: SledConfig, params: dict[str, object]) -> str | No
 
         # [LIGHTING] — sun angle, time multiplier, and CM-specific weather fields
         try:
-            w_id = int(weather) if weather != "None" else -1
+            w_id = int(weather) if weather != "None" else 15
         except (ValueError, TypeError):
-            w_id = 15
+            w_id = int(normalize_weather_id(weather))
             
         lines.append(
             f"\n[LIGHTING]\n"

@@ -1070,6 +1070,14 @@ class TestDiscordDeduplication(unittest.TestCase):
 
                     return decorator
 
+                def put(self, path: str, *_args: object, **_kwargs: object) -> object:
+                    def decorator(fn: object) -> object:
+                        self.routes[path] = fn
+                        self.method_routes[("PUT", path)] = fn
+                        return fn
+
+                    return decorator
+
             fastapi_mod.APIRouter = _APIRouter  # type: ignore[attr-defined]
             fastapi_mod.BackgroundTasks = _BackgroundTasks  # type: ignore[attr-defined]
             fastapi_mod.Request = object  # type: ignore[attr-defined]
@@ -5243,6 +5251,396 @@ class TestVisualPresetDistribution(unittest.TestCase):
             handler._dispatch(launch_dispatched[0])
             forwarded = agent.launch_race.call_args[0][0]
             self.assertIn("VideoData", forwarded["visual_preset"])
+
+
+class TestRejoinWeatherAndTimeOfDay(unittest.TestCase):
+    """Tests for single-rig detach/rejoin, consolidated weather, and accurate SUN_ANGLE time mapping."""
+
+    def test_single_rig_remove_and_rejoin_live_group_session(self) -> None:
+        import asyncio
+        import sys
+        import types
+        from unittest import mock
+
+        import shared.utils  # noqa: F401
+        import shared.visual_preset  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.routers import server as server_router
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.routers.groups import create_router as create_groups_router
+            from apps.orchestrator.services.acserver import ACServerManager
+            from apps.orchestrator.state import AppState
+            from shared.models import Command, RigGroupAddRig
+
+            BackgroundTasks = stubs["fastapi"].BackgroundTasks
+            state = AppState(data_dir=tmpdir)
+            state.settings.discord_webhook_url = "https://discord.com/api/webhooks/test/rejoin"
+            state.settings.discord_notify_podiums = True
+
+            grp = state.create_group("Live Rejoin Group", mode="racing")
+            grp.track = "ks_silverstone"
+            grp.track_layout = "gp"
+            grp.weather = "16"
+            grp.sun_angle = -16
+            for rid, ip in (("SR1", "10.0.0.11"), ("SR2", "10.0.0.12"), ("SR3", "10.0.0.13")):
+                state.upsert_rig(rid, {"ip": ip, "status": "idle", "selected_car": "ks_ferrari_488_gt3"})
+                state.add_rig_to_group(grp.id, rid)
+
+            fake_mgr = types.SimpleNamespace(
+                _servers={grp.id: object()},
+                get_server_connection_info=lambda gid: {
+                    "ip": "192.168.108.100",
+                    "port": 9602,
+                    "http_port": 8082,
+                    "server_name": "Ridge - Live Rejoin Group",
+                    "backend": "assettoserver",
+                    "is_assettoserver": True,
+                    "track_layout": "gp",
+                    "csp_features": ["WEATHERFX_V1", "SPECTATING_AWARE"],
+                } if gid == grp.id else None,
+                get_server_ip_port=lambda gid: ("192.168.108.100", 9602, 8082) if gid == grp.id else None,
+                stop_server=lambda _gid: {"status": "success"},
+                get_servers=lambda: [{"group_id": grp.id, "status": "running"}],
+            )
+            prev_mgr = server_router._manager
+            try:
+                state.ac_server_manager = fake_mgr
+                server_router._manager = fake_mgr
+                cmd_router = create_commands_router(state)
+                grp_router = create_groups_router(state)
+                send_cmd = cmd_router.method_routes[("POST", "/command")]
+                send_group_cmd = cmd_router.method_routes[("POST", "/command/group/{group_id}")]
+                add_rig_fn = grp_router.method_routes[("POST", "/{group_id}/rigs")]
+                del_rig_fn = grp_router.method_routes[("DELETE", "/{group_id}/rigs/{rig_id}")]
+
+                podium_calls: list[str] = []
+                dispatched: list[tuple[str, dict[str, object]]] = []
+                with mock.patch(
+                    "apps.orchestrator.routers.commands.dispatch_command",
+                    side_effect=lambda ip, _port, payload: dispatched.append((ip, payload)),
+                ), mock.patch(
+                    "apps.orchestrator.services.discord.notify_session_podium",
+                    side_effect=lambda _url, st: podium_calls.append(str(st.get("session_id"))),
+                ):
+                    # 1) Start 3-rig group session
+                    bg_start = BackgroundTasks()
+                    asyncio.run(send_group_cmd(grp.id, Command(rig_id="GROUP", action="LAUNCH_RACE"), bg_start))
+                    bg_start.run_all()
+                    sid = state.get_latest_session_id()
+                    self.assertIsNotNone(sid)
+                    assert sid is not None
+
+                    # 2) Remove SR2 mid-session (KILL_RACE + remove from group)
+                    bg_rm = BackgroundTasks()
+                    asyncio.run(send_cmd(Command(rig_id="SR2", action="KILL_RACE"), bg_rm))
+                    bg_rm.run_all()
+                    asyncio.run(del_rig_fn(grp.id, "SR2"))
+
+                    sessions = state.get_all_sessions()
+                    active = next(s for s in sessions if s["session_id"] == sid)
+                    self.assertEqual(active["status"], "racing")
+                    self.assertEqual(active["rig_ids"], ["SR1", "SR3"])
+                    self.assertIsNone(state.get_rig("SR2")["current_session_id"])  # type: ignore[index]
+                    self.assertEqual(state.get_rig("SR1")["current_session_id"], sid)  # type: ignore[index]
+                    self.assertEqual(podium_calls, [])
+
+                    # 3) Re-add SR2 and send single-rig LAUNCH_RACE -> rejoins SAME live session with server metadata
+                    dispatched.clear()
+                    asyncio.run(add_rig_fn(grp.id, RigGroupAddRig(rig_id="SR2")))
+                    bg_join = BackgroundTasks()
+                    asyncio.run(send_cmd(Command(rig_id="SR2", action="LAUNCH_RACE"), bg_join))
+                    bg_join.run_all()
+
+                    active_after = next(s for s in state.get_all_sessions() if s["session_id"] == sid)
+                    self.assertEqual(active_after["status"], "racing")
+                    self.assertIn("SR2", active_after["rig_ids"])  # type: ignore[operator]
+                    self.assertEqual(state.get_rig("SR2")["current_session_id"], sid)  # type: ignore[index]
+                    self.assertEqual(len(dispatched), 1)
+                    _, join_payload = dispatched[0]
+                    self.assertTrue(join_payload["use_server"])
+                    self.assertEqual(join_payload["server_ip"], "192.168.108.100")
+                    self.assertEqual(join_payload["server_port"], 9602)
+                    self.assertEqual(join_payload["server_http_port"], 8082)
+                    self.assertTrue(join_payload["use_csp_extended"])
+                    self.assertEqual(join_payload["csp_features"], ["WEATHERFX_V1", "SPECTATING_AWARE"])
+                    self.assertEqual(join_payload["track_layout"], "gp")
+                    self.assertEqual(join_payload["sun_angle"], -16)
+                    self.assertEqual(join_payload["weather"], "16")
+
+                    # 4) KILL_RACE on SR1, SR3, then last rig SR2 finishes the session cleanly
+                    bg_k1 = BackgroundTasks()
+                    asyncio.run(send_cmd(Command(rig_id="SR1", action="KILL_RACE"), bg_k1))
+                    bg_k1.run_all()
+                    bg_k3 = BackgroundTasks()
+                    asyncio.run(send_cmd(Command(rig_id="SR3", action="KILL_RACE"), bg_k3))
+                    bg_k3.run_all()
+                    self.assertEqual(next(s for s in state.get_all_sessions() if s["session_id"] == sid)["status"], "racing")
+                    bg_k2 = BackgroundTasks()
+                    asyncio.run(send_cmd(Command(rig_id="SR2", action="KILL_RACE"), bg_k2))
+                    bg_k2.run_all()
+                    self.assertEqual(next(s for s in state.get_all_sessions() if s["session_id"] == sid)["status"], "finished")
+
+                # 5) server_cfg.ini sets CAN_JOIN=1 in Race-only mode and clean welcome.txt
+                mgr = ACServerManager(state)
+                cfg_dir = Path(tmpdir) / "srv_cfg"
+                cfg_text = mgr._write_server_cfg(
+                    config_dir=str(cfg_dir),
+                    name="OpenRace",
+                    track="monza",
+                    cars=["ks_ferrari_488_gt3"],
+                    udp_port=9600,
+                    tcp_port=9600,
+                    http_port=8080,
+                    race_laps=5,
+                    practice_time=0,
+                    qualy_time=0,
+                    max_clients=8,
+                    weather="15",
+                    practice_enabled=False,
+                    qualy_enabled=False,
+                    race_enabled=True,
+                    write_to_disk=True,
+                )
+                assert cfg_text is not None
+                self.assertIn("CAN_JOIN=1\n", cfg_text)
+                welcome_text = (cfg_dir / "cfg" / "welcome.txt").read_text(encoding="utf-8")
+                self.assertEqual(welcome_text, "Welcome to Ridge - OpenRace!")
+                self.assertNotIn("For testing, rain", welcome_text)
+            finally:
+                server_router._manager = prev_mgr
+
+    def test_consolidated_weather_options_and_normalization(self) -> None:
+        from shared.constants import WEATHER_OPTIONS, normalize_weather_id
+
+        expected_ids = ["15", "16", "17", "19", "20", "6", "7", "8", "1"]
+        actual_ids = [w.id for w in WEATHER_OPTIONS]
+        self.assertEqual(actual_ids, expected_ids)
+        names_lower = {w.name.lower() for w in WEATHER_OPTIONS}
+        for removed in ("none", "snow", "sleet", "tornado", "hurricane", "sand", "dust"):
+            self.assertNotIn(removed, names_lower)
+
+        # Legacy / extended IDs map cleanly onto the 9 consolidated IDs
+        self.assertEqual(normalize_weather_id("0"), "1")
+        self.assertEqual(normalize_weather_id("4"), "6")
+        self.assertEqual(normalize_weather_id("18"), "17")
+        self.assertEqual(normalize_weather_id("21"), "20")
+        self.assertEqual(normalize_weather_id("27"), "8")
+        self.assertEqual(normalize_weather_id("None"), "15")
+        self.assertEqual(normalize_weather_id("3_clear"), "15")
+        self.assertEqual(normalize_weather_id("6_heavy_clouds"), "19")
+        self.assertEqual(normalize_weather_id(None), "15")
+
+    def test_sun_angle_to_seconds_consistency_across_stack(self) -> None:
+        import sys
+        from unittest import mock
+
+        import shared.utils  # noqa: F401
+        import shared.visual_preset  # noqa: F401
+
+        expected_cases = [
+            (-112, 21600),  # 06:00 Dawn
+            (-88, 27000),   # 07:30 Sunrise
+            (-64, 32400),   # 09:00 Morning
+            (-16, 43200),   # 12:00 Midday
+            (0, 46800),     # 13:00 Early Afternoon
+            (32, 54000),    # 15:00 Afternoon
+            (88, 66600),    # 18:30 Sunset
+            (152, 81000),   # 22:30 Night
+            (176, 0),       # 00:00 Midnight
+        ]
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.acserver import ACServerManager
+            from apps.orchestrator.services.spectator import _generate_spectator_race_ini
+            from apps.orchestrator.state import AppState
+            from apps.sled.launcher import _sun_angle_to_seconds
+            from shared.utils import sun_angle_to_seconds
+
+            state = AppState(data_dir=tmpdir)
+            mgr = ACServerManager(state)
+
+            for angle, expected_sec in expected_cases:
+                self.assertEqual(sun_angle_to_seconds(angle), expected_sec, msg=f"shared angle={angle}")
+                self.assertEqual(_sun_angle_to_seconds(angle), expected_sec, msg=f"launcher angle={angle}")
+
+                # Kunos server_cfg.ini __CM_WFX_TIME matches exact AC formula
+                cfg_text = mgr._write_server_cfg(
+                    config_dir=tmpdir,
+                    name="TimeTest",
+                    track="monza",
+                    cars=["ks_ferrari_488_gt3"],
+                    udp_port=9600,
+                    tcp_port=9600,
+                    http_port=8080,
+                    race_laps=5,
+                    practice_time=0,
+                    qualy_time=0,
+                    max_clients=6,
+                    weather="15",
+                    sun_angle=angle,
+                    enable_csp=True,
+                    is_assettoserver=False,
+                    write_to_disk=False,
+                )
+                assert cfg_text is not None
+                self.assertIn(f"SUN_ANGLE={angle}\n", cfg_text)
+                self.assertIn(f"__CM_WFX_TIME={expected_sec}\n", cfg_text)
+
+                # Spectator race.ini [TIME] TIME= matches exact AC formula
+                with mock.patch.dict(os.environ, {"USERPROFILE": tmpdir}, clear=False):
+                    spec_ini = _generate_spectator_race_ini(
+                        "192.168.108.100", 9600, 8080, "monza", "", "ks_ferrari_488_gt3", float(angle)
+                    )
+                    spec_text = Path(spec_ini).read_text(encoding="utf-8")
+                    self.assertIn(f"SUN_ANGLE={float(angle):.2f}\n", spec_text)
+                    self.assertIn(f"TIME={expected_sec}\n", spec_text)
+
+        # Verify GroupManager.tsx TIME_STEPS labels & angles match AC formula
+        gm_path = Path(__file__).resolve().parent.parent / "apps" / "orchestrator" / "frontend" / "src" / "components" / "GroupManager.tsx"
+        gm_src = gm_path.read_text(encoding="utf-8")
+        self.assertIn("{ angle: -112, label: 'Dawn (6:00 AM)' }", gm_src)
+        self.assertIn("{ angle: -16,  label: 'Midday (12:00 PM)' }", gm_src)
+        self.assertIn("{ angle: 88,   label: 'Sunset (6:30 PM)' }", gm_src)
+        self.assertIn("{ angle: 152,  label: 'Night (10:30 PM)' }", gm_src)
+
+    def test_temp_grip_wiring_traffic_presets_and_cleanup(self) -> None:
+        import sys
+        from unittest import mock
+
+        import shared.utils  # noqa: F401
+        import shared.visual_preset  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.acserver import ACServerManager
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            mgr = ACServerManager(state)
+            cfg_text = mgr._write_server_cfg(
+                config_dir=tmpdir,
+                name="EnvTest",
+                track="monza",
+                cars=["ks_ferrari_488_gt3"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=6,
+                weather="15",
+                ambient_temp=34,
+                track_grip=88,
+                write_to_disk=False,
+            )
+            assert cfg_text is not None
+            self.assertIn("SESSION_START=88\n", cfg_text)
+            self.assertIn("BASE_TEMPERATURE_AMBIENT=34\n", cfg_text)
+            self.assertIn("BASE_TEMPERATURE_ROAD=31\n", cfg_text)
+
+            # Clamping bounds check
+            clamped_cfg = mgr._write_server_cfg(
+                config_dir=tmpdir,
+                name="ClampTest",
+                track="monza",
+                cars=["ks_ferrari_488_gt3"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=6,
+                weather="15",
+                ambient_temp=99,
+                track_grip=10,
+                write_to_disk=False,
+            )
+            assert clamped_cfg is not None
+            self.assertIn("SESSION_START=50\n", clamped_cfg)
+            self.assertIn("BASE_TEMPERATURE_AMBIENT=45\n", clamped_cfg)
+            self.assertIn("BASE_TEMPERATURE_ROAD=42\n", clamped_cfg)
+
+            # preview_group_configs wires group ambient_temp and track_grip
+            grp = state.create_group("PreviewEnv", mode="racing")
+            grp.ambient_temp = 29
+            grp.track_grip = 93
+            preview = mgr.preview_group_configs(grp.id)
+            self.assertIn("SESSION_START=93\n", str(preview.get("config", "")))
+            self.assertIn("BASE_TEMPERATURE_AMBIENT=29\n", str(preview.get("config", "")))
+            self.assertIn("BASE_TEMPERATURE_ROAD=26\n", str(preview.get("config", "")))
+
+        repo_root = Path(__file__).resolve().parent.parent
+        # Verify shared harder traffic presets & imports
+        presets_src = (
+            repo_root / "apps" / "orchestrator" / "frontend" / "src" / "utils" / "trafficPresets.ts"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            "density: 10,",
+            "pool: 20,",
+            "maxSpeed: 110,",
+            "aggression: 0.50,",
+            "density: 16,",
+            "pool: 30,",
+            "maxSpeed: 120,",
+            "aggression: 0.75,",
+            "density: 24,",
+            "pool: 40,",
+            "maxSpeed: 125,",
+            "aggression: 0.95,",
+            "density: 32,",
+            "pool: 50,",
+            "maxSpeed: 135,",
+            "aggression: 1.00,",
+        ):
+            self.assertIn(expected, presets_src)
+
+        gm_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "GroupManager.tsx").read_text(encoding="utf-8")
+        groups_mod_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "GroupsModule.tsx").read_text(encoding="utf-8")
+        self.assertIn("from '../utils/trafficPresets'", gm_src)
+        self.assertIn("from '../../utils/trafficPresets'", groups_mod_src)
+        self.assertNotIn("CUSTOM_TRAFFIC_PRESETS", groups_mod_src)
+        self.assertNotIn("mode !== 'solo'", gm_src)
+
+        # Verify stale files removed
+        for rel in (
+            "logs.txt",
+            "assists.ini",
+            "controls.ini",
+            "ff_post_process.ini",
+            "oculus.ini",
+            "race.ini",
+            "video.ini",
+            "apps/orchestrator/frontend/vite.config.ts.timestamp-1774566879141-404bed4c6a453.mjs",
+            "scripts/add_test_lap.py",
+            "scripts/clear_test_laps.py",
+            "scripts/test_directx_input.py",
+            "scripts/test_inputs.py",
+        ):
+            self.assertFalse((repo_root / rel).exists(), msg=f"Expected stale file removed: {rel}")
+
+        # Verify Dashboard / Reports / ContentSync / Settings polish
+        dash_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "DashboardModule.tsx").read_text(encoding="utf-8")
+        self.assertNotIn(".size || 1", dash_src)
+        self.assertNotIn("serverStatus === 'offline' && activeRigs.length > 0", dash_src)
+        self.assertIn("formatLapTime(top10Today[0].lap_time_ms)", dash_src)
+
+        reports_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "ReportsModule.tsx").read_text(encoding="utf-8")
+        self.assertIn("entry.wins ?? entry.fastest_laps", reports_src)
+        self.assertIn("formatCatalogName(c.car)", reports_src)
+        self.assertIn("formatCatalogName(t.track)", reports_src)
+
+        sync_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "ContentSyncModule.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("/MT:8 /Z", sync_src)
+
+        settings_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "SettingsModule.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("Allow Drag Reduction System", settings_src)
+        self.assertIn("Rig Kiosk Branding & Media", settings_src)
+        self.assertIn("Advanced Engine Options", settings_src)
 
 
 if __name__ == "__main__":

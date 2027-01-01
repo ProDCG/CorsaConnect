@@ -14,6 +14,7 @@ import {
 import GroupManager from '../GroupManager'
 import { useLiveStream } from '../../context/LiveStreamContext'
 import { MapCategories, Preset } from '../../types'
+import { NO_HESI_TRAFFIC_PRESETS } from '../../utils/trafficPresets'
 
 interface CatalogTrack {
     id: string
@@ -25,13 +26,6 @@ interface CarPresetOption {
     name: string
     car_ids: string[]
 }
-
-const CUSTOM_TRAFFIC_PRESETS = [
-    { id: 'light', label: 'Light', density: 4, pool: 12, maxSpeed: 90, aggression: 0.25 },
-    { id: 'medium', label: 'Medium', density: 8, pool: 24, maxSpeed: 100, aggression: 0.45 },
-    { id: 'heavy', label: 'Heavy', density: 14, pool: 36, maxSpeed: 110, aggression: 0.6 },
-    { id: 'dense', label: 'Dense', density: 20, pool: 48, maxSpeed: 120, aggression: 0.75 },
-]
 
 export const GroupsModule: React.FC<{
     catalogCars?: any[]
@@ -132,7 +126,7 @@ export const GroupsModule: React.FC<{
         setCustomMode(initMode)
         const catList = initMode === 'nohesi' ? mapCategories.nohesi : mapCategories.racing
         setCustomTrack(catList[0] || activeGroup?.track || tracks[0]?.id || 'monza')
-        setCustomWeather(activeGroup?.weather || '15')
+        setCustomWeather(activeGroup?.weather && activeGroup.weather !== 'None' ? activeGroup.weather : '15')
         setCustomCarPresetId('')
         setCustomLaps(activeGroup?.race_laps || 10)
         setCustomAiMode(activeGroup?.ai_mode === 'race' ? 'race' : 'off')
@@ -168,7 +162,7 @@ export const GroupsModule: React.FC<{
                 mode: modeVal,
                 track: activeGroup?.track || 'monza',
                 track_layout: activeGroup?.track_layout || null,
-                weather: activeGroup?.weather || '15',
+                weather: activeGroup?.weather && activeGroup.weather !== 'None' ? activeGroup.weather : '15',
                 practice_time: activeGroup?.practice_time ?? 10,
                 qualy_time: activeGroup?.qualy_time ?? 10,
                 race_laps: activeGroup?.race_laps ?? 10,
@@ -192,14 +186,14 @@ export const GroupsModule: React.FC<{
             const presetCars = customCarPresetId
                 ? (carPresets.find(p => p.id === customCarPresetId)?.car_ids || [])
                 : carPool
-            const trafficPreset = CUSTOM_TRAFFIC_PRESETS.find(p => p.id === customTrafficPresetId) || CUSTOM_TRAFFIC_PRESETS[1]
+            const trafficPreset = NO_HESI_TRAFFIC_PRESETS.find(p => p.id === customTrafficPresetId) || NO_HESI_TRAFFIC_PRESETS[1]
             newPreset = {
                 id: `lineup_${Date.now()}`,
                 name: newLineupName.trim(),
                 mode: customMode,
                 track: customTrack || 'monza',
                 track_layout: null,
-                weather: customWeather || '15',
+                weather: customWeather && customWeather !== 'None' ? customWeather : '15',
                 practice_time: 10,
                 qualy_time: 10,
                 race_laps: customMode === 'racing' ? Math.max(1, customLaps) : 10,
@@ -690,7 +684,7 @@ export const GroupsModule: React.FC<{
                                                 Traffic Preset
                                             </label>
                                             <div className="grid grid-cols-4 gap-1.5">
-                                                {CUSTOM_TRAFFIC_PRESETS.map(tp => (
+                                                {NO_HESI_TRAFFIC_PRESETS.map(tp => (
                                                     <button
                                                         key={tp.id}
                                                         type="button"

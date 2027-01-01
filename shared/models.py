@@ -82,7 +82,7 @@ class RigGroup(BaseModel):
     unlimited_fuel: bool = False
     damage_enabled: bool = True
     allow_wrong_way: bool = False
-    sun_angle: int = 48  # -80 to 80 degrees (time of day)
+    sun_angle: int = -16  # AC SUN_ANGLE: 16 * (hour - 13); -16 = 12:00 Midday, 0 = 13:00, 88 = 18:30, 152 = 22:30
     time_mult: int = 1  # Time speed multiplier (1 = real-time)
     session_duration_min: int = 30  # Session countdown timer (minutes)
     ambient_temp: int = 26  # Ambient temperature °C

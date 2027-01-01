@@ -17,7 +17,7 @@ import threading
 import time
 
 from shared.constants import DEFAULT_PP_FILTER, FALLBACK_PP_FILTER
-from shared.utils import resolve_pp_filter
+from shared.utils import resolve_pp_filter, sun_angle_to_seconds
 
 logger = logging.getLogger("ridge.spectator")
 
@@ -80,11 +80,7 @@ def _generate_spectator_race_ini(
     ini_path = os.path.join(cfg_dir, "race.ini")
 
     # Map sun_angle to seconds-from-midnight for the [TIME] section
-    time_map = {
-        -16: 25200, 8: 28800, 24: 32400, 40: 37800, 56: 43200,
-        72: 48600, 88: 54000, 104: 59400, 120: 64800, 136: 70200, 163: 79200
-    }
-    time_seconds = time_map.get(int(sun_angle), 43200)
+    time_seconds = sun_angle_to_seconds(sun_angle)
 
     features_line = ""
     if use_csp_extended:

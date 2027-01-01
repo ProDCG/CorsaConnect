@@ -116,3 +116,19 @@ def resolve_pp_filter(
             return stem
 
     return preferred
+
+
+def sun_angle_to_seconds(angle: float) -> int:
+    """Convert Assetto Corsa / AssettoServer SUN_ANGLE to seconds past midnight (0..86399).
+
+    Official Assetto Corsa / AssettoServer formula:
+        SUN_ANGLE = 16 * (hours - 13)
+        seconds   = (46800 + (SUN_ANGLE / 16) * 3600) % 86400
+
+    Examples:
+        -112 -> 06:00 (21600s)   -16 -> 12:00 (43200s)   0   -> 13:00 (46800s)
+         32  -> 15:00 (54000s)    88 -> 18:30 (66600s)   152 -> 22:30 (81000s)
+        176  -> 00:00 (0s)
+    """
+    seconds = int(round(46800.0 + (float(angle) / 16.0) * 3600.0)) % 86400
+    return max(0, min(86399, seconds))

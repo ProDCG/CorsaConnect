@@ -7,6 +7,14 @@ export const DashboardModule: React.FC<{
 }> = ({ onNavigateTab }) => {
     const { rigs, groups, serverStatus, isConnected, activeSession, top10Today, snapshot } = useLiveStream()
 
+    const formatLapTime = (ms?: number | null) => {
+        if (!ms || ms <= 0) return '--:--.---'
+        const mins = Math.floor(ms / 60000)
+        const secs = Math.floor((ms % 60000) / 1000)
+        const millis = ms % 1000
+        return `${mins}:${secs.toString().padStart(2, '0')}.${millis.toString().padStart(3, '0')}`
+    }
+
     const activeRigs = rigs.filter(r => r.status === 'racing')
     const idleRigs = rigs.filter(r => r.status === 'idle')
     const offlineRigs = rigs.filter(r => r.status === 'offline')
@@ -34,16 +42,6 @@ export const DashboardModule: React.FC<{
             })
         }
     })
-
-    if (serverStatus === 'offline' && activeRigs.length > 0) {
-        attentionItems.push({
-            id: 'server-offline',
-            title: 'Dedicated AC Server is Offline',
-            desc: 'Active rigs are detected but dedicated multiplayer instance is stopped.',
-            severity: 'danger',
-            actionTab: 'launcher',
-        })
-    }
 
     return (
         <div className="space-y-6">
@@ -128,7 +126,7 @@ export const DashboardModule: React.FC<{
                         <span className="text-xs font-medium text-white/40">fastest laps logged</span>
                     </div>
                     <div className="mt-3 text-xs text-amber-400/80 font-semibold truncate">
-                        {top10Today[0] ? `Leader: ${top10Today[0].driver_name || 'Driver'} (${Math.floor((top10Today[0].lap_time_ms || 0)/1000)}s)` : 'Awaiting first lap'}
+                        {top10Today[0] ? `Leader: ${top10Today[0].driver_name || 'Driver'} (${formatLapTime(top10Today[0].lap_time_ms)})` : 'Awaiting first lap'}
                     </div>
                 </div>
 
@@ -139,7 +137,7 @@ export const DashboardModule: React.FC<{
                     </div>
                     <div className="flex items-baseline gap-2">
                         <span className="text-3xl font-black text-white">
-                            {new Set(rigs.map(r => r.driver_name).filter(Boolean)).size || 1}
+                            {new Set(rigs.map(r => r.driver_name).filter(Boolean)).size}
                         </span>
                         <span className="text-xs font-medium text-white/40">in active lounge</span>
                     </div>

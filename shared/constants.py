@@ -114,41 +114,79 @@ class WeatherDef:
 
 
 WEATHER_OPTIONS: list[WeatherDef] = [
-    WeatherDef("0", "Light thunderstorm"),
-    WeatherDef("1", "Thunderstorm"),
-    WeatherDef("2", "Heavy thunderstorm"),
-    WeatherDef("3", "Light drizzle"),
-    WeatherDef("4", "Drizzle"),
-    WeatherDef("5", "Heavy drizzle"),
-    WeatherDef("6", "Light rain"),
-    WeatherDef("7", "Rain"),
-    WeatherDef("8", "Heavy rain"),
-    WeatherDef("9", "Light snow"),
-    WeatherDef("10", "Snow"),
-    WeatherDef("11", "Heavy snow"),
-    WeatherDef("12", "Light sleet"),
-    WeatherDef("13", "Sleet"),
-    WeatherDef("14", "Heavy sleet"),
     WeatherDef("15", "Clear"),
-    WeatherDef("16", "Few clouds"),
-    WeatherDef("17", "Scattered clouds"),
-    WeatherDef("18", "Broken clouds"),
-    WeatherDef("19", "Overcast clouds"),
+    WeatherDef("16", "Few Clouds"),
+    WeatherDef("17", "Partly Cloudy"),
+    WeatherDef("19", "Overcast"),
     WeatherDef("20", "Fog"),
-    WeatherDef("21", "Mist"),
-    WeatherDef("22", "Smoke"),
-    WeatherDef("23", "Haze"),
-    WeatherDef("24", "Sand"),
-    WeatherDef("25", "Dust"),
-    WeatherDef("26", "Squalls"),
-    WeatherDef("27", "Tornado"),
-    WeatherDef("28", "Hurricane"),
-    WeatherDef("29", "Cold"),
-    WeatherDef("30", "Hot"),
-    WeatherDef("31", "Windy"),
-    WeatherDef("32", "Hail"),
-    WeatherDef("None", "None"),
+    WeatherDef("6", "Light Rain"),
+    WeatherDef("7", "Rain"),
+    WeatherDef("8", "Heavy Rain"),
+    WeatherDef("1", "Thunderstorm"),
 ]
+
+# Maps legacy/extended weather IDs onto the consolidated WEATHER_OPTIONS IDs.
+_WEATHER_CONSOLIDATION_MAP: dict[str, str] = {
+    "0": "1",
+    "1": "1",
+    "2": "1",
+    "3": "6",
+    "4": "6",
+    "5": "6",
+    "6": "6",
+    "7": "7",
+    "8": "8",
+    "9": "19",
+    "10": "19",
+    "11": "19",
+    "12": "19",
+    "13": "19",
+    "14": "19",
+    "15": "15",
+    "16": "16",
+    "17": "17",
+    "18": "17",
+    "19": "19",
+    "20": "20",
+    "21": "20",
+    "22": "20",
+    "23": "20",
+    "24": "20",
+    "25": "20",
+    "26": "8",
+    "27": "8",
+    "28": "8",
+    "29": "19",
+    "30": "15",
+    "31": "19",
+    "32": "8",
+    "None": "15",
+    "none": "15",
+    "": "15",
+    "0_sun": "15",
+    "1_nosun": "19",
+    "1_light_fog": "20",
+    "2_heavy_fog": "20",
+    "2_clouds": "17",
+    "3_clear": "15",
+    "4_mid_clear": "16",
+    "4_mid_clouds": "17",
+    "5_light_clouds": "16",
+    "6_heavy_clouds": "19",
+}
+
+
+def normalize_weather_id(weather: str | None) -> str:
+    """Map any legacy or extended weather preset ID to a consolidated Pure WeatherFX ID."""
+    if weather is None:
+        return "15"
+    raw = str(weather).strip()
+    if raw in _WEATHER_CONSOLIDATION_MAP:
+        return _WEATHER_CONSOLIDATION_MAP[raw]
+    low = raw.lower()
+    if low in _WEATHER_CONSOLIDATION_MAP:
+        return _WEATHER_CONSOLIDATION_MAP[low]
+    return "15"
 
 # Maps numeric/string weather preset IDs to CSP WeatherFX names (AssettoServer /setcspweather)
 CSP_WEATHER_FX_NAMES: dict[str, str] = {

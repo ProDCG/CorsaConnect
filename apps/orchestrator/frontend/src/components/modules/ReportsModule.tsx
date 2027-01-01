@@ -4,8 +4,17 @@ import { useLiveStream } from '../../context/LiveStreamContext'
 
 interface HallOfFameDriver {
     driver: string
+    wins?: number
     fastest_laps: number
 }
+
+const formatCatalogName = (id: string) =>
+    id
+        ? id
+              .replace(/^(ks_|ac_|acu_|rss_)/i, '')
+              .replace(/_/g, ' ')
+              .replace(/\b\w/g, c => c.toUpperCase())
+        : '—'
 
 export const ReportsModule: React.FC = () => {
     const { rigs, groups, top10Today, top10AllTime } = useLiveStream()
@@ -210,7 +219,7 @@ export const ReportsModule: React.FC = () => {
                         Driver Hall of Fame
                     </h3>
                     <p className="text-[11px] text-white/40">
-                        Drivers with the highest number of session-best fastest lap victories.
+                        Drivers with the most race and session wins.
                     </p>
 
                     {hallOfFame.length === 0 ? (
@@ -219,7 +228,9 @@ export const ReportsModule: React.FC = () => {
                         </div>
                     ) : (
                         <div className="space-y-2">
-                            {hallOfFame.map((entry, idx) => (
+                            {hallOfFame.map((entry, idx) => {
+                                const winCount = entry.wins ?? entry.fastest_laps ?? 0
+                                return (
                                 <div
                                     key={entry.driver}
                                     className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between"
@@ -233,10 +244,11 @@ export const ReportsModule: React.FC = () => {
                                         <span className="text-xs font-bold text-white">{entry.driver}</span>
                                     </div>
                                     <span className="text-xs font-mono font-bold text-amber-400">
-                                        {entry.fastest_laps} Win{entry.fastest_laps > 1 ? 's' : ''}
+                                        {winCount} Win{winCount === 1 ? '' : 's'}
                                     </span>
                                 </div>
-                            ))}
+                                )
+                            })}
                         </div>
                     )}
                 </div>
@@ -262,8 +274,8 @@ export const ReportsModule: React.FC = () => {
                                     key={c.car}
                                     className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between"
                                 >
-                                    <span className="text-xs font-mono text-white/80 truncate max-w-[180px]" title={c.car}>
-                                        {c.car}
+                                    <span className="text-xs font-medium text-white/85 truncate max-w-[180px]" title={c.car}>
+                                        {formatCatalogName(c.car)}
                                     </span>
                                     <span className="text-xs font-bold text-indigo-400 font-mono">
                                         {c.count} Laps
@@ -295,7 +307,9 @@ export const ReportsModule: React.FC = () => {
                                     key={t.track}
                                     className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between"
                                 >
-                                    <span className="text-xs font-bold text-white">{t.track}</span>
+                                    <span className="text-xs font-bold text-white truncate max-w-[180px]" title={t.track}>
+                                        {formatCatalogName(t.track)}
+                                    </span>
                                     <span className="text-xs font-bold text-purple-400 font-mono">
                                         {t.count} Laps
                                     </span>
