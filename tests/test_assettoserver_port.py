@@ -5506,6 +5506,142 @@ class TestRejoinWeatherAndTimeOfDay(unittest.TestCase):
         self.assertIn("{ angle: 88,   label: 'Sunset (6:30 PM)' }", gm_src)
         self.assertIn("{ angle: 152,  label: 'Night (10:30 PM)' }", gm_src)
 
+    def test_temp_grip_wiring_traffic_presets_and_cleanup(self) -> None:
+        import sys
+        from unittest import mock
+
+        import shared.utils  # noqa: F401
+        import shared.visual_preset  # noqa: F401
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.acserver import ACServerManager
+            from apps.orchestrator.state import AppState
+
+            state = AppState(data_dir=tmpdir)
+            mgr = ACServerManager(state)
+            cfg_text = mgr._write_server_cfg(
+                config_dir=tmpdir,
+                name="EnvTest",
+                track="monza",
+                cars=["ks_ferrari_488_gt3"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=6,
+                weather="15",
+                ambient_temp=34,
+                track_grip=88,
+                write_to_disk=False,
+            )
+            assert cfg_text is not None
+            self.assertIn("SESSION_START=88\n", cfg_text)
+            self.assertIn("BASE_TEMPERATURE_AMBIENT=34\n", cfg_text)
+            self.assertIn("BASE_TEMPERATURE_ROAD=31\n", cfg_text)
+
+            # Clamping bounds check
+            clamped_cfg = mgr._write_server_cfg(
+                config_dir=tmpdir,
+                name="ClampTest",
+                track="monza",
+                cars=["ks_ferrari_488_gt3"],
+                udp_port=9600,
+                tcp_port=9600,
+                http_port=8080,
+                race_laps=5,
+                practice_time=0,
+                qualy_time=0,
+                max_clients=6,
+                weather="15",
+                ambient_temp=99,
+                track_grip=10,
+                write_to_disk=False,
+            )
+            assert clamped_cfg is not None
+            self.assertIn("SESSION_START=50\n", clamped_cfg)
+            self.assertIn("BASE_TEMPERATURE_AMBIENT=45\n", clamped_cfg)
+            self.assertIn("BASE_TEMPERATURE_ROAD=42\n", clamped_cfg)
+
+            # preview_group_configs wires group ambient_temp and track_grip
+            grp = state.create_group("PreviewEnv", mode="racing")
+            grp.ambient_temp = 29
+            grp.track_grip = 93
+            preview = mgr.preview_group_configs(grp.id)
+            self.assertIn("SESSION_START=93\n", str(preview.get("config", "")))
+            self.assertIn("BASE_TEMPERATURE_AMBIENT=29\n", str(preview.get("config", "")))
+            self.assertIn("BASE_TEMPERATURE_ROAD=26\n", str(preview.get("config", "")))
+
+        repo_root = Path(__file__).resolve().parent.parent
+        # Verify shared harder traffic presets & imports
+        presets_src = (
+            repo_root / "apps" / "orchestrator" / "frontend" / "src" / "utils" / "trafficPresets.ts"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            "density: 10,",
+            "pool: 20,",
+            "maxSpeed: 110,",
+            "aggression: 0.50,",
+            "density: 16,",
+            "pool: 30,",
+            "maxSpeed: 120,",
+            "aggression: 0.75,",
+            "density: 24,",
+            "pool: 40,",
+            "maxSpeed: 125,",
+            "aggression: 0.95,",
+            "density: 32,",
+            "pool: 50,",
+            "maxSpeed: 135,",
+            "aggression: 1.00,",
+        ):
+            self.assertIn(expected, presets_src)
+
+        gm_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "GroupManager.tsx").read_text(encoding="utf-8")
+        groups_mod_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "GroupsModule.tsx").read_text(encoding="utf-8")
+        self.assertIn("from '../utils/trafficPresets'", gm_src)
+        self.assertIn("from '../../utils/trafficPresets'", groups_mod_src)
+        self.assertNotIn("CUSTOM_TRAFFIC_PRESETS", groups_mod_src)
+        self.assertNotIn("mode !== 'solo'", gm_src)
+
+        # Verify stale files removed
+        for rel in (
+            "logs.txt",
+            "assists.ini",
+            "controls.ini",
+            "ff_post_process.ini",
+            "oculus.ini",
+            "race.ini",
+            "video.ini",
+            "apps/orchestrator/frontend/vite.config.ts.timestamp-1774566879141-404bed4c6a453.mjs",
+            "scripts/add_test_lap.py",
+            "scripts/clear_test_laps.py",
+            "scripts/test_directx_input.py",
+            "scripts/test_inputs.py",
+        ):
+            self.assertFalse((repo_root / rel).exists(), msg=f"Expected stale file removed: {rel}")
+
+        # Verify Dashboard / Reports / ContentSync / Settings polish
+        dash_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "DashboardModule.tsx").read_text(encoding="utf-8")
+        self.assertNotIn(".size || 1", dash_src)
+        self.assertNotIn("serverStatus === 'offline' && activeRigs.length > 0", dash_src)
+        self.assertIn("formatLapTime(top10Today[0].lap_time_ms)", dash_src)
+
+        reports_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "ReportsModule.tsx").read_text(encoding="utf-8")
+        self.assertIn("entry.wins ?? entry.fastest_laps", reports_src)
+        self.assertIn("formatCatalogName(c.car)", reports_src)
+        self.assertIn("formatCatalogName(t.track)", reports_src)
+
+        sync_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "ContentSyncModule.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("/MT:8 /Z", sync_src)
+
+        settings_src = (repo_root / "apps" / "orchestrator" / "frontend" / "src" / "components" / "modules" / "SettingsModule.tsx").read_text(encoding="utf-8")
+        self.assertNotIn("Allow Drag Reduction System", settings_src)
+        self.assertIn("Rig Kiosk Branding & Media", settings_src)
+        self.assertIn("Advanced Engine Options", settings_src)
+
 
 if __name__ == "__main__":
     unittest.main()

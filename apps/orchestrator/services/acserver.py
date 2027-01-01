@@ -462,6 +462,8 @@ class ACServerManager:
         ai_difficulty: int = 80,
         sun_angle: int = -16,
         time_mult: int = 1,
+        ambient_temp: int | None = None,
+        track_grip: int | None = None,
         ai_mode: str | None = None,
         traffic_density: int | None = None,
         traffic_max_speed_kph: int | None = None,
@@ -789,6 +791,16 @@ class ACServerManager:
             if freeplay is not None
             else (getattr(group, "freeplay", False) if group else False)
         )
+        eff_ambient_temp = int(
+            ambient_temp
+            if ambient_temp is not None
+            else (getattr(group, "ambient_temp", 26) if group else 26)
+        )
+        eff_track_grip = int(
+            track_grip
+            if track_grip is not None
+            else (getattr(group, "track_grip", 100) if group else 100)
+        )
         self._write_server_cfg(
             config_dir, group_name, track, active_cars_list, udp_port, tcp_port, http_port,
             race_laps, practice_time, qualy_time, total_slots, weather,
@@ -805,6 +817,8 @@ class ACServerManager:
             is_assettoserver=is_assettoserver,
             ai_count=eff_ai_count,
             freeplay=eff_freeplay,
+            ambient_temp=eff_ambient_temp,
+            track_grip=eff_track_grip,
         )
 
         extra_cfg_path = os.path.join(config_dir, "cfg", "extra_cfg.yml")
@@ -1378,6 +1392,8 @@ class ACServerManager:
                 is_assettoserver=is_assettoserver,
                 ai_count=eff_ai_count,
                 freeplay=bool(getattr(group, "freeplay", False)),
+                ambient_temp=int(getattr(group, "ambient_temp", 26)),
+                track_grip=int(getattr(group, "track_grip", 100)),
             ) or ""
 
         raw_overtake = getattr(group, "overtake_enabled", False)
@@ -1972,6 +1988,8 @@ class ACServerManager:
         is_assettoserver: bool = False,
         ai_count: int = 0,
         freeplay: bool = False,
+        ambient_temp: int = 26,
+        track_grip: int = 100,
     ) -> str | None:
         """Write server_cfg.ini for an AC dedicated server."""
         if not cars:
@@ -2172,16 +2190,20 @@ class ACServerManager:
                 f"__CM_WFX_USE_CUSTOM_DATE=0\n"
             )
 
+        eff_ambient = max(5, min(45, int(ambient_temp)))
+        eff_road = max(0, eff_ambient - 3)
+        eff_grip = max(50, min(100, int(track_grip)))
+
         cfg += (
             f"{dyn_track_header}\n"
-            f"SESSION_START=95\n"
+            f"SESSION_START={eff_grip}\n"
             f"RANDOMNESS=2\n"
             f"SESSION_TRANSFER=90\n"
             f"LAP_GAIN=10\n"
             f"\n"
             f"{weather_block}"
-            f"BASE_TEMPERATURE_AMBIENT=18\n"
-            f"BASE_TEMPERATURE_ROAD=6\n"
+            f"BASE_TEMPERATURE_AMBIENT={eff_ambient}\n"
+            f"BASE_TEMPERATURE_ROAD={eff_road}\n"
             f"VARIATION_AMBIENT=1\n"
             f"VARIATION_ROAD=1\n"
             f"WIND_BASE_SPEED_MIN=0\n"
@@ -2222,12 +2244,12 @@ class ACServerManager:
                 "timeMultiplier": float(time_mult),
                 "temperatureOffset": 0.0,
                 "useFixedAirTemperature": True,
-                "fixedAirTemperature": 25.0,
+                "fixedAirTemperature": float(eff_ambient),
                 "weatherTypeChangePeriod": "00:05:00",
                 "weatherTypeChangeToNeighboursOnly": True,
                 "weatherRainChance": 0.05,
                 "weatherThunderChance": 0.005,
-                "startingTrackGrip": 99.0,
+                "startingTrackGrip": float(eff_grip),
                 "trackGripIncreasePerLap": 0.05,
                 "trackGripTransfer": 80.0,
                 "rainTimeMultiplier": 1.0,

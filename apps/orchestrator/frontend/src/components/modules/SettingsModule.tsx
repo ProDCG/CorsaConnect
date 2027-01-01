@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Settings, Save, HardDrive, Shield, Video, Image, CheckCircle2, AlertTriangle, RefreshCw, Send, Trash2, RotateCcw, Globe, Key, Eye, EyeOff, QrCode, Server, Download } from 'lucide-react'
+import { Settings, Save, HardDrive, Video, Image, CheckCircle2, AlertTriangle, RefreshCw, Send, Trash2, RotateCcw, Globe, Key, Eye, EyeOff, QrCode, Server, Download } from 'lucide-react'
 import { GlobalSettings, Branding } from '../../types'
 
 interface AssettoServerStatus {
@@ -25,11 +25,6 @@ export const SettingsModule: React.FC = () => {
     const [targetPath, setTargetPath] = useState('')
     const [contentFolder, setContentFolder] = useState('')
     const [enableCsp, setEnableCsp] = useState(true)
-    const [practiceTime, setPracticeTime] = useState(10)
-    const [qualyTime, setQualyTime] = useState(10)
-    const [raceLaps, setRaceLaps] = useState(5)
-    const [raceTime, setRaceTime] = useState(15)
-    const [allowDrs, setAllowDrs] = useState(true)
     const [logoUrl, setLogoUrl] = useState('')
     const [videoUrl, setVideoUrl] = useState('')
 
@@ -78,11 +73,6 @@ export const SettingsModule: React.FC = () => {
                 setTargetPath(s.sync_target_path || 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\assettocorsa')
                 setContentFolder(s.content_folder || '')
                 setEnableCsp(s.enable_csp !== false)
-                setPracticeTime(s.practice_time || 10)
-                setQualyTime(s.qualy_time || 10)
-                setRaceLaps(s.race_laps || 5)
-                setRaceTime(s.race_time || 15)
-                setAllowDrs(s.allow_drs !== false)
                 setServerBackend(s.server_backend || 'auto')
                 setAssettoserverPath(s.assettoserver_path || '')
                 setUdpPluginBasePort(s.udp_plugin_base_port || 11000)
@@ -150,11 +140,6 @@ export const SettingsModule: React.FC = () => {
                 sync_target_path: targetPath.trim(),
                 content_folder: contentFolder.trim(),
                 enable_csp: enableCsp,
-                practice_time: practiceTime,
-                qualy_time: qualyTime,
-                race_laps: raceLaps,
-                race_time: raceTime,
-                allow_drs: allowDrs,
                 server_backend: serverBackend,
                 assettoserver_path: assettoserverPath.trim(),
                 udp_plugin_base_port: Math.max(1024, Number(udpPluginBasePort) || 11000),
@@ -315,98 +300,15 @@ export const SettingsModule: React.FC = () => {
                     </div>
                 </div>
 
-                {/* 2. Simulation & Physics Settings */}
-                <div className="bg-ridge-panel/80 border border-white/10 rounded-2xl p-5 space-y-4 backdrop-blur-md">
-                    <h3 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                        <Shield className="w-4 h-4 text-emerald-400" />
-                        Default Session Parameters & Physics
-                    </h3>
-
-                    <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                Practice Time (min)
-                            </label>
-                            <input
-                                type="number"
-                                value={practiceTime}
-                                onChange={e => setPracticeTime(Number(e.target.value))}
-                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
-                            />
-                        </div>
-
-                        <div>
-                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                Qualifying Time (min)
-                            </label>
-                            <input
-                                type="number"
-                                value={qualyTime}
-                                onChange={e => setQualyTime(Number(e.target.value))}
-                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
-                            />
-                        </div>
-
-                        <div>
-                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                Race Laps
-                            </label>
-                            <input
-                                type="number"
-                                value={raceLaps}
-                                onChange={e => setRaceLaps(Number(e.target.value))}
-                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
-                            />
-                        </div>
-
-                        <div>
-                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                Race Time Limit (min)
-                            </label>
-                            <input
-                                type="number"
-                                value={raceTime}
-                                onChange={e => setRaceTime(Number(e.target.value))}
-                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500 font-mono"
-                            />
-                        </div>
-                    </div>
-
-                    <div className="pt-2 space-y-2">
-                        <label className="flex items-center gap-2 p-3 bg-white/5 hover:bg-white/10 rounded-xl border border-white/10 cursor-pointer transition-all">
-                            <input
-                                type="checkbox"
-                                checked={enableCsp}
-                                onChange={e => setEnableCsp(e.target.checked)}
-                                className="rounded border-white/20 text-indigo-500 focus:ring-0"
-                            />
-                            <div>
-                                <span className="text-xs font-bold text-white">Enable Custom Shaders Patch (CSP)</span>
-                                <span className="text-[10px] text-white/50 block">Enables advanced physics, lighting, and weather effects</span>
-                            </div>
-                        </label>
-
-                        <label className="flex items-center gap-2 p-3 bg-white/5 hover:bg-white/10 rounded-xl border border-white/10 cursor-pointer transition-all">
-                            <input
-                                type="checkbox"
-                                checked={allowDrs}
-                                onChange={e => setAllowDrs(e.target.checked)}
-                                className="rounded border-white/20 text-indigo-500 focus:ring-0"
-                            />
-                            <div>
-                                <span className="text-xs font-bold text-white">Allow Drag Reduction System (DRS)</span>
-                                <span className="text-[10px] text-white/50 block">Permits rear wing actuation in DRS zones</span>
-                            </div>
-                        </label>
-                    </div>
-                </div>
-
-                {/* 3. Venue Media & Branding */}
+                {/* 2. Rig Kiosk Branding & Media */}
                 <div className="bg-ridge-panel/80 border border-white/10 rounded-2xl p-5 space-y-4 backdrop-blur-md">
                     <h3 className="text-sm font-bold uppercase tracking-wider text-white flex items-center gap-2">
                         <Image className="w-4 h-4 text-purple-400" />
-                        Lobby TV Branding & Media
+                        Rig Kiosk Branding & Media
                     </h3>
+                    <p className="text-xs text-white/50">
+                        Controls the logo and idle loop video shown on the rig kiosk screens (<code className="text-white/70">/kiosk</code>).
+                    </p>
 
                     <div className="space-y-3">
                         <div>
@@ -650,36 +552,18 @@ export const SettingsModule: React.FC = () => {
                         Powers AI Traffic, Race Bots, live weather, rain effects, and real-time track stats.
                     </p>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="flex items-center gap-2 p-3 bg-white/5 hover:bg-white/10 rounded-xl border border-white/10 cursor-pointer transition-all">
+                        <input
+                            type="checkbox"
+                            checked={enableCsp}
+                            onChange={e => setEnableCsp(e.target.checked)}
+                            className="rounded border-white/20 text-indigo-500 focus:ring-0"
+                        />
                         <div>
-                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                Server Backend
-                            </label>
-                            <select
-                                value={serverBackend}
-                                onChange={e => setServerBackend(e.target.value as 'auto' | 'assettoserver' | 'acserver')}
-                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
-                            >
-                                <option value="auto">Auto (AssettoServer)</option>
-                                <option value="assettoserver">AssettoServer Only</option>
-                                <option value="acserver">Legacy AC Server Only</option>
-                            </select>
+                            <span className="text-xs font-bold text-white">Enable Custom Shaders Patch (CSP)</span>
+                            <span className="text-[10px] text-white/50 block">Enables advanced physics, lighting, and weather effects</span>
                         </div>
-
-                        <div>
-                            <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
-                                UDP Plugin Base Port
-                            </label>
-                            <input
-                                type="number"
-                                min={1024}
-                                max={65000}
-                                value={udpPluginBasePort}
-                                onChange={e => setUdpPluginBasePort(Number(e.target.value) || 11000)}
-                                className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
-                            />
-                        </div>
-                    </div>
+                    </label>
 
                     <div>
                         <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
@@ -698,6 +582,42 @@ export const SettingsModule: React.FC = () => {
                             </p>
                         )}
                     </div>
+
+                    <details className="rounded-xl border border-white/10 bg-black/20 p-3">
+                        <summary className="cursor-pointer text-[11px] font-bold uppercase tracking-wider text-white/55 hover:text-white">
+                            Advanced Engine Options
+                        </summary>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
+                            <div>
+                                <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
+                                    Server Backend
+                                </label>
+                                <select
+                                    value={serverBackend}
+                                    onChange={e => setServerBackend(e.target.value as 'auto' | 'assettoserver' | 'acserver')}
+                                    className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-sky-500"
+                                >
+                                    <option value="auto">Auto (AssettoServer)</option>
+                                    <option value="assettoserver">AssettoServer Only</option>
+                                    <option value="acserver">Legacy AC Server Only</option>
+                                </select>
+                            </div>
+
+                            <div>
+                                <label className="block text-[11px] font-bold text-white/60 uppercase tracking-wider mb-1">
+                                    UDP Plugin Base Port
+                                </label>
+                                <input
+                                    type="number"
+                                    min={1024}
+                                    max={65000}
+                                    value={udpPluginBasePort}
+                                    onChange={e => setUdpPluginBasePort(Number(e.target.value) || 11000)}
+                                    className="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-sky-500"
+                                />
+                            </div>
+                        </div>
+                    </details>
 
                     <div className="flex items-center justify-between gap-3 pt-1">
                         <button

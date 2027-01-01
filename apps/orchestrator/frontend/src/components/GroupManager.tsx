@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { Users, Plus, Trash2, UserPlus, UserMinus, Play, Power, Server, Settings, Cpu, Gauge, Cloud, Map, Car, Trophy, Timer, Flag, Sun, Clock, ChevronRight, ChevronDown, Zap, Filter, X, Download, RefreshCw, Eye, Search, AlertTriangle, Check, Volume2, QrCode, EyeOff, GripVertical, Droplets, Send, MessageSquare, Headphones, PhoneOff, ExternalLink } from 'lucide-react'
 import { useLiveStream } from '../context/LiveStreamContext'
+import { NO_HESI_TRAFFIC_PRESETS } from '../utils/trafficPresets'
 
 const VOICE_ROOMS = ['Room 1', 'Room 2', 'Room 3', 'Room 4', 'Room 5', 'Room 6']
 
@@ -67,49 +68,6 @@ const AI_STEPS = [
     { value: 80, label: 'Hard' },
     { value: 100, label: 'Pro' },
 ]
-
-const NO_HESI_TRAFFIC_PRESETS = [
-    {
-        id: 'light',
-        label: 'Light',
-        subtitle: '6/p · 12 pool',
-        density: 6,
-        pool: 12,
-        maxSpeed: 95,
-        aggression: 0.25,
-        activeClass: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45 shadow-lg shadow-emerald-500/10',
-    },
-    {
-        id: 'medium',
-        label: 'Medium',
-        subtitle: '10/p · 20 pool',
-        density: 10,
-        pool: 20,
-        maxSpeed: 110,
-        aggression: 0.50,
-        activeClass: 'bg-sky-500/20 text-sky-300 border-sky-500/45 shadow-lg shadow-sky-500/10',
-    },
-    {
-        id: 'heavy',
-        label: 'Heavy',
-        subtitle: '16/p · 30 pool',
-        density: 16,
-        pool: 30,
-        maxSpeed: 120,
-        aggression: 0.75,
-        activeClass: 'bg-amber-500/20 text-amber-300 border-amber-500/45 shadow-lg shadow-amber-500/10',
-    },
-    {
-        id: 'dense',
-        label: 'Dense',
-        subtitle: '24/p · 40 pool',
-        density: 24,
-        pool: 40,
-        maxSpeed: 125,
-        aggression: 0.95,
-        activeClass: 'bg-ridge-brand/25 text-ridge-brand border-ridge-brand/60 shadow-lg shadow-ridge-brand/10',
-    },
-] as const
 
 interface ServerInfo {
     group_id: string
@@ -899,7 +857,7 @@ export default function GroupManager({
                 ai_count: group.mode === 'nohesi' ? group.ai_count : ((group.ai_mode ?? 'off') === 'off' || aiBlocked ? 0 : group.ai_count),
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
-                use_server: group.mode !== 'solo',
+                use_server: true,
                 freeplay: group.freeplay ?? false,
             })
         })
@@ -924,7 +882,7 @@ export default function GroupManager({
                 ai_count: group.mode === 'nohesi' ? group.ai_count : ((group.ai_mode ?? 'off') === 'off' || aiBlocked ? 0 : group.ai_count),
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
-                use_server: group.mode !== 'solo',
+                use_server: true,
                 sun_angle: group.sun_angle,
                 time_mult: group.time_mult,
                 ambient_temp: group.ambient_temp,
@@ -969,6 +927,8 @@ export default function GroupManager({
                 ai_difficulty: group.ai_difficulty,
                 sun_angle: group.sun_angle,
                 time_mult: group.time_mult,
+                ambient_temp: group.ambient_temp ?? 26,
+                track_grip: group.track_grip ?? 100,
                 ai_mode: effMode,
                 traffic_density: group.traffic_density ?? 10,
                 traffic_max_speed_kph: group.traffic_max_speed_kph ?? 100,
@@ -1533,7 +1493,7 @@ export default function GroupManager({
                                     )
                                 })()}
 
-                                {/* Single START RACE button — auto-deploys server for multiplayer */}
+                                {/* Single START RACE button — auto-deploys dedicated server */}
                                 <button
                                     onClick={async () => {
                                         // Validate that all assigned rigs have a car selected
@@ -1568,19 +1528,17 @@ export default function GroupManager({
                                                 )
                                         )
 
-                                        if (selectedGroup.mode !== 'solo') {
-                                            const serverCars = selectedServer?.cars || []
-                                            const missingCarOnServer = isSelectedServerRunning && selectedGroup.rig_ids.some(rId => {
-                                                const car = getRigCar(rId)
-                                                return Boolean(car && !serverCars.includes(car))
-                                            })
-                                            if (!isSelectedServerRunning || missingCarOnServer) {
-                                                // Deploy (or restart with updated entry list) first — abort if it fails
-                                                const ok = await startServerForGroup(selectedGroup.id)
-                                                if (!ok) return
-                                                // Let the server spin up before connecting clients
-                                                await new Promise(r => setTimeout(r, 3000))
-                                            }
+                                        const serverCars = selectedServer?.cars || []
+                                        const missingCarOnServer = isSelectedServerRunning && selectedGroup.rig_ids.some(rId => {
+                                            const car = getRigCar(rId)
+                                            return Boolean(car && !serverCars.includes(car))
+                                        })
+                                        if (!isSelectedServerRunning || missingCarOnServer) {
+                                            // Deploy (or restart with updated entry list) first — abort if it fails
+                                            const ok = await startServerForGroup(selectedGroup.id)
+                                            if (!ok) return
+                                            // Let the server spin up before connecting clients
+                                            await new Promise(r => setTimeout(r, 3000))
                                         }
                                         sendGroupCommand(selectedGroup.id, 'LAUNCH_RACE')
                                     }}
@@ -1590,47 +1548,42 @@ export default function GroupManager({
 
                                 {/* Single STOP button — kills race on all rigs + stops server */}
                                 <button onClick={async () => {
-                                    const killPromises: Promise<unknown>[] = [
+                                    await Promise.all([
                                         sendGroupCommand(selectedGroup.id, 'KILL_RACE'),
-                                    ]
-                                    if (selectedGroup.mode !== 'solo') {
-                                        killPromises.push(stopServerForGroup(selectedGroup.id))
-                                    }
-                                    await Promise.all(killPromises)
+                                        stopServerForGroup(selectedGroup.id),
+                                    ])
                                     fetchGroups()
                                 }}
                                     className="bg-red-500/10 hover:bg-red-500/20 text-red-400 px-4 py-2 rounded-xl transition-all flex items-center gap-2 text-xs font-black uppercase whitespace-nowrap shrink-0">
                                     <Power size={14} /> Stop
                                 </button>
-                                {selectedGroup.mode !== 'solo' && (
-                                    <button onClick={async () => {
-                                        try {
-                                            const res = await fetch(`/api/server/preview-config/${selectedGroup.id}`)
-                                            if (!res.ok) {
-                                                const text = await res.text()
-                                                alert(`Error fetching config: ${res.status}\n${text}`)
-                                                return
-                                            }
-                                            const data = await res.json()
-                                            if (data.status === 'success') {
-                                                setPreviewTab('server_cfg')
-                                                setPreviewConfig({
-                                                    config: data.config || '',
-                                                    extra_cfg: data.extra_cfg || '',
-                                                    entry_list: data.entry_list || '',
-                                                    csp_extra_options: data.csp_extra_options || '',
-                                                })
-                                            } else {
-                                                alert(data.message)
-                                            }
-                                        } catch (e) { console.error(e) }
-                                    }}
-                                        className="bg-white/5 hover:bg-white/10 text-white/20 hover:text-white/60 px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase whitespace-nowrap shrink-0" title="Preview Server Config">
-                                        <Server size={14} /> <span className="hidden sm:inline">Config</span>
-                                    </button>
-                                )}
+                                <button onClick={async () => {
+                                    try {
+                                        const res = await fetch(`/api/server/preview-config/${selectedGroup.id}`)
+                                        if (!res.ok) {
+                                            const text = await res.text()
+                                            alert(`Error fetching config: ${res.status}\n${text}`)
+                                            return
+                                        }
+                                        const data = await res.json()
+                                        if (data.status === 'success') {
+                                            setPreviewTab('server_cfg')
+                                            setPreviewConfig({
+                                                config: data.config || '',
+                                                extra_cfg: data.extra_cfg || '',
+                                                entry_list: data.entry_list || '',
+                                                csp_extra_options: data.csp_extra_options || '',
+                                            })
+                                        } else {
+                                            alert(data.message)
+                                        }
+                                    } catch (e) { console.error(e) }
+                                }}
+                                    className="bg-white/5 hover:bg-white/10 text-white/20 hover:text-white/60 px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 text-xs font-black uppercase whitespace-nowrap shrink-0" title="Preview Server Config">
+                                    <Server size={14} /> <span className="hidden sm:inline">Config</span>
+                                </button>
                                 {/* Spectate & Auto-Director controls — only shown for running servers */}
-                                {selectedGroup.mode !== 'solo' && isSelectedServerRunning && (() => {
+                                {isSelectedServerRunning && (() => {
                                     const isSpectating = spectatorGroupId === selectedGroup.id
                                     return (
                                         <div className="flex items-center gap-1.5 shrink-0">
@@ -1839,7 +1792,7 @@ export default function GroupManager({
                                                         ? 'px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[9px] font-black uppercase tracking-wider flex items-center gap-1 transition-all shrink-0'
                                                         : 'text-white/25 hover:text-green-400 transition-colors shrink-0 mr-0.5'
                                                 }
-                                                title={isSelectedServerRunning ? "Join live session" : (selectedGroup.mode !== 'solo' ? "Join Race" : "Start Race")}
+                                                title={isSelectedServerRunning ? "Join live session" : "Join Race"}
                                             >
                                                 <Play size={10} />
                                                 {isSelectedServerRunning && rig?.status !== 'racing' && <span>Join</span>}

@@ -438,16 +438,6 @@ export const ContentSyncModule: React.FC = () => {
                             </span>
                         </div>
                     </div>
-
-                    <div className="p-3 bg-indigo-500/10 border border-indigo-500/20 rounded-xl text-[11px] text-indigo-300 space-y-1">
-                        <div className="font-bold flex items-center gap-1.5">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Multi-Threaded LAN Push
-                        </div>
-                        <p className="text-indigo-200/80 leading-relaxed">
-                            Sync commands are dispatched in parallel with <code className="text-indigo-300">/MT:8 /Z</code> for resume-on-disconnect resilience.
-                        </p>
-                    </div>
                 </div>
             </div>
 

@@ -52,6 +52,8 @@ class StartServerRequest(BaseModel):
     ai_difficulty: int = 80
     sun_angle: int = -16
     time_mult: int = 1
+    ambient_temp: int | None = None
+    track_grip: int | None = None
     ai_mode: str | None = None
     traffic_density: int | None = None
     traffic_max_speed_kph: int | None = None
@@ -147,6 +149,8 @@ def create_router(state: AppState) -> APIRouter:
             ai_difficulty=req.ai_difficulty,
             sun_angle=req.sun_angle,
             time_mult=req.time_mult,
+            ambient_temp=req.ambient_temp,
+            track_grip=req.track_grip,
             ai_mode=req.ai_mode,
             traffic_density=req.traffic_density,
             traffic_max_speed_kph=req.traffic_max_speed_kph,
