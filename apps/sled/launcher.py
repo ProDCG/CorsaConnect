@@ -768,6 +768,75 @@ def launch_ac(config: SledConfig, params: dict[str, object]) -> subprocess.Popen
         return None
 
 
+_ROBOCOPY_DIR_FLAGS = (
+    "/E",
+    "/FFT",
+    "/DST",
+    "/XJ",
+    "/MT:4",
+    "/R:2",
+    "/W:2",
+    "/NP",
+    "/NFL",
+    "/NDL",
+)
+_ROBOCOPY_FILE_FLAGS = (
+    "/FFT",
+    "/DST",
+    "/R:3",
+    "/W:2",
+    "/NP",
+    "/NFL",
+    "/NDL",
+)
+_ROBOCOPY_TIMEOUT_SEC = 1800
+_ROBOCOPY_SUMMARY_PREFIXES = ("Dirs :", "Files :", "Bytes :", "Times :", "Speed :")
+
+
+def _run_robocopy(cmd: list[str], label: str, timeout_sec: int = _ROBOCOPY_TIMEOUT_SEC) -> bool:
+    """Run robocopy non-interactively with timeout and compact summary logging."""
+    try:
+        res = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        logger.error("Robocopy %s timed out after %ds", label, timeout_sec)
+        return False
+    except Exception as e:
+        logger.error("Robocopy %s failed: %s", label, e)
+        return False
+
+    stdout = getattr(res, "stdout", None)
+    stderr = getattr(res, "stderr", None)
+    if isinstance(stdout, str):
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if line.startswith(_ROBOCOPY_SUMMARY_PREFIXES):
+                logger.info("Robocopy %s %s", label, line)
+
+    if res.returncode >= 8:
+        tail = ""
+        for stream in (stderr, stdout):
+            if isinstance(stream, str):
+                lines = [ln.strip() for ln in stream.splitlines() if ln.strip()]
+                if lines:
+                    tail = " | ".join(lines[-3:])
+                    break
+        if tail:
+            logger.error("Robocopy %s failed with code %d: %s", label, res.returncode, tail)
+        else:
+            logger.error("Robocopy %s failed with code %d", label, res.returncode)
+        return False
+    return True
+
+
 def _resolve_sync_ac_root(source: str) -> str:
     """Resolve the Assetto Corsa root directory from a sync source path."""
     cleaned = source.rstrip("/\\")
@@ -797,7 +866,9 @@ def sync_mods(
     """Safely sync car/track/CSP/WeatherFX content from the admin share using Robocopy.
     
     Uses /E instead of /MIR to prevent accidental asset destruction if
-    a folder is empty or unmounted. Validates source directories before copying.
+    a folder is empty or unmounted. Omits /XO so replaced mod files are
+    copied even if their timestamps are older, while /FFT /DST /XJ prevent
+    SMB timestamp skew re-copies and junction loops.
     """
     if not IS_WINDOWS:
         logger.info("Skipping robocopy on non-Windows system")
@@ -822,20 +893,12 @@ def sync_mods(
         elif not os.listdir(car_source):
             logger.warning("CARS source directory is empty: %s — skipping to prevent wiping target", car_source)
         else:
-            try:
-                logger.info("Syncing CARS from %s to %s", car_source, car_target)
-                os.makedirs(car_target, exist_ok=True)
-                # /E = copy subdirectories including empty ones (safe alternative to /MIR)
-                # /MT:8 = 8 worker threads, /Z = restartable, /R:2 /W:2 = 2 retries waiting 2s
-                res = subprocess.run(
-                    ["robocopy", car_source, car_target, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
-                    check=False,
-                )
-                if res.returncode >= 8:
-                    logger.error("Robocopy CARS failed with code %d", res.returncode)
-                    success = False
-            except Exception as e:
-                logger.error("Robocopy CARS failed: %s", e)
+            logger.info("Syncing CARS from %s to %s", car_source, car_target)
+            os.makedirs(car_target, exist_ok=True)
+            if not _run_robocopy(
+                ["robocopy", car_source, car_target, *_ROBOCOPY_DIR_FLAGS],
+                "CARS",
+            ):
                 success = False
 
     if sync_tracks:
@@ -847,18 +910,12 @@ def sync_mods(
         elif not os.listdir(track_source):
             logger.warning("TRACKS source directory is empty: %s — skipping to prevent wiping target", track_source)
         else:
-            try:
-                logger.info("Syncing TRACKS from %s to %s", track_source, track_target)
-                os.makedirs(track_target, exist_ok=True)
-                res = subprocess.run(
-                    ["robocopy", track_source, track_target, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
-                    check=False,
-                )
-                if res.returncode >= 8:
-                    logger.error("Robocopy TRACKS failed with code %d", res.returncode)
-                    success = False
-            except Exception as e:
-                logger.error("Robocopy TRACKS failed: %s", e)
+            logger.info("Syncing TRACKS from %s to %s", track_source, track_target)
+            os.makedirs(track_target, exist_ok=True)
+            if not _run_robocopy(
+                ["robocopy", track_source, track_target, *_ROBOCOPY_DIR_FLAGS],
+                "TRACKS",
+            ):
                 success = False
 
     if sync_csp:
@@ -872,29 +929,22 @@ def sync_mods(
             )
             success = False
         else:
-            try:
-                os.makedirs(target, exist_ok=True)
-                logger.info("Syncing CSP dwrite.dll from %s to %s", ac_root_src, target)
-                res_dll = subprocess.run(
-                    ["robocopy", ac_root_src, target, "dwrite.dll", "/Z", "/R:3", "/W:2"],
-                    check=False,
-                )
-                if res_dll.returncode >= 8:
-                    logger.error("Robocopy CSP dwrite.dll failed with code %d", res_dll.returncode)
-                    success = False
+            os.makedirs(target, exist_ok=True)
+            logger.info("Syncing CSP dwrite.dll from %s to %s", ac_root_src, target)
+            if not _run_robocopy(
+                ["robocopy", ac_root_src, target, "dwrite.dll", *_ROBOCOPY_FILE_FLAGS],
+                "CSP dwrite.dll",
+                timeout_sec=120,
+            ):
+                success = False
 
-                ext_target = os.path.join(target, "extension")
-                os.makedirs(ext_target, exist_ok=True)
-                logger.info("Syncing CSP extension folder from %s to %s", ext_src, ext_target)
-                res_ext = subprocess.run(
-                    ["robocopy", ext_src, ext_target, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
-                    check=False,
-                )
-                if res_ext.returncode >= 8:
-                    logger.error("Robocopy CSP extension failed with code %d", res_ext.returncode)
-                    success = False
-            except Exception as e:
-                logger.error("Robocopy CSP sync failed: %s", e)
+            ext_target = os.path.join(target, "extension")
+            os.makedirs(ext_target, exist_ok=True)
+            logger.info("Syncing CSP extension folder from %s to %s", ext_src, ext_target)
+            if not _run_robocopy(
+                ["robocopy", ext_src, ext_target, *_ROBOCOPY_DIR_FLAGS],
+                "CSP extension",
+            ):
                 success = False
 
     if sync_weather:
@@ -912,18 +962,14 @@ def sync_mods(
             if not os.path.isdir(w_src) or not os.listdir(w_src):
                 logger.warning("Weather/Pure source folder missing or empty: %s — skipping", w_src)
                 continue
-            try:
-                logger.info("Syncing Weather/Pure %s from %s to %s", os.path.join(*parts), w_src, w_dst)
-                os.makedirs(w_dst, exist_ok=True)
-                res_w = subprocess.run(
-                    ["robocopy", w_src, w_dst, "/E", "/MT:8", "/Z", "/R:2", "/W:2"],
-                    check=False,
-                )
-                if res_w.returncode >= 8:
-                    logger.error("Robocopy Weather/Pure (%s) failed with code %d", os.path.join(*parts), res_w.returncode)
-                    success = False
-            except Exception as e:
-                logger.error("Robocopy Weather/Pure (%s) failed: %s", os.path.join(*parts), e)
+            rel = os.path.join(*parts)
+            logger.info("Syncing Weather/Pure %s from %s to %s", rel, w_src, w_dst)
+            os.makedirs(w_dst, exist_ok=True)
+            if not _run_robocopy(
+                ["robocopy", w_src, w_dst, *_ROBOCOPY_DIR_FLAGS],
+                f"Weather/Pure ({rel})",
+                timeout_sec=600,
+            ):
                 success = False
 
     return success
