@@ -33,6 +33,7 @@ from apps.orchestrator.services.content_scanner import (
 from apps.orchestrator.services.overtake_script import normalize_hud_style
 from apps.orchestrator.services.udp_plugin import ACServerUDPBridge
 from shared.constants import DEFAULT_AC_FOLDER, DEFAULT_CONTENT_FOLDER, DEFAULT_TRACK_LAYOUTS, UI_PORT
+from shared.utils import sun_angle_to_seconds
 
 if TYPE_CHECKING:
     from apps.orchestrator.state import AppState
@@ -459,7 +460,7 @@ class ACServerManager:
         weather: str = "3_clear",
         ai_count: int = 0,
         ai_difficulty: int = 80,
-        sun_angle: int = 48,
+        sun_angle: int = -16,
         time_mult: int = 1,
         ai_mode: str | None = None,
         traffic_density: int | None = None,
@@ -1954,7 +1955,7 @@ class ACServerManager:
         qualy_time: int,
         max_clients: int,
         weather: str,
-        sun_angle: int = 48,
+        sun_angle: int = -16,
         time_mult: int = 1,
         enable_csp: bool = False,
         write_to_disk: bool = True,
@@ -2040,7 +2041,7 @@ class ACServerManager:
             f"TYRE_BLANKETS_ALLOWED=0\n"
             f"FORCE_VIRTUAL_MIRROR=1\n"
             f"REGISTER_TO_LOBBY=0\n"
-            f"CAN_JOIN={1 if (effective_practice or effective_qualy) else 0}\n"
+            f"CAN_JOIN=1\n"
             f"MAX_CLIENTS={max_clients}\n"
             f"NUM_THREADS=2\n"
             f"UDP_PLUGIN_LOCAL_PORT={plugin_local_port_str}\n"
@@ -2138,18 +2139,12 @@ class ACServerManager:
         
         # Fallback if sun_angle is None
         if sun_angle is None:
-            sun_angle = 48
+            sun_angle = -16
         if time_mult is None:
             time_mult = 1
 
-        # Map sun_angle (-80 to 80) to CM_FX_TIME (exact seconds from midnight)
-        # In our system, 0 = 01:00 (3600 seconds) to correct the 12-hour offset, and 16 degrees = 1 hour (3600 seconds)
-        fx_time = int(3600 + (sun_angle / 16.0) * 3600)
-        
-        if fx_time < 0:
-            fx_time += 86400
-        # Ensure it is bounded 0 to 86399
-        fx_time = max(0, min(86399, fx_time))
+        # Map AC SUN_ANGLE (16 * (hour - 13)) to exact seconds past midnight (0..86399)
+        fx_time = sun_angle_to_seconds(sun_angle)
         
         # Map weather ID string to integer
         w_id = self._parse_weather_id(weather)
@@ -2252,9 +2247,9 @@ class ACServerManager:
             with open(cfg_path, "w") as f:
                 f.write(cfg)
                 
-            # Write welcome message required for rain
+            # Write clean welcome message
             with open(welcome_path, "w", encoding="utf-8") as f:
-                f.write("For testing, rain is active with intensity 100%.")
+                f.write(f"Welcome to Ridge - {name}!")
                 
             logger.info("Wrote server_cfg.ini and welcome.txt: track=%s cars=%s max_clients=%d port=%d",
                           track, car_str, max_clients, udp_port)

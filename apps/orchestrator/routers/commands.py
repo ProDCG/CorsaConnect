@@ -12,7 +12,8 @@ from fastapi import APIRouter, BackgroundTasks
 from apps.orchestrator.services.discord import send_debug_notification
 from apps.orchestrator.services.dispatcher import dispatch_command
 from apps.orchestrator.state import AppState
-from shared.models import Command
+from shared.constants import normalize_weather_id
+from shared.models import Command, RigGroup
 from shared.visual_preset import load_visual_preset
 
 logger = logging.getLogger("ridge.commands")
@@ -42,6 +43,117 @@ def create_router(state: AppState) -> APIRouter:
             return getattr(server_router, "_manager", None)
         except Exception:
             return None
+
+    def _resolve_server_connection(group: RigGroup) -> dict[str, object] | None:
+        """Resolve running server connection metadata for a group, if active."""
+        srv_mgr = _get_server_manager()
+        if not srv_mgr:
+            return None
+        default_name = f"Ridge - {group.name}"
+        get_conn = getattr(srv_mgr, "get_server_connection_info", None)
+        conn_info = get_conn(group.id) if callable(get_conn) else None
+        if isinstance(conn_info, dict):
+            backend = str(conn_info.get("backend") or "")
+            raw_feats = conn_info.get("csp_features")
+            csp_feats = (
+                [str(f).strip() for f in raw_feats if str(f).strip()]
+                if isinstance(raw_feats, (list, tuple))
+                else []
+            )
+            resolved: dict[str, object] = {
+                "ip": str(conn_info.get("ip") or _get_orchestrator_ip()),
+                "port": int(str(conn_info.get("port", 9600))),
+                "http_port": int(str(conn_info.get("http_port", 8080))),
+                "server_name": str(conn_info.get("server_name") or default_name),
+                "backend": backend,
+                "is_assettoserver": bool(conn_info.get("is_assettoserver", backend == "assettoserver")),
+                "csp_features": csp_feats,
+            }
+            if "track_layout" in conn_info and isinstance(conn_info.get("track_layout"), str):
+                resolved["track_layout"] = str(conn_info.get("track_layout") or "")
+            logger.info(
+                "Multiplayer group '%s': server at %s:%d (backend=%s)",
+                group.name, resolved["ip"], resolved["port"], backend or "unknown",
+            )
+            return resolved
+        get_ip_port = getattr(srv_mgr, "get_server_ip_port", None)
+        srv_info = get_ip_port(group.id) if callable(get_ip_port) else None
+        if srv_info:
+            resolved = {
+                "ip": _get_orchestrator_ip(),
+                "port": int(srv_info[1]),
+                "http_port": int(srv_info[2]),
+                "server_name": default_name,
+                "backend": "",
+                "is_assettoserver": False,
+                "csp_features": [],
+            }
+            logger.info(
+                "Multiplayer group '%s': server at %s:%d",
+                group.name, resolved["ip"], resolved["port"],
+            )
+            return resolved
+        logger.warning(
+            "Multiplayer group '%s': no running server found! Rigs will launch offline.",
+            group.name,
+        )
+        return None
+
+    def _apply_group_launch_settings(
+        payload: dict[str, object],
+        group: RigGroup,
+        server_conn: dict[str, object] | None,
+    ) -> None:
+        """Inject group environment, AI, and running server connection settings into a LAUNCH_RACE payload."""
+        uses_server = group.mode != "solo"
+        payload["track"] = payload.get("track") or group.track
+        if "track_layout" not in payload or payload.get("track_layout") is None:
+            payload["track_layout"] = group.track_layout
+        w = payload.get("weather") or group.weather
+        payload["weather"] = normalize_weather_id(str(w) if w is not None else None)
+        payload["race_laps"] = payload.get("race_laps") or group.race_laps
+        payload["practice_time"] = payload.get("practice_time") or group.practice_time
+        payload["qualy_time"] = payload.get("qualy_time") or group.qualy_time
+        eff_ai_mode = (getattr(group, "ai_mode", "off") or "off").lower()
+        if group.mode == "nohesi":
+            eff_ai_mode = "traffic"
+        elif group.mode == "racing" and eff_ai_mode == "traffic":
+            eff_ai_mode = "off"
+        payload["ai_count"] = 0 if eff_ai_mode == "off" else group.ai_count
+        payload["ai_difficulty"] = group.ai_difficulty
+        payload["car_pool"] = group.car_pool
+        payload["session_duration_min"] = group.session_duration_min
+        payload["sun_angle"] = group.sun_angle
+        payload["time_mult"] = group.time_mult
+        payload["ambient_temp"] = group.ambient_temp
+        payload["track_grip"] = group.track_grip
+        payload["penalties_enabled"] = group.penalties_enabled
+        payload["unlimited_fuel"] = group.unlimited_fuel
+        payload["damage_enabled"] = group.damage_enabled
+        payload["allow_wrong_way"] = group.allow_wrong_way
+        payload["use_server"] = uses_server
+        if server_conn and uses_server:
+            payload["server_ip"] = server_conn["ip"]
+            payload["server_port"] = server_conn["port"]
+            payload["server_http_port"] = server_conn["http_port"]
+            payload["server_name"] = server_conn["server_name"]
+            payload["use_csp_extended"] = bool(
+                server_conn.get("is_assettoserver") or getattr(state.settings, "enable_csp", False)
+            )
+            payload["server_backend"] = server_conn.get("backend", "")
+            payload["csp_features"] = list(server_conn.get("csp_features") or [])  # type: ignore[arg-type]
+            if "track_layout" in server_conn and isinstance(server_conn.get("track_layout"), str):
+                payload["track_layout"] = str(server_conn.get("track_layout") or "")
+        elif group.mode == "solo":
+            from apps.orchestrator.services.content_scanner import resolve_track_layout
+            resolved_solo = resolve_track_layout(
+                str(getattr(state.settings, "content_folder", "") or ""),
+                str(payload["track"]),
+                payload.get("track_layout") if isinstance(payload.get("track_layout"), str) else None,
+                prefer_ai=bool(payload.get("ai_count", 0)),
+            )
+            if resolved_solo != (payload.get("track_layout") or None):
+                payload["track_layout"] = resolved_solo or ""
 
     def _get_orchestrator_ip() -> str:
         """Best-effort LAN IP discovery for the orchestrator machine."""
@@ -294,9 +406,10 @@ def create_router(state: AppState) -> APIRouter:
 
         if command.action == "KILL_RACE":
             state.update_rig_field(command.rig_id, "kill_requested_at", time.time())
-            finished_sids = state.finish_race_session(rig_ids=[command.rig_id])
-            _check_and_notify_podiums(finished_sids, background_tasks)
-            if finished_sids or was_active:
+            detached_only, finished_sids = state.detach_rig_from_session(command.rig_id)
+            if finished_sids:
+                _check_and_notify_podiums(finished_sids, background_tasks)
+            if detached_only or finished_sids or was_active:
                 background_tasks.add_task(
                     send_debug_notification,
                     state.settings,
@@ -305,25 +418,40 @@ def create_router(state: AppState) -> APIRouter:
                     f"Dispatched `KILL_RACE` to **{command.rig_id}**.",
                     None,
                     {"Rigs": _format_rigs_with_drivers([command.rig_id])},
-                    {"Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
+                    {
+                        "Sessions Finished": (
+                            ", ".join(finished_sids)
+                            if finished_sids
+                            else ("Detached (session still active)" if detached_only else "None")
+                        )
+                    },
                 )
         elif command.action == "LAUNCH_RACE":
             # Clear any previous kill guard so the sled's "racing" heartbeat
-            # isn't blocked — we're intentionally starting a new race.
+            # isn't blocked — we're intentionally starting/rejoining a race.
             state.update_rig_field(command.rig_id, "kill_requested_at", None)
             rig_group = next((g for g in state.get_groups() if command.rig_id in g.rig_ids), None)
             track = command.track or (rig_group.track if rig_group else "monza")
             t_layout = rig_group.track_layout if rig_group else None
             gname = rig_group.name if rig_group else f"Solo ({command.rig_id})"
             gid = rig_group.id if rig_group else None
-            sid = _reuse_or_start_session(
-                track=track,
-                group_name=gname,
-                group_id=gid,
-                rig_ids=[command.rig_id],
-                track_layout=t_layout,
-                bg_tasks=background_tasks,
+            existing_live_sid = (
+                state.attach_rig_to_active_session(rig_group.id, command.rig_id)
+                if rig_group
+                else None
             )
+            if existing_live_sid:
+                sid = existing_live_sid
+                state.update_rig_field(command.rig_id, "show_qr", False)
+            else:
+                sid = _reuse_or_start_session(
+                    track=track,
+                    group_name=gname,
+                    group_id=gid,
+                    rig_ids=[command.rig_id],
+                    track_layout=t_layout,
+                    bg_tasks=background_tasks,
+                )
             if state.mark_session_start_notified(sid):
                 background_tasks.add_task(
                     send_debug_notification,
@@ -345,6 +473,11 @@ def create_router(state: AppState) -> APIRouter:
             return {"status": "success", "message": f"Web kiosk {command.rig_id} updated"}
 
         payload = _prepare_payload(command, rig)
+        if command.action == "LAUNCH_RACE":
+            rig_group = next((g for g in state.get_groups() if command.rig_id in g.rig_ids), None)
+            if rig_group:
+                server_conn = _resolve_server_connection(rig_group) if rig_group.mode != "solo" else None
+                _apply_group_launch_settings(payload, rig_group, server_conn)
         background_tasks.add_task(dispatch_command, str(rig["ip"]), COMMAND_PORT, payload)
         return {"status": "success", "message": f"Command dispatched to {command.rig_id}"}
 
@@ -444,51 +577,11 @@ def create_router(state: AppState) -> APIRouter:
 
         # Resolve server IP + port + CSP metadata for server-backed sessions (racing & nohesi)
         uses_server = group.mode != "solo"
-        server_ip: str | None = None
-        server_port: int = 9600
-        server_http_port: int = 8080
-        server_name: str = f"Ridge - {group.name}"
-        server_backend: str = ""
-        is_assettoserver: bool = False
-        csp_features: list[str] = []
-        server_track_layout: str | None = None
-        if command.action == "LAUNCH_RACE" and uses_server:
-            # Import the server manager to look up the running server's port
-            from apps.orchestrator.routers.server import _manager as srv_mgr
-            if srv_mgr:
-                get_conn = getattr(srv_mgr, "get_server_connection_info", None)
-                conn_info = get_conn(group_id) if callable(get_conn) else None
-                if isinstance(conn_info, dict):
-                    server_ip = str(conn_info.get("ip") or _get_orchestrator_ip())
-                    server_port = int(str(conn_info.get("port", 9600)))
-                    server_http_port = int(str(conn_info.get("http_port", 8080)))
-                    server_name = str(conn_info.get("server_name") or server_name)
-                    server_backend = str(conn_info.get("backend") or "")
-                    is_assettoserver = bool(conn_info.get("is_assettoserver", server_backend == "assettoserver"))
-                    if "track_layout" in conn_info and isinstance(conn_info.get("track_layout"), str):
-                        server_track_layout = str(conn_info.get("track_layout") or "")
-                    raw_feats = conn_info.get("csp_features")
-                    if isinstance(raw_feats, (list, tuple)):
-                        csp_features = [str(f).strip() for f in raw_feats if str(f).strip()]
-                    logger.info(
-                        "Multiplayer group '%s': server at %s:%d (backend=%s)",
-                        group.name, server_ip, server_port, server_backend or "unknown",
-                    )
-                else:
-                    srv_info = srv_mgr.get_server_ip_port(group_id)
-                    if srv_info:
-                        server_ip = _get_orchestrator_ip()
-                        server_port = srv_info[1]
-                        server_http_port = srv_info[2]
-                        logger.info(
-                            "Multiplayer group '%s': server at %s:%d",
-                            group.name, server_ip, server_port,
-                        )
-                    else:
-                        logger.warning(
-                            "Multiplayer group '%s': no running server found! Rigs will launch offline.",
-                            group.name,
-                        )
+        server_conn = (
+            _resolve_server_connection(group)
+            if (command.action == "LAUNCH_RACE" and uses_server)
+            else None
+        )
 
         # For KILL_RACE, explicitly mark ALL rigs in this group as idle
         # (even ones that may have gone stale from _rigs dict)
@@ -575,57 +668,7 @@ def create_router(state: AppState) -> APIRouter:
                 payload = _prepare_payload(command, rig)
                 # Inject group settings for LAUNCH_RACE
                 if command.action == "LAUNCH_RACE":
-                    payload["track"] = payload.get("track") or group.track
-                    payload["track_layout"] = payload.get("track_layout") if "track_layout" in payload else group.track_layout
-                    # Sled agent Pure weather fallback: if "None", force Clear (15) to prevent rain
-                    w = payload.get("weather") or group.weather
-                    if w == "None":
-                        w = "15"
-                    payload["weather"] = w
-                    payload["race_laps"] = payload.get("race_laps") or group.race_laps
-                    payload["practice_time"] = payload.get("practice_time") or group.practice_time
-                    payload["qualy_time"] = payload.get("qualy_time") or group.qualy_time
-                    eff_ai_mode = (getattr(group, "ai_mode", "off") or "off").lower()
-                    if group.mode == "nohesi":
-                        eff_ai_mode = "traffic"
-                    elif group.mode == "racing" and eff_ai_mode == "traffic":
-                        eff_ai_mode = "off"
-                    payload["ai_count"] = 0 if eff_ai_mode == "off" else group.ai_count
-                    payload["ai_difficulty"] = group.ai_difficulty
-                    payload["car_pool"] = group.car_pool
-                    payload["session_duration_min"] = group.session_duration_min
-                    payload["sun_angle"] = group.sun_angle
-                    payload["time_mult"] = group.time_mult
-                    payload["ambient_temp"] = group.ambient_temp
-                    payload["track_grip"] = group.track_grip
-                    payload["penalties_enabled"] = group.penalties_enabled
-                    payload["unlimited_fuel"] = group.unlimited_fuel
-                    payload["damage_enabled"] = group.damage_enabled
-                    payload["allow_wrong_way"] = group.allow_wrong_way
-                    # Legacy solo groups run offline; racing and nohesi use dedicated server
-                    payload["use_server"] = uses_server
-                    if server_ip and uses_server:
-                        payload["server_ip"] = server_ip
-                        payload["server_port"] = server_port
-                        payload["server_http_port"] = server_http_port
-                        payload["server_name"] = server_name
-                        payload["use_csp_extended"] = bool(
-                            is_assettoserver or getattr(state.settings, "enable_csp", False)
-                        )
-                        payload["server_backend"] = server_backend
-                        payload["csp_features"] = csp_features
-                        if server_track_layout is not None:
-                            payload["track_layout"] = server_track_layout
-                    elif group.mode == "solo":
-                        from apps.orchestrator.services.content_scanner import resolve_track_layout
-                        resolved_solo = resolve_track_layout(
-                            str(getattr(state.settings, "content_folder", "") or ""),
-                            str(payload["track"]),
-                            payload.get("track_layout") if isinstance(payload.get("track_layout"), str) else None,
-                            prefer_ai=bool(payload.get("ai_count", 0)),
-                        )
-                        if resolved_solo != (payload.get("track_layout") or None):
-                            payload["track_layout"] = resolved_solo or ""
+                    _apply_group_launch_settings(payload, group, server_conn)
                 if command.action == "LAUNCH_RACE" and uses_server and mp_rig_idx > 0:
                     background_tasks.add_task(
                         _dispatch_command_delayed,

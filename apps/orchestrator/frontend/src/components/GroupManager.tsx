@@ -226,18 +226,40 @@ interface GroupManagerProps {
 /* ------------------------------------------------------------------ */
 
 const TIME_STEPS = [
-    { angle: -16, label: 'Dawn' },
-    { angle: 8, label: 'Sunrise' },
-    { angle: 24, label: 'Morning' },
-    { angle: 40, label: 'Late Morning' },
-    { angle: 56, label: 'Midday' },
-    { angle: 72, label: 'Early Afternoon' },
-    { angle: 88, label: 'Afternoon' },
-    { angle: 104, label: 'Late Afternoon' },
-    { angle: 120, label: 'Sunset' },
-    { angle: 136, label: 'Dusk' },
-    { angle: 163, label: 'Night' },
+    { angle: -112, label: 'Dawn (6:00 AM)' },
+    { angle: -88,  label: 'Sunrise (7:30 AM)' },
+    { angle: -64,  label: 'Morning (9:00 AM)' },
+    { angle: -40,  label: 'Late Morning (10:30 AM)' },
+    { angle: -16,  label: 'Midday (12:00 PM)' },
+    { angle: 0,    label: 'Early Afternoon (1:00 PM)' },
+    { angle: 32,   label: 'Afternoon (3:00 PM)' },
+    { angle: 64,   label: 'Late Afternoon (5:00 PM)' },
+    { angle: 88,   label: 'Sunset (6:30 PM)' },
+    { angle: 112,  label: 'Dusk (8:00 PM)' },
+    { angle: 152,  label: 'Night (10:30 PM)' },
+    { angle: 176,  label: 'Midnight (12:00 AM)' },
 ]
+
+const WEATHER_CONSOLIDATION_MAP: Record<string, string> = {
+    '0': '1', '1': '1', '2': '1',
+    '3': '6', '4': '6', '5': '6', '6': '6',
+    '7': '7', '8': '8',
+    '9': '19', '10': '19', '11': '19', '12': '19', '13': '19', '14': '19',
+    '15': '15', '16': '16', '17': '17', '18': '17', '19': '19',
+    '20': '20', '21': '20', '22': '20', '23': '20', '24': '20', '25': '20',
+    '26': '8', '27': '8', '28': '8',
+    '29': '19', '30': '15', '31': '19', '32': '8',
+    'None': '15', 'none': '15', '': '15',
+    '0_sun': '15', '1_nosun': '19', '1_light_fog': '20', '2_heavy_fog': '20',
+    '2_clouds': '17', '3_clear': '15', '4_mid_clear': '16', '4_mid_clouds': '17',
+    '5_light_clouds': '16', '6_heavy_clouds': '19',
+}
+
+function normalizeWeatherId(raw?: string | null): string {
+    if (!raw) return '15'
+    const s = String(raw).trim()
+    return WEATHER_CONSOLIDATION_MAP[s] ?? WEATHER_CONSOLIDATION_MAP[s.toLowerCase()] ?? '15'
+}
 
 function angleToStepIndex(angle: number): number {
     let best = 0
@@ -785,6 +807,7 @@ export default function GroupManager({
     }
 
     const addRigToGroup = async (groupId: string, rigId: string) => {
+        setUnassignedRigErrors(prev => prev.filter(id => id !== rigId))
         await fetch(`/api/groups/${groupId}/rigs`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -793,6 +816,15 @@ export default function GroupManager({
         const group = groups.find(g => g.id === groupId)
         if (group?.voice_channel) {
             setRigVoice(rigId, group.voice_channel)
+        }
+        const runningSrv = servers.find(s => s.group_id === groupId && s.status === 'running')
+        if (runningSrv) {
+            const currentCar = getRigCar(rigId)
+            if ((!currentCar || currentCar === 'None') && runningSrv.cars.length > 0) {
+                await setRigCar(rigId, runningSrv.cars[0])
+            }
+            setLiveActionNotice(`Added ${rigId} to live session — click Join on ${rigId} to drop them back in.`)
+            setTimeout(() => setLiveActionNotice(null), 5000)
         }
         fetchGroups()
     }
@@ -884,7 +916,8 @@ export default function GroupManager({
                 rig_id: rigId,
                 action,
                 track: group.track,
-                weather: group.weather,
+                track_layout: group.track_layout || null,
+                weather: normalizeWeatherId(group.weather),
                 practice_time: group.practice_time,
                 qualy_time: group.qualy_time,
                 race_laps: group.race_laps,
@@ -892,6 +925,12 @@ export default function GroupManager({
                 ai_difficulty: group.ai_difficulty,
                 car_pool: group.car_pool.length > 0 ? group.car_pool : activeCarPool,
                 use_server: group.mode !== 'solo',
+                sun_angle: group.sun_angle,
+                time_mult: group.time_mult,
+                ambient_temp: group.ambient_temp,
+                track_grip: group.track_grip,
+                penalties_enabled: group.penalties_enabled,
+                allow_wrong_way: group.allow_wrong_way,
                 freeplay: group.freeplay ?? false,
             })
         })
@@ -1776,12 +1815,34 @@ export default function GroupManager({
                                                         setUnassignedRigErrors(prev => Array.from(new Set([...prev, rigId])))
                                                         return
                                                     }
+                                                    if (
+                                                        isSelectedServerRunning &&
+                                                        selectedServer &&
+                                                        selectedServer.cars.length > 0 &&
+                                                        !selectedServer.cars.includes(currentCar)
+                                                    ) {
+                                                        const allowed = selectedServer.cars.slice(0, 6).map(displayName).join(', ')
+                                                        setLiveActionNotice(
+                                                            `${displayName(currentCar)} isn't loaded on the running server. Pick a loaded car (${allowed}${selectedServer.cars.length > 6 ? '...' : ''}) or restart via Start Race.`
+                                                        )
+                                                        setTimeout(() => setLiveActionNotice(null), 7000)
+                                                        return
+                                                    }
                                                     sendRigCommand(selectedGroup.id, rigId, 'LAUNCH_RACE')
+                                                    if (isSelectedServerRunning) {
+                                                        setLiveActionNotice(`Joining ${rigId} into live session...`)
+                                                        setTimeout(() => setLiveActionNotice(null), 4000)
+                                                    }
                                                 }}
-                                                className="text-white/10 hover:text-green-400 transition-colors opacity-0 group-hover:opacity-100 mr-0.5"
-                                                title={selectedGroup.mode !== 'solo' ? "Join Race" : "Start Race"}
+                                                className={
+                                                    isSelectedServerRunning && rig?.status !== 'racing'
+                                                        ? 'px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[9px] font-black uppercase tracking-wider flex items-center gap-1 transition-all shrink-0'
+                                                        : 'text-white/25 hover:text-green-400 transition-colors shrink-0 mr-0.5'
+                                                }
+                                                title={isSelectedServerRunning ? "Join live session" : (selectedGroup.mode !== 'solo' ? "Join Race" : "Start Race")}
                                             >
-                                                <Play size={12} />
+                                                <Play size={10} />
+                                                {isSelectedServerRunning && rig?.status !== 'racing' && <span>Join</span>}
                                             </button>
                                             <button
                                                 onClick={async () => {
@@ -1789,8 +1850,8 @@ export default function GroupManager({
                                                     setUnassignedRigErrors(prev => prev.filter(id => id !== rigId))
                                                     removeRigFromGroup(selectedGroup.id, rigId)
                                                 }}
-                                                className="text-white/10 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100"
-                                                title="Stop Race"
+                                                className="text-white/30 hover:text-red-400 transition-colors shrink-0"
+                                                title="Remove rig from session"
                                             >
                                                 <UserMinus size={12} />
                                             </button>
@@ -1917,7 +1978,7 @@ export default function GroupManager({
                                 </div>
                                 <div className="min-w-0">
                                     <label className="flex items-center gap-1 text-[9px] uppercase font-black text-white/50 tracking-widest mb-1"><Cloud size={9} /> Weather</label>
-                                    <Select value={selectedGroup.weather} onChange={e => updateGroup(selectedGroup.id, { weather: e.target.value })}>
+                                    <Select value={normalizeWeatherId(selectedGroup.weather)} onChange={e => updateGroup(selectedGroup.id, { weather: e.target.value })}>
                                         {weather.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
                                     </Select>
                                 </div>

@@ -50,7 +50,7 @@ class StartServerRequest(BaseModel):
     weather: str = "3_clear"
     ai_count: int = 0
     ai_difficulty: int = 80
-    sun_angle: int = 48
+    sun_angle: int = -16
     time_mult: int = 1
     ai_mode: str | None = None
     traffic_density: int | None = None

@@ -132,7 +132,7 @@ export const GroupsModule: React.FC<{
         setCustomMode(initMode)
         const catList = initMode === 'nohesi' ? mapCategories.nohesi : mapCategories.racing
         setCustomTrack(catList[0] || activeGroup?.track || tracks[0]?.id || 'monza')
-        setCustomWeather(activeGroup?.weather || '15')
+        setCustomWeather(activeGroup?.weather && activeGroup.weather !== 'None' ? activeGroup.weather : '15')
         setCustomCarPresetId('')
         setCustomLaps(activeGroup?.race_laps || 10)
         setCustomAiMode(activeGroup?.ai_mode === 'race' ? 'race' : 'off')
@@ -168,7 +168,7 @@ export const GroupsModule: React.FC<{
                 mode: modeVal,
                 track: activeGroup?.track || 'monza',
                 track_layout: activeGroup?.track_layout || null,
-                weather: activeGroup?.weather || '15',
+                weather: activeGroup?.weather && activeGroup.weather !== 'None' ? activeGroup.weather : '15',
                 practice_time: activeGroup?.practice_time ?? 10,
                 qualy_time: activeGroup?.qualy_time ?? 10,
                 race_laps: activeGroup?.race_laps ?? 10,
@@ -199,7 +199,7 @@ export const GroupsModule: React.FC<{
                 mode: customMode,
                 track: customTrack || 'monza',
                 track_layout: null,
-                weather: customWeather || '15',
+                weather: customWeather && customWeather !== 'None' ? customWeather : '15',
                 practice_time: 10,
                 qualy_time: 10,
                 race_laps: customMode === 'racing' ? Math.max(1, customLaps) : 10,

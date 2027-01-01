@@ -1047,6 +1047,73 @@ class AppState:
                 pass
         return finished_sids
 
+    def detach_rig_from_session(self, rig_id: str) -> tuple[bool, list[str]]:
+        """Detach a single rig from an active session without ending it if others remain.
+
+        Returns (detached_only, finished_session_ids).
+        """
+        with self._lock:
+            if not hasattr(self, "_sessions"):
+                self._sessions = {}
+            rig_obj = self._rigs.get(rig_id)
+            rig_sid = str((rig_obj or {}).get("current_session_id") or "")
+            detached = False
+            should_finish = False
+
+            for sid, sdata in self._sessions.items():
+                if sdata.get("status") != "racing":
+                    continue
+                s_rids = sdata.get("rig_ids")
+                r_list = [str(r) for r in s_rids] if isinstance(s_rids, (list, tuple, set)) else []
+                matches = rig_id in r_list or (rig_sid and sid == rig_sid)
+                if not matches:
+                    continue
+                remaining = [r for r in r_list if r != rig_id]
+                if remaining:
+                    sdata["rig_ids"] = remaining
+                    if rig_obj is not None and str(rig_obj.get("current_session_id") or "") == sid:
+                        rig_obj["current_session_id"] = None
+                    detached = True
+                    logger.info(
+                        "Detached rig %s from active session %s (%d rig(s) remaining)",
+                        rig_id, sid, len(remaining),
+                    )
+                else:
+                    should_finish = True
+
+            if detached and not should_finish:
+                if rig_obj is not None:
+                    rig_obj["current_session_id"] = None
+                return True, []
+
+        if detached and should_finish:
+            finished_sids = self.finish_race_session(rig_ids=[rig_id])
+            return False, finished_sids
+
+        finished_sids = self.finish_race_session(rig_ids=[rig_id])
+        return False, finished_sids
+
+    def attach_rig_to_active_session(self, group_id: str, rig_id: str) -> str | None:
+        """Re-attach a rig to an already-active 'racing' session for group_id, if any."""
+        with self._lock:
+            if not hasattr(self, "_sessions"):
+                self._sessions = {}
+            for sid, sdata in self._sessions.items():
+                if sdata.get("status") != "racing":
+                    continue
+                if str(sdata.get("group_id") or "") != str(group_id):
+                    continue
+                s_rids = sdata.get("rig_ids")
+                r_list = [str(r) for r in s_rids] if isinstance(s_rids, (list, tuple, set)) else []
+                if rig_id not in r_list:
+                    r_list.append(rig_id)
+                    sdata["rig_ids"] = r_list
+                if rig_id in self._rigs:
+                    self._rigs[rig_id]["current_session_id"] = sid
+                logger.info("Attached rig %s to active session %s (group=%s)", rig_id, sid, group_id)
+                return sid
+        return None
+
     def clear_active_session(self, session_id: str | None = None) -> None:
         """Manually clear session(s)."""
         with self._lock:
