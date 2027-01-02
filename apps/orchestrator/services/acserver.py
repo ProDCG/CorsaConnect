@@ -952,6 +952,15 @@ class ACServerManager:
         if hasattr(self.state, "clear_live_positions"):
             self.state.clear_live_positions(group_id=group_id)
 
+        active_group_sid = ""
+        if hasattr(self.state, "get_all_sessions"):
+            for _s in self.state.get_all_sessions():
+                if _s.get("status") == "racing" and str(_s.get("group_id") or "") == str(group_id):
+                    active_group_sid = str(_s.get("session_id") or "")
+                    break
+        if not active_group_sid:
+            active_group_sid = str(self.state.get_latest_session_id() or group_id)
+
         # Start bidirectional ACSP UDP bridge before server boot so startup handshakes are captured
         udp_bridge = ACServerUDPBridge(
             group_id=group_id,
@@ -964,7 +973,8 @@ class ACServerManager:
             state=self.state,
             ai_car_ids=set(ai_car_ids),
             overtake_enabled=eff_overtake,
-            session_id=str(self.state.get_latest_session_id() or group_id),
+            session_id=active_group_sid,
+            mode=str(getattr(group, "mode", "racing") if group else "racing"),
         )
         if not udp_bridge.start():
             logger.warning("Could not start UDP plugin bridge for '%s' on port %d", group_name, udp_plugin_listen_port)

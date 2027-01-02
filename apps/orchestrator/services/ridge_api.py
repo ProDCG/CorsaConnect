@@ -35,6 +35,8 @@ logger = logging.getLogger("ridge.api")
 
 MAX_BATCH_LAPS = 500
 MAX_PAYLOAD_BYTES = 1_800_000  # Safely below the 2 MiB server limit
+MIN_SYNC_LAP_TIME_MS = 5_000
+MAX_SYNC_LAP_TIME_MS = 86_400_000
 
 
 def _parse_timestamp(val: Any) -> float | None:
@@ -520,64 +522,119 @@ class RidgeApiService:
         total_inserted = 0
         total_duplicate = 0
         batches_sent = 0
+        quarantined_invalid = 0
+        quarantined_details: list[str] = []
         errors: list[str] = []
 
         # Chunk into batches of <= MAX_BATCH_LAPS (500)
         for i in range(0, len(unsynced_laps), MAX_BATCH_LAPS):
             batch_entries = unsynced_laps[i : i + MAX_BATCH_LAPS]
             laps_payload: list[dict[str, Any]] = []
-            batch_db_ids: list[int] = []
+            batch_db_ids: list[int | None] = []
+            skipped_bogus_ids: list[int] = []
 
             for entry in batch_entries:
-                if not entry.lap_time_ms or entry.lap_time_ms <= 0 or entry.lap_time_ms > 86_400_000:
+                if (
+                    not entry.lap_time_ms
+                    or entry.lap_time_ms < MIN_SYNC_LAP_TIME_MS
+                    or entry.lap_time_ms > MAX_SYNC_LAP_TIME_MS
+                ):
+                    logger.warning(
+                        "Skipping bogus lap time during Ridge API sync for %s: rig=%s lap=%s ms=%s",
+                        session_id,
+                        entry.rig_id,
+                        entry.lap,
+                        entry.lap_time_ms,
+                    )
+                    if entry.id is not None:
+                        skipped_bogus_ids.append(entry.id)
                     continue
-                if entry.id is not None:
-                    batch_db_ids.append(entry.id)
+                clean_car = (entry.car or "").strip()
+                if not clean_car or clean_car.lower() == "none":
+                    clean_car = "unknown"
+                batch_db_ids.append(entry.id)
                 laps_payload.append({
                     "source_lap_id": (entry.source_lap_id or f"lap-{entry.rig_id}-{entry.lap}-{int(entry.timestamp * 1000)}")[:128],
                     "rig_id": entry.rig_id[:32],
                     "track": (entry.track or str(s_meta.get("track") or "monza"))[:100],
                     "track_layout": (entry.track_layout or default_layout or "default")[:100],
-                    "car": (entry.car or "unknown")[:100],
+                    "car": clean_car[:100],
                     "lap_time_ms": int(entry.lap_time_ms),
                     "timestamp": float(entry.timestamp),
                     "is_valid": bool(entry.is_valid),
                 })
 
+            if skipped_bogus_ids:
+                self.state.leaderboard_db.mark_laps_synced(skipped_bogus_ids)
+
             if not laps_payload:
                 continue
 
-            body = {
-                "session_id": session_id,
-                "final_batch": False,
-                "laps": laps_payload,
-            }
+            attempts = 0
+            max_attempts = len(laps_payload) + 1
+            batch_failed = False
 
-            status_code, resp = self._request("POST", "api/sync-session", json_body=body, require_auth=True)
-            batches_sent += 1
+            while laps_payload and attempts < max_attempts:
+                attempts += 1
+                body = {
+                    "session_id": session_id,
+                    "final_batch": False,
+                    "laps": laps_payload,
+                }
 
-            if status_code == 200 and resp.get("success"):
-                self.state.leaderboard_db.mark_laps_synced(batch_db_ids)
-                if resp.get("duplicate_batch"):
-                    dup_cnt = int(resp.get("original_inserted_laps", len(laps_payload)))
-                    total_duplicate += dup_cnt
-                else:
-                    ins_cnt = int(resp.get("inserted_laps", 0))
-                    dup_cnt = int(resp.get("duplicate_laps", 0))
-                    total_inserted += ins_cnt
-                    total_duplicate += dup_cnt
+                status_code, resp = self._request("POST", "api/sync-session", json_body=body, require_auth=True)
+                batches_sent += 1
 
-                srv_status = str(resp.get("session_status") or "receiving")
-                self.state.leaderboard_db.update_ridge_session_counts(
-                    session_id=session_id,
-                    inserted_laps=int(resp.get("inserted_laps", 0)),
-                    duplicate_laps=int(resp.get("duplicate_laps", 0)),
-                    status=srv_status,
-                    last_error=None,
-                )
-            else:
+                if status_code == 200 and resp.get("success"):
+                    valid_db_ids = [db_id for db_id in batch_db_ids if db_id is not None]
+                    self.state.leaderboard_db.mark_laps_synced(valid_db_ids)
+                    if resp.get("duplicate_batch"):
+                        dup_cnt = int(resp.get("original_inserted_laps", len(laps_payload)))
+                        total_duplicate += dup_cnt
+                    else:
+                        ins_cnt = int(resp.get("inserted_laps", 0))
+                        dup_cnt = int(resp.get("duplicate_laps", 0))
+                        total_inserted += ins_cnt
+                        total_duplicate += dup_cnt
+
+                    srv_status = str(resp.get("session_status") or "receiving")
+                    self.state.leaderboard_db.update_ridge_session_counts(
+                        session_id=session_id,
+                        inserted_laps=int(resp.get("inserted_laps", 0)),
+                        duplicate_laps=int(resp.get("duplicate_laps", 0)),
+                        status=srv_status,
+                        last_error=None,
+                    )
+                    break
+
                 err_code = str(resp.get("error") or f"HTTP_{status_code}")
                 err_detail = json.dumps(resp)
+                bad_idx = resp.get("index")
+                if (
+                    err_code == "invalid_lap"
+                    and isinstance(bad_idx, int)
+                    and not isinstance(bad_idx, bool)
+                    and 0 <= bad_idx < len(laps_payload)
+                ):
+                    bad_lap = laps_payload.pop(bad_idx)
+                    bad_db_id = batch_db_ids.pop(bad_idx)
+                    detail = (
+                        f"invalid_lap[{bad_idx}] rig={bad_lap['rig_id']} "
+                        f"track={bad_lap['track']} layout={bad_lap['track_layout']} "
+                        f"car={bad_lap['car']} ms={bad_lap['lap_time_ms']} "
+                        f"valid={bad_lap['is_valid']}: {err_detail}"
+                    )
+                    logger.warning(
+                        "Ridge API rejected lap in %s — quarantining so remaining laps can sync: %s",
+                        session_id,
+                        detail,
+                    )
+                    if bad_db_id is not None:
+                        self.state.leaderboard_db.mark_laps_synced([bad_db_id])
+                    quarantined_invalid += 1
+                    quarantined_details.append(detail)
+                    continue
+
                 errors.append(f"{err_code}: {err_detail}")
                 self.state.leaderboard_db.update_ridge_session_counts(
                     session_id=session_id,
@@ -585,7 +642,39 @@ class RidgeApiService:
                     last_error=f"{err_code} ({status_code})",
                 )
                 logger.error("Ridge API sync-session error for %s: %s", session_id, err_detail)
+                batch_failed = True
                 break
+
+            if batch_failed:
+                break
+
+        if not errors and quarantined_invalid > 0 and total_inserted == 0 and total_duplicate == 0 and not finalize:
+            send_debug_notification(
+                self.state.settings,
+                event_type="api_sync",
+                title="⚠️ Ridge API Lap Quarantined",
+                description=(
+                    f"Quarantined **{quarantined_invalid}** invalid lap(s) for `{session_id}` "
+                    f"so future laps are not blocked: `{'; '.join(quarantined_details)}`"
+                ),
+                session_info={
+                    "Session ID": session_id,
+                    "Quarantined": quarantined_invalid,
+                    "Skipped (Unclaimed)": skipped_unclaimed,
+                },
+            )
+            return {
+                "status": "partial",
+                "session_id": session_id,
+                "batches_sent": batches_sent,
+                "inserted_laps": total_inserted,
+                "duplicate_laps": total_duplicate,
+                "skipped_unclaimed_laps": skipped_unclaimed,
+                "quarantined_invalid_laps": quarantined_invalid,
+                "quarantined_details": quarantined_details,
+                "errors": quarantined_details,
+                "final_response": None,
+            }
 
         # Finalize session if requested and no batch errors occurred
         final_resp: dict[str, Any] | None = None
@@ -637,18 +726,25 @@ class RidgeApiService:
                 "inserted_laps": total_inserted,
                 "duplicate_laps": total_duplicate,
                 "skipped_unclaimed_laps": skipped_unclaimed,
+                "quarantined_invalid_laps": quarantined_invalid,
+                "quarantined_details": quarantined_details,
                 "errors": errors,
                 "final_response": final_resp,
             }
 
         if batches_sent > 0 or finalize:
+            quarantine_note = (
+                f" Quarantined {quarantined_invalid} invalid lap(s): `{'; '.join(quarantined_details)}`."
+                if quarantined_invalid > 0
+                else ""
+            )
             send_debug_notification(
                 self.state.settings,
                 event_type="api_sync",
                 title="✅ Ridge API Lap Sync Complete" if not finalize else "🏁 Ridge API Session Finalized",
                 description=(
                     f"Synced **{total_inserted}** new lap(s) ({total_duplicate} duplicate, "
-                    f"{skipped_unclaimed} unclaimed skipped) for `{session_id}`."
+                    f"{skipped_unclaimed} unclaimed skipped) for `{session_id}`.{quarantine_note}"
                 ),
                 session_info={
                     "Session ID": session_id,
@@ -664,6 +760,8 @@ class RidgeApiService:
             "inserted_laps": total_inserted,
             "duplicate_laps": total_duplicate,
             "skipped_unclaimed_laps": skipped_unclaimed,
+            "quarantined_invalid_laps": quarantined_invalid,
+            "quarantined_details": quarantined_details,
             "finalized": finalize,
             "final_response": final_resp,
         }

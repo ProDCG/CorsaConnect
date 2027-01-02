@@ -5796,5 +5796,468 @@ class TestReliableRobocopySync(unittest.TestCase):
             self.assertEqual(bg.tasks[0][1][2]["rig_id"], "SR2")
 
 
+class TestSessionAttributionNoHesiAndRidgeSync(unittest.TestCase):
+    @staticmethod
+    def _drain_bg(bg: object) -> None:
+        if hasattr(bg, "run_all"):
+            bg.run_all()  # type: ignore[attr-defined]
+        else:
+            for task in getattr(bg, "tasks", []):
+                if isinstance(task, tuple):
+                    task[0](*task[1], **task[2])
+                else:
+                    task.func(*task.args, **task.kwargs)
+
+    @staticmethod
+    def _fake_request(host: str = "127.0.0.1") -> object:
+        req = MagicMock()
+        req.headers = {}
+        req.client = MagicMock()
+        req.client.host = host
+        return req
+
+    def test_moving_racing_rig_preserves_session_track_and_stopping_old_group_kills_it(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+
+            from apps.orchestrator.routers.commands import create_router as create_commands_router
+            from apps.orchestrator.routers.rigs import create_router as create_rigs_router
+            from apps.orchestrator.state import AppState
+            from shared.models import Command, RigStatusUpdate
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                grp_a = state.create_group("Caleb & Joshua", mode="racing")
+                state.update_group(grp_a.id, track="ks_nurburgring", track_layout="gp")
+                grp_b = state.create_group("CJ Hesi", mode="nohesi")
+                state.update_group(grp_b.id, track="shuto_revival_project_beta", track_layout="daishi_pa")
+
+                state.upsert_rig(
+                    "SR1",
+                    {
+                        "ip": "10.0.0.101",
+                        "status": "racing",
+                        "driver_name": "Bob",
+                        "selected_car": "ks_porsche_918_spyder",
+                        "race_armed": True,
+                        "last_lap_count": 0,
+                    },
+                )
+                state.upsert_rig(
+                    "SR3",
+                    {
+                        "ip": "10.0.0.103",
+                        "status": "racing",
+                        "driver_name": "John",
+                        "selected_car": "ks_lamborghini_sesto_elemento",
+                        "race_armed": True,
+                        "last_lap_count": 0,
+                    },
+                )
+                state.add_rig_to_group(grp_a.id, "SR1")
+                state.add_rig_to_group(grp_a.id, "SR3")
+                sid_a = state.start_race_session(
+                    track="ks_nurburgring",
+                    track_layout="gp",
+                    mode="racing",
+                    group_name="Caleb & Joshua",
+                    group_id=grp_a.id,
+                    rig_ids=["SR1", "SR3"],
+                )
+
+                # Move both rigs into the No Hesi group while Group A's session is still active
+                state.add_rig_to_group(grp_b.id, "SR1")
+                state.add_rig_to_group(grp_b.id, "SR3")
+
+                rigs_router = create_rigs_router(state)
+                update_rig_status = rigs_router.routes["/rigs/{rig_id}/status"]
+                bg1 = BackgroundTasks()
+                asyncio.run(
+                    update_rig_status(
+                        "SR3",
+                        RigStatusUpdate(
+                            status="racing",
+                            telemetry={"completed_laps": 1, "last_lap_time": 411508, "last_lap_valid": True},
+                        ),
+                        self._fake_request("10.0.0.103"),
+                        bg1,
+                    )
+                )
+                self._drain_bg(bg1)
+
+                laps_a = state.leaderboard_db.get_by_session(sid_a)
+                self.assertEqual(len(laps_a), 1)
+                self.assertEqual(laps_a[0].track, "ks_nurburgring")
+                self.assertEqual(laps_a[0].track_layout, "gp")
+                self.assertEqual(laps_a[0].group_name, "Caleb & Joshua")
+
+                # Launch SR1 into a brand-new active session on Group B; SR3 remains on Group A's session
+                sid_b = state.start_race_session(
+                    track="shuto_revival_project_beta",
+                    track_layout="daishi_pa",
+                    mode="nohesi",
+                    group_name="CJ Hesi",
+                    group_id=grp_b.id,
+                    rig_ids=["SR1"],
+                )
+                self.assertEqual(state.get_active_session_rigs(grp_a.id), ["SR3"])
+
+                # Stopping Group A must KILL SR3 and finish sid_a WITHOUT killing SR1 or ending sid_b
+                cmds_router = create_commands_router(state)
+                send_group_cmd = cmds_router.routes["/command/group/{group_id}"]
+                bg_stop = BackgroundTasks()
+                dispatched: list[tuple[str, int, dict[str, object]]] = []
+                with patch(
+                    "apps.orchestrator.routers.commands.dispatch_command",
+                    side_effect=lambda ip, port, payload: dispatched.append((ip, port, payload)),
+                ):
+                    asyncio.run(
+                        send_group_cmd(
+                            grp_a.id,
+                            Command(rig_id="GROUP", action="KILL_RACE"),
+                            bg_stop,
+                        )
+                    )
+                    self._drain_bg(bg_stop)
+
+                self.assertEqual([d[0] for d in dispatched], ["10.0.0.103"])
+                self.assertEqual(dispatched[0][2]["action"], "KILL_RACE")
+                self.assertEqual(state.get_session(sid_a)["status"], "finished")  # type: ignore[index]
+                self.assertEqual(state.get_session(sid_b)["status"], "racing")  # type: ignore[index]
+                self.assertEqual(state.get_rig("SR1")["current_session_id"], sid_b)  # type: ignore[index]
+
+                # Stray post-stop lap on SR3 is ignored (not tagged onto finished sid_a or shuto)
+                bg_late = BackgroundTasks()
+                asyncio.run(
+                    update_rig_status(
+                        "SR3",
+                        RigStatusUpdate(
+                            status="racing",
+                            telemetry={"completed_laps": 2, "last_lap_time": 412000, "last_lap_valid": True},
+                        ),
+                        self._fake_request("10.0.0.103"),
+                        bg_late,
+                    )
+                )
+                self._drain_bg(bg_late)
+                self.assertEqual(len(state.leaderboard_db.get_raw_laps()), 1)
+
+    def test_nohesi_sessions_skip_lap_leaderboard_and_ridge_lap_sync(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+
+            from apps.orchestrator.routers.rigs import create_router as create_rigs_router
+            from apps.orchestrator.state import AppState
+            from shared.models import RigStatusUpdate
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                s = state.settings
+                s.ridge_auto_sync = True
+                s.ridge_api_key = "test-api-key"
+                state.settings = s
+
+                ridge_mock = MagicMock()
+                state.ridge_service = ridge_mock  # type: ignore[attr-defined]
+
+                grp = state.create_group("CJ Hesi", mode="nohesi")
+                state.update_group(grp.id, track="shuto_revival_project_beta", track_layout="daishi_pa")
+                state.upsert_rig(
+                    "SR3",
+                    {
+                        "ip": "10.0.0.103",
+                        "status": "racing",
+                        "driver_name": "John",
+                        "selected_car": "ks_lamborghini_sesto_elemento",
+                        "race_armed": True,
+                        "last_lap_count": 0,
+                    },
+                )
+                state.add_rig_to_group(grp.id, "SR3")
+                sid = state.start_race_session(
+                    track="shuto_revival_project_beta",
+                    track_layout="daishi_pa",
+                    mode="nohesi",
+                    group_name="CJ Hesi",
+                    group_id=grp.id,
+                    rig_ids=["SR3"],
+                )
+
+                rigs_router = create_rigs_router(state)
+                update_rig_status = rigs_router.routes["/rigs/{rig_id}/status"]
+                bg = BackgroundTasks()
+                asyncio.run(
+                    update_rig_status(
+                        "SR3",
+                        RigStatusUpdate(
+                            status="racing",
+                            telemetry={"completed_laps": 1, "last_lap_time": 411508, "last_lap_valid": True},
+                        ),
+                        self._fake_request(),
+                        bg,
+                    )
+                )
+                self._drain_bg(bg)
+
+                bridge = ACServerUDPBridge(
+                    group_id=grp.id,
+                    group_name="CJ Hesi",
+                    track="shuto_revival_project_beta",
+                    track_layout="daishi_pa",
+                    weather="15",
+                    server_plugin_port=11000,
+                    listen_port=11001,
+                    state=state,
+                    async_notifications=False,
+                    overtake_enabled=True,
+                    session_id=sid,
+                    mode="nohesi",
+                )
+                conn_pkt = (
+                    bytes([ACSP_NEW_CONNECTION])
+                    + encode_utf32_string("John")
+                    + encode_utf32_string("76561198000000003")
+                    + bytes([0])
+                    + _encode_ascii("ks_lamborghini_sesto_elemento")
+                    + _encode_ascii("red")
+                )
+                bridge.handle_packet(conn_pkt)
+                bridge.handle_packet(bytes([ACSP_LAP_COMPLETED, 0]) + struct.pack("<IBB", 411508, 0, 0))
+
+                self.assertEqual(len(state.leaderboard_db.get_raw_laps()), 0)
+                ridge_mock.sync_session_laps.assert_not_called()
+
+    def test_ridge_sync_quarantines_invalid_lap_and_syncs_remaining_valid_laps(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from apps.orchestrator.services.ridge_api import RidgeApiService
+            from apps.orchestrator.state import AppState
+            from shared.models import LeaderboardEntry
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                s = state.settings
+                s.ridge_api_key = "test-api-key"
+                state.settings = s
+
+                sid = "sess_quarantine_1"
+                state.leaderboard_db.upsert_ridge_session(
+                    session_id=sid,
+                    track="spa",
+                    track_layout="gp",
+                    status="registered",
+                )
+                state.leaderboard_db.upsert_ridge_checkin(sid, "SR1", "chk_" + "a" * 32, status="claimed")
+
+                # 1) Bogus short lap (< 5000ms) skipped before calling API
+                state.leaderboard_db.insert(
+                    LeaderboardEntry(
+                        rig_id="SR1",
+                        driver_name="Alice",
+                        car="ks_ferrari_488_gt3",
+                        track="spa",
+                        track_layout="gp",
+                        lap=1,
+                        lap_time_ms=1200,
+                        session_id=sid,
+                        is_valid=True,
+                    )
+                )
+                # 2) Bad lap rejected by VPS with invalid_lap index=0
+                state.leaderboard_db.insert(
+                    LeaderboardEntry(
+                        rig_id="SR1",
+                        driver_name="Alice",
+                        car="None",
+                        track="spa",
+                        track_layout="gp",
+                        lap=2,
+                        lap_time_ms=95000,
+                        session_id=sid,
+                        is_valid=False,
+                    )
+                )
+                # 3) Good valid lap queued behind it
+                state.leaderboard_db.insert(
+                    LeaderboardEntry(
+                        rig_id="SR1",
+                        driver_name="Alice",
+                        car="ks_ferrari_488_gt3",
+                        track="spa",
+                        track_layout="gp",
+                        lap=3,
+                        lap_time_ms=135000,
+                        session_id=sid,
+                        is_valid=True,
+                    )
+                )
+
+                svc = RidgeApiService(state)
+                sent_batches: list[list[dict[str, object]]] = []
+
+                def fake_request(method, route, query_params=None, json_body=None, require_auth=True, **kwargs):
+                    if route == "api/session-checkins":
+                        return 200, {"checkins": []}
+                    if route == "api/sync-session":
+                        laps = list((json_body or {}).get("laps", []))
+                        sent_batches.append(laps)
+                        if len(sent_batches) == 1:
+                            return 400, {"success": False, "error": "invalid_lap", "index": 0}
+                        return 200, {
+                            "success": True,
+                            "inserted_laps": len(laps),
+                            "duplicate_laps": 0,
+                            "session_status": "receiving",
+                        }
+                    return 404, {"error": "not_found"}
+
+                with patch.object(svc, "_request", side_effect=fake_request):
+                    res = svc.sync_session_laps(sid, finalize=False)
+
+                self.assertEqual(res["status"], "success")
+                self.assertEqual(res["inserted_laps"], 1)
+                self.assertEqual(res["quarantined_invalid_laps"], 1)
+                self.assertEqual(len(res["quarantined_details"]), 1)
+                self.assertIn("car=unknown", res["quarantined_details"][0])
+                self.assertEqual(len(sent_batches), 2)
+                self.assertEqual(len(sent_batches[0]), 2)
+                self.assertEqual(sent_batches[0][0]["car"], "unknown")
+                self.assertEqual(len(sent_batches[1]), 1)
+                self.assertEqual(sent_batches[1][0]["lap_time_ms"], 135000)
+                self.assertEqual(state.leaderboard_db.get_unsynced_laps(sid), [])
+
+                # Single rejected lap is quarantined so a follow-up sync sends 0 batches
+                state.leaderboard_db.insert(
+                    LeaderboardEntry(
+                        rig_id="SR1",
+                        driver_name="Alice",
+                        car="ks_ferrari_488_gt3",
+                        track="spa",
+                        track_layout="gp",
+                        lap=4,
+                        lap_time_ms=99999,
+                        session_id=sid,
+                        is_valid=False,
+                    )
+                )
+                sent_batches_2: list[list[dict[str, object]]] = []
+
+                def fake_always_invalid(method, route, query_params=None, json_body=None, require_auth=True, **kwargs):
+                    if route == "api/session-checkins":
+                        return 200, {"checkins": []}
+                    if route == "api/sync-session":
+                        sent_batches_2.append(list((json_body or {}).get("laps", [])))
+                        return 400, {"success": False, "error": "invalid_lap", "index": 0}
+                    return 404, {"error": "not_found"}
+
+                with patch.object(svc, "_request", side_effect=fake_always_invalid):
+                    res2 = svc.sync_session_laps(sid, finalize=False)
+                    self.assertEqual(res2["status"], "partial")
+                    self.assertEqual(res2["quarantined_invalid_laps"], 1)
+                    self.assertEqual(len(sent_batches_2), 1)
+                    res3 = svc.sync_session_laps(sid, finalize=False)
+                    self.assertEqual(res3["batches_sent"], 0)
+                    self.assertEqual(len(sent_batches_2), 1)
+
+    def test_rigs_lap_entry_never_stores_literal_none_car(self) -> None:
+        import asyncio
+        import sys
+        from unittest.mock import patch
+
+        stubs = TestDiscordDeduplication._ensure_framework_modules()
+        with patch.dict(sys.modules, stubs):
+            from fastapi import BackgroundTasks
+
+            from apps.orchestrator.routers.rigs import create_router as create_rigs_router
+            from apps.orchestrator.services.ridge_api import RidgeApiService
+            from apps.orchestrator.state import AppState
+            from shared.models import RigStatusUpdate
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                state = AppState(data_dir=tmpdir)
+                s = state.settings
+                s.ridge_api_key = "test-api-key"
+                state.settings = s
+
+                grp = state.create_group("GT Track", mode="racing")
+                state.update_group(grp.id, track="monza")
+                state.upsert_rig(
+                    "SR2",
+                    {
+                        "ip": "10.0.0.102",
+                        "status": "racing",
+                        "driver_name": "Alex",
+                        "selected_car": None,
+                        "race_armed": True,
+                        "last_lap_count": 0,
+                    },
+                )
+                state.add_rig_to_group(grp.id, "SR2")
+                sid = state.start_race_session(
+                    track="monza",
+                    mode="racing",
+                    group_name="GT Track",
+                    group_id=grp.id,
+                    rig_ids=["SR2"],
+                )
+                state.leaderboard_db.upsert_ridge_session(session_id=sid, track="monza", status="registered")
+                state.leaderboard_db.upsert_ridge_checkin(sid, "SR2", "chk_" + "b" * 32, status="claimed")
+
+                rigs_router = create_rigs_router(state)
+                update_rig_status = rigs_router.routes["/rigs/{rig_id}/status"]
+                bg = BackgroundTasks()
+                asyncio.run(
+                    update_rig_status(
+                        "SR2",
+                        RigStatusUpdate(
+                            status="racing",
+                            telemetry={"completed_laps": 1, "last_lap_time": 112345, "last_lap_valid": True},
+                        ),
+                        self._fake_request(),
+                        bg,
+                    )
+                )
+                self._drain_bg(bg)
+
+                laps = state.leaderboard_db.get_by_session(sid)
+                self.assertEqual(len(laps), 1)
+                self.assertEqual(laps[0].car, "")
+
+                svc = RidgeApiService(state)
+                captured_cars: list[str] = []
+
+                def fake_req(method, route, query_params=None, json_body=None, require_auth=True, **kwargs):
+                    if route == "api/session-checkins":
+                        return 200, {"checkins": []}
+                    if route == "api/sync-session":
+                        for lap in (json_body or {}).get("laps", []):
+                            captured_cars.append(str(lap.get("car")))
+                        return 200, {
+                            "success": True,
+                            "inserted_laps": 1,
+                            "duplicate_laps": 0,
+                            "session_status": "receiving",
+                        }
+                    return 404, {"error": "not_found"}
+
+                with patch.object(svc, "_request", side_effect=fake_req):
+                    sync_res = svc.sync_session_laps(sid, finalize=False)
+                self.assertEqual(sync_res["status"], "success")
+                self.assertEqual(captured_cars, ["unknown"])
+
+
 if __name__ == "__main__":
     unittest.main()

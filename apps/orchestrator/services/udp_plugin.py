@@ -203,6 +203,7 @@ class ACServerUDPBridge:
         async_notifications: bool = True,
         overtake_enabled: bool = False,
         session_id: str | None = None,
+        mode: str = "racing",
     ) -> None:
         self.group_id = group_id
         self.group_name = group_name
@@ -216,6 +217,7 @@ class ACServerUDPBridge:
         self._async_notifications = async_notifications
         self.overtake_enabled = bool(overtake_enabled)
         self.session_id = session_id or ""
+        self.mode = str(mode or "racing").strip().lower()
 
         self._lock = threading.Lock()
         self._running = False
@@ -668,6 +670,8 @@ class ACServerUDPBridge:
         """Record a server-authoritative lap if not already recorded by rig telemetry."""
         if not self.state or lap_time_ms <= 0:
             return
+        if self.mode == "nohesi" or self.overtake_enabled:
+            return
         if car_id in self.ai_car_ids:
             return
         driver_name = str(car_info.get("driver_name") or "").strip()
@@ -698,11 +702,34 @@ class ACServerUDPBridge:
                 resolved_driver,
             )
             return
-        session_id = str(
-            matched_rig.get("current_session_id")
-            or self.state.get_latest_session_id()
-            or self.group_id
+        session_id = (
+            str(matched_rig.get("current_session_id") or "").strip()
+            or self.session_id.strip()
         )
+        if not session_id:
+            latest_sid = self.state.get_latest_session_id()
+            latest_sess = (
+                self.state.get_session(latest_sid)
+                if (latest_sid and hasattr(self.state, "get_session"))
+                else None
+            )
+            if latest_sid and not (
+                isinstance(latest_sess, dict) and latest_sess.get("status") == "finished"
+            ):
+                session_id = str(latest_sid)
+            else:
+                session_id = self.group_id
+        session_obj = (
+            self.state.get_session(session_id)
+            if hasattr(self.state, "get_session")
+            else None
+        )
+        if isinstance(session_obj, dict):
+            if (
+                session_obj.get("status") != "racing"
+                or str(session_obj.get("mode") or "").strip().lower() == "nohesi"
+            ):
+                return
 
         from shared.models import LeaderboardEntry
 

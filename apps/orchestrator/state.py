@@ -890,6 +890,8 @@ class AppState:
         group_id: str | None = None,
         rig_ids: list[str] | None = None,
         session_id: str | None = None,
+        track_layout: str | None = None,
+        mode: str = "racing",
     ) -> str:
         """Create and start a new unique race session."""
         import uuid
@@ -914,6 +916,8 @@ class AppState:
             session_obj = {
                 "session_id": session_id,
                 "track": track,
+                "track_layout": track_layout,
+                "mode": str(mode or "racing").strip().lower(),
                 "group_name": group_name or "Open Session",
                 "group_id": group_id,
                 "started_at": time.time(),
@@ -1143,6 +1147,48 @@ class AppState:
     def get_active_session(self) -> dict[str, object] | None:
         with self._lock:
             return dict(self._active_session) if self._active_session else None
+
+    def get_session(self, session_id: str | None) -> dict[str, object] | None:
+        """Return a copy of the session metadata dict for session_id, if present."""
+        if not session_id:
+            return None
+        with self._lock:
+            sessions = getattr(self, "_sessions", {})
+            sdata = sessions.get(session_id)
+            return dict(sdata) if sdata is not None else None
+
+    def get_active_session_rigs(self, group_id: str) -> list[str]:
+        """Return rigs still attached to an active 'racing' session for group_id.
+
+        Excludes rigs that have already launched into a different active 'racing' session.
+        """
+        with self._lock:
+            sessions = getattr(self, "_sessions", {})
+            result: list[str] = []
+            seen: set[str] = set()
+            for sid, sdata in sessions.items():
+                if sdata.get("status") != "racing":
+                    continue
+                if str(sdata.get("group_id") or "") != str(group_id):
+                    continue
+                s_rids = sdata.get("rig_ids")
+                if isinstance(s_rids, (list, tuple, set)):
+                    for rid_raw in s_rids:
+                        rid = str(rid_raw)
+                        r_obj = self._rigs.get(rid)
+                        other_sid = str(r_obj.get("current_session_id") or "") if r_obj else ""
+                        if other_sid and other_sid != sid:
+                            other_sess = sessions.get(other_sid)
+                            if isinstance(other_sess, dict) and other_sess.get("status") == "racing":
+                                continue
+                        if rid not in seen:
+                            seen.add(rid)
+                            result.append(rid)
+                for rid, r_obj in self._rigs.items():
+                    if str(r_obj.get("current_session_id") or "") == sid and rid not in seen:
+                        seen.add(rid)
+                        result.append(rid)
+            return result
 
     def get_all_sessions(self, max_finished_age_seconds: int = 180) -> list[dict[str, object]]:
         with self._lock:

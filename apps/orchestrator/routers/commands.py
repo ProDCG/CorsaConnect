@@ -332,6 +332,7 @@ def create_router(state: AppState) -> APIRouter:
         group_id: str | None,
         rig_ids: list[str],
         track_layout: str | None = None,
+        mode: str = "racing",
         bg_tasks: BackgroundTasks | None = None,
     ) -> str:
         """Reuse an existing pre-registered or recently started active session, or create a new one."""
@@ -362,6 +363,8 @@ def create_router(state: AppState) -> APIRouter:
                 group_id=group_id,
                 rig_ids=rig_ids,
                 session_id=existing_sid,
+                track_layout=track_layout,
+                mode=mode,
             )
         else:
             sid = state.start_race_session(
@@ -369,6 +372,8 @@ def create_router(state: AppState) -> APIRouter:
                 group_name=group_name,
                 group_id=group_id,
                 rig_ids=rig_ids,
+                track_layout=track_layout,
+                mode=mode,
             )
             ridge_svc = getattr(state, "ridge_service", None)
             if ridge_svc and getattr(state.settings, "ridge_auto_sync", True) and getattr(state.settings, "ridge_api_key", None):
@@ -450,6 +455,7 @@ def create_router(state: AppState) -> APIRouter:
                     group_id=gid,
                     rig_ids=[command.rig_id],
                     track_layout=t_layout,
+                    mode=rig_group.mode if rig_group else "solo",
                     bg_tasks=background_tasks,
                 )
             if state.mark_session_start_notified(sid):
@@ -490,7 +496,7 @@ def create_router(state: AppState) -> APIRouter:
         if command.action == "LAUNCH_RACE":
             all_rids = [str(r["rig_id"]) for r in state.get_rigs()]
             track = command.track or "monza"
-            sid = _reuse_or_start_session(track=track, group_name="Global Race", group_id=None, rig_ids=all_rids, bg_tasks=background_tasks)
+            sid = _reuse_or_start_session(track=track, group_name="Global Race", group_id=None, rig_ids=all_rids, mode="racing", bg_tasks=background_tasks)
             if state.mark_session_start_notified(sid):
                 background_tasks.add_task(
                     send_debug_notification,
@@ -583,19 +589,27 @@ def create_router(state: AppState) -> APIRouter:
             else None
         )
 
-        # For KILL_RACE, explicitly mark ALL rigs in this group as idle
-        # (even ones that may have gone stale from _rigs dict)
+        # For KILL_RACE, explicitly mark ALL rigs in this group AND any rigs still
+        # attached to this group's active session (even if moved to another group) as idle.
+        kill_rig_ids: list[str] = list(group.rig_ids)
         if command.action == "KILL_RACE":
-            was_any_active = any(
-                r.get("status") in ("racing", "ready") or bool(r.get("current_session_id"))
-                for r in state.get_group_rigs(group_id)
+            active_sess_rigs = (
+                state.get_active_session_rigs(group.id)
+                if hasattr(state, "get_active_session_rigs")
+                else []
             )
-            for rid in group.rig_ids:
+            kill_rig_ids = list(dict.fromkeys([*group.rig_ids, *active_sess_rigs]))
+            kill_rig_objs = [r for rid in kill_rig_ids if (r := state.get_rig(rid)) is not None]
+            was_any_active = bool(active_sess_rigs) or any(
+                r.get("status") in ("racing", "ready") or bool(r.get("current_session_id"))
+                for r in kill_rig_objs
+            )
+            for rid in kill_rig_ids:
                 state.update_rig_field(rid, "status", "idle")
                 state.update_rig_field(rid, "kill_requested_at", time.time())
                 state.update_rig_field(rid, "last_lap_count", 0)
                 state.update_rig_field(rid, "race_armed", False)
-            finished_sids = state.finish_race_session(rig_ids=list(group.rig_ids), group_id=group.id)
+            finished_sids = state.finish_race_session(rig_ids=kill_rig_ids, group_id=group.id)
             srv_mgr = _get_server_manager()
             if (
                 srv_mgr is not None
@@ -616,12 +630,12 @@ def create_router(state: AppState) -> APIRouter:
                     state.settings,
                     "race_stop",
                     f"🛑 Group Race Stopped — {group.name}",
-                    f"Stopped race for group **{group.name}** ({len(group.rig_ids)} rigs).",
+                    f"Stopped race for group **{group.name}** ({len(kill_rig_ids)} rigs).",
                     {"Track": group.track},
-                    {"Rigs": _format_rigs_with_drivers(list(group.rig_ids))},
+                    {"Rigs": _format_rigs_with_drivers(kill_rig_ids)},
                     {"Group": group.name, "Sessions Finished": ", ".join(finished_sids) if finished_sids else "None"},
                 )
-            logger.info("KILL_RACE: set %d rigs to idle for group '%s'", len(group.rig_ids), group.name)
+            logger.info("KILL_RACE: set %d rigs to idle for group '%s'", len(kill_rig_ids), group.name)
         elif command.action == "LAUNCH_RACE":
             for rid in group.rig_ids:
                 state.update_rig_field(rid, "kill_requested_at", None)
@@ -634,6 +648,7 @@ def create_router(state: AppState) -> APIRouter:
                 group_id=group.id,
                 rig_ids=list(group.rig_ids),
                 track_layout=group.track_layout,
+                mode=group.mode,
                 bg_tasks=background_tasks,
             )
             if state.mark_session_start_notified(sid):
@@ -651,7 +666,12 @@ def create_router(state: AppState) -> APIRouter:
 
 
         mp_rig_idx = 0
-        for rig in state.get_group_rigs(group_id):
+        dispatch_rigs = (
+            [r for rid in kill_rig_ids if (r := state.get_rig(rid)) is not None]
+            if command.action == "KILL_RACE"
+            else state.get_group_rigs(group_id)
+        )
+        for rig in dispatch_rigs:
             rig_id = str(rig["rig_id"])
 
             if command.action == "SETUP_MODE":
